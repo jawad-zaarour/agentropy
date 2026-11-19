@@ -13,6 +13,9 @@ All notable changes to agentropy are recorded here. The format follows [Keep a C
 - Deleting Claude Code's records of a project: from the row menu (right-click, `Shift+F10`), the `Del` key or the detail pane. The removal is done by Claude Code's own `claude purge`; agentropy shows the plan first, keeps a verified copy in its trash for 30 days, refuses when a session is open in the project, and asks for a typed confirmation when the transcript folder is shared with another project.
 - Deleting a session, from the same places. Its transcript, companion folder and checkpoint snapshots are moved to the trash; no program is run. A session that is open, or was written to in the last two minutes, is refused.
 - The executor refuses to copy or move anything outside the tool's own data folder, and puts back what it moved if a move fails part way.
+- A MAP screen: a diagram of this machine that opens step by step, from projects to their sessions, memory and skills, to what each session used. Any item can be put at the centre, and links can be followed both ways. It is an accessible tree with full keyboard operation.
+- The scan records what each session used (skills, MCP servers, subagents, plugins), read from the marks Claude Code leaves in transcripts, and links each use to the local item.
+- SHOW IN MAP on every list, and SHOW IN LIST on the map.
 - A trash view to restore kept copies or remove them for good.
 - An editing switch in the top bar. agentropy is read-only at every start.
 - Open sessions are detected and shown on projects and sessions.

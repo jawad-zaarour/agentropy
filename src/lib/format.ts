@@ -118,6 +118,18 @@ export function attrLabel(key: string): string {
     .toUpperCase();
 }
 
+/** One entry of a list attribute. A named entry with a count (what a session used) reads `name ×3`. */
+function listItem(item: unknown): string {
+  if (typeof item === "string") {
+    return item;
+  }
+  if (typeof item === "object" && item !== null && typeof (item as { name?: unknown }).name === "string") {
+    const { name, count } = item as { name: string; count?: unknown };
+    return typeof count === "number" ? `${name} ×${formatCount(count)}` : name;
+  }
+  return JSON.stringify(item);
+}
+
 /** Render one tool-specific attribute as text. Byte counts become sizes. */
 export function attrValue(key: string, value: unknown): string {
   if (value === null || value === undefined || value === "") {
@@ -130,7 +142,7 @@ export function attrValue(key: string, value: unknown): string {
     return value ? "YES" : "NO";
   }
   if (Array.isArray(value)) {
-    return value.length === 0 ? "—" : value.map((item) => (typeof item === "string" ? item : JSON.stringify(item))).join("  ");
+    return value.length === 0 ? "—" : value.map(listItem).join("  ");
   }
   if (typeof value === "object") {
     return JSON.stringify(value);

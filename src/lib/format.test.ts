@@ -52,4 +52,14 @@ describe("attributes", () => {
     expect(attrValue("envNames", [])).toBe("—");
     expect(attrValue("gitBranch", null)).toBe("—");
   });
+
+  it("renders what a session used as names with counts", () => {
+    const used = [
+      { name: "code-review", count: 1200, id: "skill:1" },
+      { name: "claude.ai Gmail", count: 3, id: null },
+      { name: "no-count" },
+    ];
+    expect(attrValue("usedSkills", used)).toBe("code-review ×1 200  claude.ai Gmail ×3  no-count");
+    expect(attrValue("odd", [{ other: 1 }])).toBe('{"other":1}');
+  });
 });

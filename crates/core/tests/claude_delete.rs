@@ -634,7 +634,7 @@ fn deleting_a_session_moves_its_files_to_the_trash_and_back() {
     assert!(plan.reversible);
     assert_eq!(plan.confirm_word, None);
     assert_eq!(plan.tool_preview, None);
-    assert!(plan.steps[0].contains("Move the conversation and its files (3 file(s)"));
+    assert!(plan.steps[0].contains("Move the conversation and its files (4 file(s)"));
     assert!(
         plan.warnings
             .iter()
@@ -669,7 +669,7 @@ fn deleting_a_session_moves_its_files_to_the_trash_and_back() {
     let receipt = apply(&executor, &host, &plan).unwrap();
 
     assert!(!transcript.exists() && !sidecar.exists() && !history.exists());
-    assert_eq!(receipt.kept_files, 3);
+    assert_eq!(receipt.kept_files, 4);
     assert!(
         sandbox.calls.lock().unwrap().is_empty(),
         "deleting a session runs no program"

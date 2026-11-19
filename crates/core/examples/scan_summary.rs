@@ -71,6 +71,37 @@ fn main() {
     println!("  personal skills (not synced, not from plugins): {user_skills}");
     println!("  relations: {}", inventory.edges.len());
 
+    // What sessions used, as the map shows it: how many uses point at a local
+    // item, and how many name something with no file on this machine.
+    println!();
+    println!("  USED BY SESSIONS     LINKED  NOT LOCAL");
+    for (list, label) in [
+        ("usedSkills", "skills"),
+        ("usedMcpServers", "mcp servers"),
+        ("usedAgents", "subagents"),
+        ("usedPlugins", "plugins"),
+    ] {
+        let uses = inventory
+            .entities
+            .iter()
+            .filter(|e| e.kind == Kind::Session)
+            .filter_map(|e| e.attrs.get(list).and_then(|value| value.as_array()))
+            .flatten();
+        let (linked, loose): (Vec<_>, Vec<_>) = uses.partition(|entry| entry["id"].is_string());
+        println!("  {label:<18} {:>8} {:>10}", linked.len(), loose.len());
+    }
+    let sessions_with_use = inventory
+        .entities
+        .iter()
+        .filter(|e| e.kind == Kind::Session)
+        .filter(|e| {
+            ["usedSkills", "usedMcpServers", "usedAgents", "usedPlugins"]
+                .iter()
+                .any(|list| e.attrs.get(*list).is_some())
+        })
+        .count();
+    println!("  sessions with any recorded use: {sessions_with_use}");
+
     // Plugin ids are listed so the result can be compared with the tool's own
     // `claude plugin list`.
     println!();

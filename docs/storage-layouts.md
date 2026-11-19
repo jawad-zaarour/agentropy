@@ -213,6 +213,7 @@ Root: `~/.claude/plugins/`.
 | Set-aside transcripts | `<session>.orphaned-<ts>-<suffix>.jsonl`, `<session>.jsonl.superseded-<ts>` | JSONL | [D] | Not shown in the session picker |
 | Subagent transcripts | `<encoded-cwd>/<session>/subagents/agent-<id>.jsonl` | JSONL | [D] | Lines carry `agentId` and `isSidechain: true` |
 | Subagent metadata | `<encoded-cwd>/<session>/subagents/agent-<id>.meta.json` | JSON | [O] | Undocumented. Keys: `agentType`, `isBuiltIn`, `description`, `toolUseId`, `spawnDepth`, `finished`, ... |
+| Usage marks | Fields on `assistant` lines of a transcript: `attributionSkill`, `attributionMcpServer`, `attributionMcpTool`, `attributionPlugin` | strings | [O] | Undocumented. They name what the line belongs to. See "What a session used" below |
 | Session sidecars | `<session>/tool-results/`, `<session>/mcp-tasks/` | files | [D] | Large spilled outputs and MCP images |
 | Custom title sidecar | `<session>/custom-title.json` | JSON `{customTitle}` | [O] | Undocumented |
 | Prompt history | `~/.claude/history.jsonl` | JSONL | [D][O] | Fields: `display`, `pastedContents`, `timestamp` (epoch ms), `project`, `sessionId`. `project` uses backslashes on Windows. Not swept |
@@ -253,6 +254,17 @@ On the observed machine the three sources disagreed: 27 map entries, 8 transcrip
 - Titles come from `custom-title` or `ai-title` records. No `summary` record type was observed, and none is documented.
 - `session-owner` holds account identifiers; do not display it.
 - Transcripts can include the system prompt and tool definitions [D].
+
+**What a session used [O].** Claude Code 2.1.x marks transcript lines with the skill, MCP server and plugin they belong to, and writes a `.meta.json` beside each subagent transcript. agentropy counts these to show what each session used. None of this is documented, so it is read tolerantly and may stop working in a later release. Names are written in several ways, and a name is matched to a local item the way Claude Code would resolve it:
+
+| Mark | Forms seen | Matched to |
+|---|---|---|
+| `attributionSkill` | `react-expert`, `figma:figma-use` (`<plugin>:<skill>`) | A skill with that name: the project's own first, then the user's, then a plugin's. A `<plugin>:` prefix selects that plugin's skill |
+| `attributionMcpServer` | `postgres`, `plugin:figma:figma` (`plugin:<plugin>:<server>`), `claude.ai Gmail`, a UUID | An MCP server with that name, local scope first. claude.ai connectors and desktop-provided servers have no local file, so they match nothing |
+| `attributionPlugin` | `figma` | The installed plugin with that name |
+| `agentType` in `agent-<id>.meta.json` | `Explore` with `isBuiltIn: true`, `code-reviewer` with `isBuiltIn: false` | A subagent file with that name. Built-in types match nothing |
+
+Not recorded, so not shown: which commands and hooks ran, and which memory files were loaded. Sessions written before these marks existed show no usage.
 
 **Cleanup [D].** `cleanupPeriodDays` defaults to 30 (minimum 1). The sweep covers transcripts, subagents, tool-results, file-history, plans, debug, paste-cache, session-env, tasks, shell-snapshots and backups. It does not sweep auto memory, `history.jsonl`, `stats-cache.json` or `sessions/`. Desktop and Cowork transcripts are kept at any age unless `desktopSessionCleanupPeriodDays` is set. The last sweep time is in `~/.claude/.last-cleanup` [O].
 

@@ -186,6 +186,76 @@ fn transcripts_are_parsed_tolerantly() {
 }
 
 #[test]
+fn sessions_record_what_they_used() {
+    let inventory = scan();
+    let uses = |from: &Entity| -> Vec<&str> {
+        let mut names: Vec<&str> = inventory
+            .edges
+            .iter()
+            .filter(|edge| edge.from == from.id && edge.rel == Relation::Uses)
+            .map(|edge| {
+                inventory
+                    .entities
+                    .iter()
+                    .find(|e| e.id == edge.to)
+                    .map(|e| e.name.as_str())
+                    .unwrap()
+            })
+            .collect();
+        names.sort();
+        names
+    };
+
+    // Plain names resolve to the nearest definition: a user skill and a user
+    // MCP server for a project that defines neither itself.
+    let greeting = session(&inventory, "1111");
+    assert_eq!(uses(greeting), vec!["alpha", "search"]);
+    let alpha = find(&inventory, Kind::Skill, "alpha");
+    assert_eq!(
+        greeting.attrs["usedSkills"],
+        serde_json::json!([{ "name": "alpha", "count": 1, "id": alpha.id }])
+    );
+
+    // A project skill, a plugin's MCP server, the plugin, and the user's own
+    // subagent. The claude.ai connector has no local item, so it has no id.
+    let fix = session(&inventory, "3333");
+    assert_eq!(uses(fix), vec!["delta", "demo", "plugin-docs", "reviewer"]);
+    let delta = find(&inventory, Kind::Skill, "delta");
+    assert_eq!(delta.scope, Scope::Project);
+    assert_eq!(fix.attrs["usedSkills"][0]["id"], delta.id);
+
+    let servers = fix.attrs["usedMcpServers"].as_array().unwrap();
+    assert_eq!(servers.len(), 2);
+    let from_plugin = servers
+        .iter()
+        .find(|s| s["name"] == "plugin:demo:plugin-docs")
+        .unwrap();
+    assert_eq!(
+        from_plugin["id"],
+        find(&inventory, Kind::McpServer, "plugin-docs").id
+    );
+    let connector = servers
+        .iter()
+        .find(|s| s["name"] == "claude.ai Gmail")
+        .unwrap();
+    assert!(connector["id"].is_null());
+
+    assert_eq!(
+        fix.attrs["usedAgents"],
+        serde_json::json!([{ "name": "reviewer", "count": 1, "id": find(&inventory, Kind::Agent, "reviewer").id }])
+    );
+    assert_eq!(
+        fix.attrs["usedPlugins"][0]["id"],
+        find(&inventory, Kind::Plugin, "demo").id
+    );
+
+    // A session with no such marks lists nothing.
+    let quiet = session(&inventory, "2222");
+    assert!(quiet.attrs.get("usedSkills").is_none());
+    assert!(uses(quiet).is_empty());
+}
+
+#[test]
 fn skipping_sessions_still_lists_them() {
     let inventory = scan_all(
         &Registry::builtin(),

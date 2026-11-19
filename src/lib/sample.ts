@@ -3,6 +3,7 @@
 // real app always reads from the Rust core. Nothing here is real.
 
 import type { Body, Entity, Inventory, Kind, PendingPlan, Receipt, RestoreReport, Scope, Status, TrashEntry } from "./api";
+import type { Edge } from "./bindings/Edge";
 
 const HOME = "C:\\Users\\sample";
 const NOW = Date.UTC(2026, 10, 19, 12, 0);
@@ -32,6 +33,8 @@ function entity(kind: Kind, name: string, extra: Partial<Entity> = {}): Entity {
 }
 
 const PROJECTS = ["storefront", "billing-api", "docs-site", "ml-notebooks", "infra", "old-prototype"];
+// Sessions are spread unevenly, as on a real machine: a third belong to the first project.
+const SPREAD = [0, 1, 0, 2, 3, 0, 1, 4, 5, 0, 2, 1];
 
 function buildEntities(): Entity[] {
   serial = 0;
@@ -64,7 +67,7 @@ function buildEntities(): Entity[] {
 
   const titles = ["Fix the login redirect", "Add CSV export", "Refactor the price rules", "Investigate flaky test", "Write the migration", "Review the PR"];
   for (let i = 0; i < 64; i += 1) {
-    const project = PROJECTS[i % PROJECTS.length];
+    const project = PROJECTS[SPREAD[i % SPREAD.length]];
     items.push(
       entity("session", `${titles[i % titles.length]} #${i + 1}`, {
         scope: "project",
@@ -84,6 +87,12 @@ function buildEntities(): Entity[] {
         },
       }),
     );
+  }
+
+  for (const item of items) {
+    if (item.kind === "project") {
+      item.attrs.sessions = items.filter((other) => other.kind === "session" && other.project === item.project).length;
+    }
   }
 
   const skills: [string, Scope, string][] = [
@@ -147,7 +156,65 @@ function buildEntities(): Entity[] {
   items.push(entity("setting", "settings.json", { source: { path: `${HOME}\\.claude\\settings.json`, pointer: null }, attrs: { keys: ["model", "enabledPlugins", "hooks", "theme"] } }));
   items.push(entity("setting", ".claude.json", { sensitive: true, sizeBytes: 219_000, description: "Global state written by Claude Code: account, MCP servers, per-project state.", source: { path: `${HOME}\\.claude.json`, pointer: null }, attrs: { keyCount: 95, projectEntries: 6 } }));
 
+  // What each session used, the way the core reports it: a name, a count,
+  // and the id of the local item when there is one.
+  const idOf = (kind: Kind, name: string) => items.find((item) => item.kind === kind && item.name === name)?.id ?? null;
+  const use = (kind: Kind, name: string, count: number, as: string = name) => ({ name: as, count, id: idOf(kind, name) });
+  items
+    .filter((item) => item.kind === "session")
+    .forEach((session, i) => {
+      const skills: unknown[] = [];
+      const servers: unknown[] = [];
+      const agents: unknown[] = [];
+      const plugins: unknown[] = [];
+      if (i % 2 === 0) skills.push(use("skill", "code-review", 3 + (i % 7)));
+      if (i % 3 === 0) skills.push(use("skill", "test-writer", 1 + (i % 4)));
+      if (session.project === projectKey("storefront")) skills.push(use("skill", "deploy-checklist", 2));
+      if (i % 6 === 1) {
+        skills.push(use("skill", "figma-to-code", 12, "design:figma-to-code"));
+        plugins.push(use("plugin", "design", 12));
+      }
+      if (i % 8 === 3) skills.push({ name: "pdf", count: 2, id: null });
+      if (i % 2 === 1) servers.push(use("mcp-server", "filesystem", 20 + i));
+      if (session.project === projectKey("billing-api")) servers.push(use("mcp-server", "postgres", 9 + (i % 5)));
+      if (i % 5 === 0) servers.push({ name: "claude.ai Gmail", count: 3, id: null });
+      if (i % 4 === 0) agents.push(use("agent", "reviewer", 1));
+      if (i % 3 === 1) agents.push({ name: "Explore", count: 2, id: null, builtIn: true });
+      const lists = { usedSkills: skills, usedMcpServers: servers, usedAgents: agents, usedPlugins: plugins };
+      for (const [key, list] of Object.entries(lists)) {
+        if (list.length > 0) {
+          session.attrs[key] = list;
+        }
+      }
+    });
+
   return items;
+}
+
+/** The relations the core would report for these items. */
+function buildEdges(entities: Entity[]): Edge[] {
+  const edges: Edge[] = [];
+  const projects = new Map(entities.filter((item) => item.kind === "project").map((item) => [item.project, item.id]));
+  const plugins = new Map(entities.filter((item) => item.kind === "plugin").map((item) => [item.attrs.pluginId, item.id]));
+  for (const item of entities) {
+    const project = item.kind === "project" ? undefined : projects.get(item.project);
+    if (project) {
+      edges.push({ from: project, to: item.id, rel: "contains" });
+    }
+    const plugin = plugins.get(item.attrs.plugin);
+    if (plugin) {
+      edges.push({ from: plugin, to: item.id, rel: "provides" });
+    }
+    for (const key of ["usedSkills", "usedMcpServers", "usedAgents", "usedPlugins"]) {
+      const list = item.attrs[key];
+      for (const used of Array.isArray(list) ? (list as { id: string | null }[]) : []) {
+        if (used.id !== null) {
+          edges.push({ from: item.id, to: used.id, rel: "uses" });
+        }
+      }
+    }
+  }
+  return edges;
 }
 
 // Session-only state, so the delete and restore flows can be tried in a browser.
@@ -202,7 +269,7 @@ export function sampleInventory(): Inventory {
       },
     ],
     entities,
-    edges: [],
+    edges: buildEdges(entities),
     diagnostics: [
       { level: "info", provider: "claude", message: "3 transcript record(s) of unrecognised type were skipped (future-record). The transcript format is internal to Claude Code and changes between versions.", path: null },
       { level: "warn", provider: "claude", message: "Plugin old-linter@community is recorded as installed but its folder is missing.", path: null },

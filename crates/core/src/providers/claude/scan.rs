@@ -100,6 +100,77 @@ pub(super) struct Scanner<'a> {
     enabled_plugins: HashMap<String, bool>,
     /// Sessions that are open right now (a heuristic, see `running.rs`).
     live: Vec<RunningInstance>,
+    /// What each session used, to be matched to items once all are known.
+    usage: Vec<SessionUse>,
+}
+
+/// One thing a session used, as its transcript names it.
+struct SessionUse {
+    session: String,
+    project: Option<String>,
+    kind: Kind,
+    name: String,
+    count: u64,
+    /// A subagent type that ships with Claude Code, so no local file defines it.
+    built_in: bool,
+}
+
+/// An item a session's usage can point at.
+struct UseTarget {
+    id: String,
+    kind: Kind,
+    name: String,
+    scope: Scope,
+    project: Option<String>,
+    plugin: Option<String>,
+}
+
+/// Find the item a usage name refers to, the way Claude Code would: a name
+/// qualified with a plugin (`figma:figma-use`, `plugin:demo:docs`) means that
+/// plugin's item; a plain name means the nearest definition, local before
+/// project before user before plugin.
+fn resolve_use(
+    targets: &[UseTarget],
+    kind: Kind,
+    name: &str,
+    project: Option<&str>,
+) -> Option<String> {
+    let of_kind = || targets.iter().filter(move |target| target.kind == kind);
+    if kind == Kind::Plugin {
+        return of_kind()
+            .find(|target| target.name == name)
+            .map(|target| target.id.clone());
+    }
+    let qualified = name.strip_prefix("plugin:").unwrap_or(name);
+    if let Some((plugin, item)) = qualified.split_once(':') {
+        let prefix = format!("{plugin}@");
+        let from_plugin = of_kind().find(|target| {
+            target.scope == Scope::Plugin
+                && target.name == item
+                && target
+                    .plugin
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(&prefix))
+        });
+        if let Some(found) = from_plugin {
+            return Some(found.id.clone());
+        }
+    }
+    let rank = |target: &UseTarget| -> Option<u8> {
+        let same_project = target.project.is_some() && target.project.as_deref() == project;
+        match target.scope {
+            Scope::ProjectLocal if same_project => Some(0),
+            Scope::Project if same_project => Some(1),
+            Scope::User | Scope::Managed if target.project.is_none() => Some(2),
+            Scope::Plugin => Some(3),
+            _ => None,
+        }
+    };
+    of_kind()
+        .filter(|target| target.name == name)
+        .filter_map(|target| rank(target).map(|rank| (rank, target)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, target)| target.id.clone())
 }
 
 impl<'a> Scanner<'a> {
@@ -120,6 +191,7 @@ impl<'a> Scanner<'a> {
             consumers,
             enabled_plugins: HashMap::new(),
             live,
+            usage: Vec::new(),
         }
     }
 
@@ -140,6 +212,7 @@ impl<'a> Scanner<'a> {
             self.project_items();
         }
         self.desktop();
+        self.link_usage();
         self.emit_projects();
         self.disk();
         self.out
@@ -420,6 +493,8 @@ impl<'a> Scanner<'a> {
                 });
                 let mut project = None;
                 let mut last_timestamp = None;
+                // (kind, name as the transcript writes it, count, built in)
+                let mut used: Vec<(Kind, String, u64, bool)> = Vec::new();
 
                 if !request.skip_sessions {
                     match parse_transcript(&file) {
@@ -452,6 +527,16 @@ impl<'a> Scanner<'a> {
                                 "gitBranch": meta.git_branch,
                             });
                             merge_objects(&mut attrs, extra);
+                            for (kind, uses) in [
+                                (Kind::Skill, meta.used_skills),
+                                (Kind::McpServer, meta.used_mcp_servers),
+                                (Kind::Plugin, meta.used_plugins),
+                            ] {
+                                used.extend(
+                                    uses.into_iter()
+                                        .map(|(name, count)| (kind, name, count, false)),
+                                );
+                            }
                         }
                         Err(error) => {
                             entity.status = Status::Broken;
@@ -488,6 +573,43 @@ impl<'a> Scanner<'a> {
                     .any(|live| live.session_id.as_deref() == Some(session_id.as_str()))
                 {
                     merge_objects(&mut attrs, json!({ "openNow": true }));
+                }
+
+                // Each subagent transcript has a small record beside it naming
+                // the kind of subagent that ran.
+                if !request.skip_sessions {
+                    let mut agents: BTreeMap<String, (u64, bool)> = BTreeMap::new();
+                    for file in children(&sidecar.join("subagents")) {
+                        if !name_of(&file).ends_with(".meta.json") {
+                            continue;
+                        }
+                        let Ok(Some(record)) = self.host.read_json(&file) else {
+                            continue;
+                        };
+                        let Some(agent) = record.get("agentType").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let built_in = record
+                            .get("isBuiltIn")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        agents.entry(agent.to_string()).or_insert((0, built_in)).0 += 1;
+                    }
+                    used.extend(
+                        agents
+                            .into_iter()
+                            .map(|(name, (count, built_in))| (Kind::Agent, name, count, built_in)),
+                    );
+                }
+                for (kind, name, count, built_in) in used {
+                    self.usage.push(SessionUse {
+                        session: entity.id.clone(),
+                        project: project.clone(),
+                        kind,
+                        name,
+                        count,
+                        built_in,
+                    });
                 }
 
                 entity.size_bytes = transcript_bytes + sidecar_stats.bytes;
@@ -531,6 +653,74 @@ impl<'a> Scanner<'a> {
                 ),
                 Some(&projects_dir),
             );
+        }
+    }
+
+    /// Match what each session used to the items found on this machine.
+    ///
+    /// Every use is listed on the session (`usedSkills`, `usedMcpServers`,
+    /// `usedAgents`, `usedPlugins`), with the id of the item when one was
+    /// found. A use with no id is something that has no local file: a
+    /// claude.ai connector, a built-in subagent, a skill that was removed.
+    /// Matched uses also become `Uses` relations.
+    fn link_usage(&mut self) {
+        let targets: Vec<UseTarget> = self
+            .out
+            .entities
+            .iter()
+            .filter(|entity| {
+                matches!(
+                    entity.kind,
+                    Kind::Skill | Kind::McpServer | Kind::Agent | Kind::Plugin
+                )
+            })
+            .map(|entity| UseTarget {
+                id: entity.id.clone(),
+                kind: entity.kind,
+                name: entity.name.clone(),
+                scope: entity.scope,
+                project: entity.project.clone(),
+                plugin: entity
+                    .attrs
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            })
+            .collect();
+
+        let mut lists: BTreeMap<String, BTreeMap<&'static str, Vec<Value>>> = BTreeMap::new();
+        for item in std::mem::take(&mut self.usage) {
+            let target = resolve_use(&targets, item.kind, &item.name, item.project.as_deref());
+            if let Some(id) = &target {
+                self.out.edges.push(Edge {
+                    from: item.session.clone(),
+                    to: id.clone(),
+                    rel: Relation::Uses,
+                });
+            }
+            let list = match item.kind {
+                Kind::Skill => "usedSkills",
+                Kind::McpServer => "usedMcpServers",
+                Kind::Agent => "usedAgents",
+                _ => "usedPlugins",
+            };
+            let mut entry = json!({ "name": item.name, "count": item.count, "id": target });
+            if item.built_in {
+                merge_objects(&mut entry, json!({ "builtIn": true }));
+            }
+            lists
+                .entry(item.session)
+                .or_default()
+                .entry(list)
+                .or_default()
+                .push(entry);
+        }
+        for entity in &mut self.out.entities {
+            if let Some(found) = lists.remove(&entity.id) {
+                for (list, entries) in found {
+                    Self::set_attr(entity, list, Value::Array(entries));
+                }
+            }
         }
     }
 

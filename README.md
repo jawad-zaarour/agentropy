@@ -14,12 +14,28 @@ A desktop control panel for the AI coding assistants on your machine: see everyt
 - **Lists everything**, by kind and by scope (user, project, local, plugin):
   projects, sessions, memory files (`CLAUDE.md`, rules, auto memory), skills, commands, subagents, hooks, MCP servers, plugins and settings files.
 - **Gets projects right.** Claude Code's transcript folder names cannot be decoded back into paths (`C:\a\b-c` and `C:\a\b\c` share one folder), so agentropy reads the real path from inside each transcript and merges the three places Claude Code records projects.
+- **Draws a map.** See how it all hangs together: this machine, its projects, each project's sessions, memory and skills, and what each session used. See below.
 - **Shows disk usage** per tool and folder, largest first, including data the vendors' own cleanup commands ignore.
 - **Shows content safely.** Markdown is shown as written. JSON is re-serialised with secrets masked. Credential files are never opened.
 - **Reports what it did not understand**, instead of failing: unknown transcript record types, corrupt lines, plugins whose folder is missing.
 - **Deletes sessions and project records, safely.** See below.
 
 ![Skills list with detail, AMBER theme](docs/screenshots/skills-amber.png)
+
+## The map
+
+![The map: a project, one of its sessions, and what that session used](docs/screenshots/map-green.png)
+
+The MAP screen is a diagram you open step by step, from left to right:
+
+- **This machine** has three branches: what applies in **every project** (your user folder), your **plugins**, and your **projects**.
+- **A project** holds its sessions, memory files, skills, commands, subagents, hooks, MCP servers and settings.
+- **A session** shows the skills, MCP servers, subagents and plugins it used, with a count. Each is a link (a dashed box) to the real item.
+- **A link can be followed the other way.** Open a skill to see every session that used it, the plugin that provides it, and the project it lives in.
+
+Select any item and press `F` to put it at the centre. SHOW IN LIST jumps to the item on its list screen, and every list has SHOW IN MAP. The map works with the keyboard alone (arrow keys, Enter) and with a screen reader.
+
+What a session used is read from marks Claude Code leaves in its transcripts. Those marks are not documented, older sessions do not have them, and they do not cover commands, hooks or memory files. Things with no file on this machine, such as a claude.ai connector or a built-in subagent, are shown dotted.
 
 ## Deleting
 
@@ -124,10 +140,10 @@ Background reading:
 
 | Release | Theme | Contents |
 |---|---|---|
-| M0 (done) | Scaffold | Provider interface, Claude scan, terminal UI, tests, CI; deleting sessions and a project's records, with a trash |
+| M0 (done) | Scaffold | Provider interface, Claude scan, terminal UI, tests, CI; deleting sessions and a project's records, with a trash; the map |
 | v0.1 | See | Session reader and search, activity stats, live refresh, Antigravity/Gemini configuration (read-only), installers |
 | v0.2 | Manage | Create, edit and delete for the other item kinds, with preview, backup and undo |
-| v0.3 | Understand | Relationship graph, "why does this apply here" view, health checks, disk cleanup planner |
+| v0.3 | Understand | More on the map (memory imports, overrides), "why does this apply here" view, health checks, disk cleanup planner |
 | v0.4 | More tools | Antigravity sessions, Codex |
 | v0.5 | Live and cross-tool | Running instances, copy a skill or MCP server between tools |
 | v1.0 | Trust | Signed builds, package managers, Cursor |

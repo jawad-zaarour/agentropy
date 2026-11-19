@@ -9,6 +9,7 @@
 //! - unknown record types are counted and reported, never fatal;
 //! - a half-written last line (a live session) is expected and skipped.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
@@ -68,6 +69,24 @@ pub struct SessionMeta {
     pub entrypoint: Option<String>,
     pub version: Option<String>,
     pub git_branch: Option<String>,
+    /// What the session used, by name, with how many records name it. Claude
+    /// Code marks each line with the skill, MCP server or plugin it belongs to.
+    pub used_skills: BTreeMap<String, u64>,
+    pub used_mcp_servers: BTreeMap<String, u64>,
+    pub used_plugins: BTreeMap<String, u64>,
+}
+
+/// Count one use of `name`, keeping at most a sensible number of distinct names.
+fn count_use(uses: &mut BTreeMap<String, u64>, name: Option<String>) {
+    const MAX_DISTINCT: usize = 200;
+    let Some(name) = name.filter(|name| !name.is_empty()) else {
+        return;
+    };
+    if let Some(count) = uses.get_mut(&name) {
+        *count += 1;
+    } else if uses.len() < MAX_DISTINCT {
+        uses.insert(name, 1);
+    }
 }
 
 impl SessionMeta {
@@ -114,6 +133,9 @@ impl SessionMeta {
         if record.git_branch.0.is_some() {
             self.git_branch = record.git_branch.0;
         }
+        count_use(&mut self.used_skills, record.attribution_skill.0);
+        count_use(&mut self.used_mcp_servers, record.attribution_mcp_server.0);
+        count_use(&mut self.used_plugins, record.attribution_plugin.0);
     }
 }
 
@@ -160,6 +182,12 @@ struct Record {
     git_branch: LenientString,
     #[serde(rename = "isSidechain")]
     is_sidechain: LenientBool,
+    #[serde(rename = "attributionSkill")]
+    attribution_skill: LenientString,
+    #[serde(rename = "attributionMcpServer")]
+    attribution_mcp_server: LenientString,
+    #[serde(rename = "attributionPlugin")]
+    attribution_plugin: LenientString,
 }
 
 /// A string if the value is a string, otherwise nothing. Never an error.

@@ -101,6 +101,37 @@ The colours, typography, shapes, CRT-effect limits, contrast targets, reduced-mo
 - **Legend.** Always present.
 - **Sharpness.** Node labels and chart values sit outside the CRT layers, like other content.
 
+### The map
+
+The MAP screen is the first of these plotter screens. It answers "how do the pieces on this machine hang together": which projects exist, what each one holds, and what each session used.
+
+**Why a tree you open, and not a free-floating graph.** The data is a hierarchy (machine, project, sessions, memory, skills) with a few cross-links (a session *uses* a skill, a plugin *provides* one). One real machine has about a hundred skills, thirty MCP servers and hundreds of links. Drawn all at once as nodes and lines, that becomes the well-known "hairball": node-link drawings stay readable for sparse graphs of tens of nodes, not hundreds. Tools with the same kind of data make the same choice: Argo CD draws an ownership tree per application, Backstage centres its catalog graph on one entity with a depth limit, and Obsidian has a local graph around the current note next to the global one. The map combines the three ideas:
+
+- **Open on demand.** Only the branches you open are drawn. Long groups show the first twelve items and a `[+N MORE]` node.
+- **Cross-links become nodes.** "This session used that skill" is a dashed node under the session. Opening it follows the link the other way: every session that used the skill, and the project or plugin it belongs to. So no line ever crosses the drawing.
+- **Focus.** Any item can be put at the centre (`F`), which is the "local graph" view. Every list screen has SHOW IN MAP, and the map has SHOW IN LIST.
+
+**Layout.** Columns, left to right. An item branches out to the right: its children start the next column, the first on the item's own row. A branch or group label (PROJECTS, SESSIONS, SKILLS USED) lists its children underneath, indented, like a folder. A step that means something moves one column right; a plain list stays in its column. Opening a node never moves that node.
+
+**Shapes and colour.** Colour is the scope, as everywhere else (user, project, plugin), and the scope is also written on the node. The outline says what the node is:
+
+| Node | Outline |
+|---|---|
+| This machine, or the focused item | Double line |
+| A branch (EVERY PROJECT, PLUGINS, PROJECTS) | Solid, thick left edge |
+| A group label | Underline only |
+| An item, in the place where it lives | Solid |
+| A link to an item that lives elsewhere | Dashed, with an arrow |
+| Something a session used that is not on this machine | Dotted, dim |
+
+The route from the root to the selected node is the bright trace; it glows only when CRT effects are on. Node boxes have a solid background, so text never sits on a grid line.
+
+**Keyboard and assistive technology.** The diagram is an ARIA tree with one tab stop. Right opens a node or moves to its first child, Left closes it or moves to its parent, Up and Down move within a column, Home and End jump to the first and last node, Enter opens or closes, `F` focuses. The selected node's path is also written out above the diagram, and the side panel explains each kind of item in a sentence. Lines are decoration; the structure is carried by level, position and expanded state on each node.
+
+**No graph library.** The approved plan named React Flow with ELK. The layout turned out to be two short passes over the visible nodes, React Flow's expand-and-collapse tree is one of its paid examples, and plain positioned elements keep native scrolling, tree semantics and exact theming. A library can still be added if a free-form graph is wanted later.
+
+Sources consulted: [Argo CD resource tree](https://argo-cd.readthedocs.io/en/stable/user-guide/resources-view/), [Backstage catalog graph](https://backstage.io/docs/features/software-catalog/creating-the-catalog-graph), [Obsidian graph view](https://obsidian.md/help/plugins/graph), [six ways to visualize graphs](https://twosixtech.com/6-ways-visualize-graphs/), [Nature Methods: networks](https://www.nature.com/articles/nmeth.1862.pdf), [Olli: accessible visualization as a tree](https://vis.mit.edu/pubs/olli.pdf), [React Flow expand and collapse](https://reactflow.dev/examples/layout/expand-collapse).
+
 ### CRT effects and their limits
 
 - **Scanlines:** one faint overlay across the chrome of the app. It ignores pointer events.

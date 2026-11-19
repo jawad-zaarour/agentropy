@@ -9,6 +9,7 @@ import { ConfirmDialog } from "../features/changes/ConfirmDialog";
 import { DeleteDialog } from "../features/changes/DeleteDialog";
 import { DetailPane } from "../features/inventory/DetailPane";
 import { EntityTable } from "../features/inventory/EntityTable";
+import { MapView } from "../features/map/MapView";
 import { Overview } from "../features/overview/Overview";
 import { TrashView } from "../features/trash/TrashView";
 import {
@@ -56,6 +57,13 @@ const DELETABLE: Partial<Record<Kind, { action: string; explain: string }>> = {
     explain: "Moves this conversation to agentropy's trash. You can restore it for 30 days.",
   },
 };
+
+const MAP_HINTS: KeyHint[] = [
+  ["F5", "RESCAN"],
+  ["←↑↓→", "MOVE"],
+  ["ENTER", "OPEN/CLOSE"],
+  ["F", "FOCUS"],
+];
 
 const NOTICE_MARK: Record<Notice["tone"], { mark: string; colour: string }> = {
   ok: { mark: "[OK]", colour: "text-fg" },
@@ -134,6 +142,25 @@ export default function App() {
     setView(next);
     setFilter("");
     setSelectedId(null);
+  }, []);
+
+  // ---- jumps between the map and the lists -------------------------------------
+  // The button that was pressed disappears with its screen, so the keyboard
+  // focus is parked on the content area first instead of being lost.
+
+  const showInMap = useCallback(
+    (entity: Entity) => {
+      document.getElementById("main")?.focus();
+      openView({ type: "map", focus: entity.id });
+    },
+    [openView],
+  );
+
+  const showInList = useCallback((entity: Entity) => {
+    document.getElementById("main")?.focus();
+    setView({ type: "kind", kind: entity.kind });
+    setFilter("");
+    setSelectedId(entity.id);
   }, []);
 
   useEffect(() => {
@@ -271,7 +298,7 @@ export default function App() {
   const rowActions = useCallback(
     (entity: Entity): MenuItem[] => {
       const deletable = DELETABLE[entity.kind];
-      return deletable
+      const items: MenuItem[] = deletable
         ? [
             {
               label: deletable.action,
@@ -281,20 +308,25 @@ export default function App() {
             },
           ]
         : [];
+      items.push({ label: "SHOW IN MAP", onSelect: () => showInMap(entity) });
+      return items;
     },
     // `requestDelete` only reads `editing`, which is listed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [editing],
+    [editing, showInMap],
   );
 
   const tools = inventory?.providers.map((report) => report.info.id).join(",") || "all";
+  const mapFocus = view.type === "map" && view.focus !== null ? inventory?.entities.find((entity) => entity.id === view.focus) : undefined;
   const command =
     view.type === "overview"
       ? `AGENTROPY.SCAN --tool=${tools} --view=overview`
       : view.type === "trash"
         ? "AGENTROPY.TRASH --list"
-        : `AGENTROPY.LIST --tool=${tools} --kind=${view.kind}${filter.trim() ? ` --filter="${filter.trim()}"` : ""}`;
-  const hints: KeyHint[] = canDeleteHere ? [...BASE_HINTS, ["DEL", "DELETE"]] : BASE_HINTS;
+        : view.type === "map"
+          ? `AGENTROPY.MAP --tool=${tools} ${mapFocus ? `--around="${mapFocus.name}"` : "--root=machine"}`
+          : `AGENTROPY.LIST --tool=${tools} --kind=${view.kind}${filter.trim() ? ` --filter="${filter.trim()}"` : ""}`;
+  const hints: KeyHint[] = view.type === "map" ? MAP_HINTS : canDeleteHere ? [...BASE_HINTS, ["DEL", "DELETE"]] : BASE_HINTS;
 
   return (
     <div className="flex h-full flex-col bg-bg text-fg">
@@ -347,6 +379,14 @@ export default function App() {
             <Overview inventory={inventory} onOpenKind={(kind) => openView({ type: "kind", kind })} />
           ) : view.type === "trash" ? (
             <TrashView entries={trash} onRestore={(entry) => void restore(entry)} onDeleteForever={requestDeleteForever} />
+          ) : view.type === "map" ? (
+            <MapView
+              inventory={inventory}
+              focusId={view.focus}
+              onFocus={(focus) => setView({ type: "map", focus })}
+              onShowInList={showInList}
+              onOpenList={(kind) => openView({ type: "kind", kind })}
+            />
           ) : (
             <div className="flex min-h-0 flex-1 flex-col gap-3 p-3 xl:flex-row">
               <Panel title={KIND_LABEL[view.kind]} className="min-h-0 flex-[3]">
@@ -368,12 +408,17 @@ export default function App() {
                 projectName={selected?.project ? (projectNames.get(selected.project) ?? null) : null}
                 className="min-h-0 flex-[2] xl:max-w-[34rem]"
                 actions={
-                  selected && selectedDelete ? (
+                  selected ? (
                     <>
-                      <ActionButton tone="danger" onClick={() => requestDelete(selected)}>
-                        {selectedDelete.action}
-                      </ActionButton>
-                      <span className="font-sans text-xs text-dim">{selectedDelete.explain}</span>
+                      <ActionButton onClick={() => showInMap(selected)}>SHOW IN MAP</ActionButton>
+                      {selectedDelete && (
+                        <>
+                          <ActionButton tone="danger" onClick={() => requestDelete(selected)}>
+                            {selectedDelete.action}
+                          </ActionButton>
+                          <span className="font-sans text-xs text-dim">{selectedDelete.explain}</span>
+                        </>
+                      )}
                     </>
                   ) : undefined
                 }

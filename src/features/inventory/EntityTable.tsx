@@ -1,5 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { type KeyboardEvent, type RefObject, useCallback, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ContextMenu, type MenuItem } from "../../components/ui/ContextMenu";
 import { ScopeTag, StatusTag } from "../../components/ui/Tag";
 import type { Entity } from "../../lib/api";
@@ -121,6 +121,13 @@ export function EntityTable({
   });
 
   const selectedIndex = rows.findIndex((row) => row.id === selectedId);
+
+  // A selection made elsewhere (for example SHOW IN LIST on the map) may be far down the list.
+  useEffect(() => {
+    if (selectedIndex >= 0) {
+      virtualizer.scrollToIndex(selectedIndex);
+    }
+  }, [selectedIndex, virtualizer]);
   const showsProjects = entities.length > 0 && entities.every((entity) => entity.kind === "project");
 
   function moveTo(index: number) {

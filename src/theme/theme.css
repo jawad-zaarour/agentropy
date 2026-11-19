@@ -119,3 +119,31 @@ html[data-crt="on"]:not([data-theme="paper"]) .glow {
     scroll-behavior: auto !important;
   }
 }
+
+/* ---- The map --------------------------------------------------------------
+   Drawn like a plotter screen: a faint graticule behind thin traces. Node
+   boxes have a solid background, so no text ever sits on a grid line. */
+
+.plot-screen {
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--border) 24%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--border) 24%, transparent) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+.trace {
+  fill: none;
+  stroke: var(--border);
+  stroke-width: 1;
+  shape-rendering: crispEdges;
+}
+
+/* The route from the root to the selected node. */
+.trace-live {
+  stroke: var(--fg);
+  stroke-width: 2;
+}
+
+html[data-crt="on"]:not([data-theme="paper"]) .trace-live {
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--fg) 70%, transparent));
+}

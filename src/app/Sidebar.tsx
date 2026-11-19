@@ -1,7 +1,12 @@
 import type { Inventory, Kind } from "../lib/api";
 import { formatCount, KIND_LABEL, KIND_ORDER } from "../lib/format";
 
-export type View = { type: "overview" } | { type: "kind"; kind: Kind } | { type: "trash" };
+export type View =
+  | { type: "overview" }
+  /** The map, centred on one item (`focus`) or on the whole machine. */
+  | { type: "map"; focus: string | null }
+  | { type: "kind"; kind: Kind }
+  | { type: "trash" };
 
 interface SidebarProps {
   inventory: Inventory | null;
@@ -62,6 +67,9 @@ function viewFromValue(value: string): View {
   if (value === "overview" || value === "trash") {
     return { type: value };
   }
+  if (value === "map") {
+    return { type: "map", focus: null };
+  }
   return { type: "kind", kind: value as Kind };
 }
 
@@ -75,6 +83,7 @@ export function Sidebar({ inventory, trashCount, view, onView }: SidebarProps) {
         className="crt-chrome hidden w-52 shrink-0 flex-col overflow-y-auto border-r border-line py-2 text-sm md:flex lg:w-60"
       >
         <MenuButton label="OVERVIEW" selected={view.type === "overview"} onClick={() => onView({ type: "overview" })} />
+        <MenuButton label="MAP" selected={view.type === "map"} onClick={() => onView({ type: "map", focus: null })} />
         <Heading>INVENTORY</Heading>
         <ul>
           {KIND_ORDER.map((kind) => (
@@ -107,6 +116,7 @@ export function Sidebar({ inventory, trashCount, view, onView }: SidebarProps) {
             onChange={(event) => onView(viewFromValue(event.target.value))}
           >
             <option value="overview">OVERVIEW</option>
+            <option value="map">MAP</option>
             {KIND_ORDER.map((kind) => (
               <option key={kind} value={kind}>
                 {KIND_LABEL[kind]} ({countOf(inventory, kind)})

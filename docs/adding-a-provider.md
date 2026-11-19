@@ -69,7 +69,20 @@ Forcing `Os::Windows` (or `Linux`, `MacOs`) makes the same assertions hold on ev
 
 Fixtures must be invented data. Never copy real transcripts or configuration into the repository.
 
-## 5. Check it on a real machine
+## 5. Report relations, so the map can draw them
+
+The MAP screen is built from what the scan returns. Nothing in it is specific to one tool.
+
+| What | How to report it |
+|---|---|
+| An item belongs to a project | Set `Entity::project` to the project's key. The project itself is an item of kind `Project` with the same key |
+| An item applies everywhere | Leave `project` empty and use scope `User` or `Managed` |
+| A plugin or extension provides an item | Push an `Edge` with `Relation::Provides` from the plugin to the item |
+| A session used an item | Add a list to the session's `attrs`: `usedSkills`, `usedMcpServers`, `usedAgents` or `usedPlugins`. Each entry is `{ "name", "count", "id" }`, where `id` is the item's id, or `null` when there is no local item (add `"builtIn": true` for something that ships with the tool). Also push an `Edge` with `Relation::Uses` for each entry that has an id |
+
+Only report usage the tool really records. If it records none, leave the lists out and the map simply shows no "used" branches for that tool.
+
+## 6. Check it on a real machine
 
 ```sh
 cargo run -p agentropy-core --example scan_summary
