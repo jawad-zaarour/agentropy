@@ -14,8 +14,8 @@ use super::running::live_sessions;
 use super::sessions::parse_transcript;
 use crate::frontmatter;
 use crate::fsutil::{
-    DirStats, children, dir_stats, file_size, files_with_extension, fnv1a, modified_ms, name_of,
-    path_string, stem_of,
+    DirStats, children, dir_content_hash, dir_stats, file_size, files_with_extension, fnv1a,
+    modified_ms, name_of, path_string, stem_of,
 };
 use crate::host::{Host, Os};
 use crate::mask::{mask_args, sanitize_url};
@@ -927,6 +927,9 @@ impl<'a> Scanner<'a> {
             entity.size_bytes = stats.bytes;
             Self::set_attr(&mut entity, "folder", json!(path_string(dir)));
             Self::set_attr(&mut entity, "files", json!(stats.files));
+            if !linked && let Some(hash) = dir_content_hash(dir) {
+                Self::set_attr(&mut entity, "contentHash", json!(hash));
+            }
             if synced {
                 Self::set_attr(&mut entity, "syncedFromAccount", json!(true));
             }

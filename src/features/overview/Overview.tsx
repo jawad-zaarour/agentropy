@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ActionButton } from "../../components/ui/Dialog";
 import { Panel } from "../../components/ui/Panel";
 import { LevelTag } from "../../components/ui/Tag";
 import type { Inventory, Kind } from "../../lib/api";
@@ -9,7 +10,13 @@ const DISK_ROWS = 12;
 
 interface OverviewProps {
   inventory: Inventory;
+  duplicateCount: number;
   onOpenKind: (kind: Kind) => void;
+  onOpenDuplicates: () => void;
+  onCreateSkill: () => void;
+  onCreateMcp: () => void;
+  onCreateAgent: () => void;
+  onCreateRule: () => void;
 }
 
 /** A count shown like an instrument display: dim leading zeros, bright digits. */
@@ -40,7 +47,16 @@ function Bar({ share }: { share: number }) {
   );
 }
 
-export function Overview({ inventory, onOpenKind }: OverviewProps) {
+export function Overview({
+  inventory,
+  duplicateCount,
+  onOpenKind,
+  onOpenDuplicates,
+  onCreateSkill,
+  onCreateMcp,
+  onCreateAgent,
+  onCreateRule,
+}: OverviewProps) {
   const [showAllDisk, setShowAllDisk] = useState(false);
 
   const surfaces = inventory.providers.flatMap((report) => report.detection.surfaces);
@@ -55,6 +71,18 @@ export function Overview({ inventory, onOpenKind }: OverviewProps) {
 
   return (
     <div className="grid min-h-0 flex-1 auto-rows-min gap-3 overflow-auto p-3 xl:grid-cols-2">
+      <Panel title="Quick Actions" className="xl:col-span-2">
+        <div className="flex flex-wrap items-center gap-2 p-3">
+          <ActionButton onClick={onCreateSkill}>+ NEW SKILL</ActionButton>
+          <ActionButton onClick={onCreateMcp}>+ NEW MCP SERVER</ActionButton>
+          <ActionButton onClick={onCreateAgent}>+ NEW AGENT</ActionButton>
+          <ActionButton onClick={onCreateRule}>+ ADD PROJECT RULE / CLAUDE.MD</ActionButton>
+          <ActionButton onClick={onOpenDuplicates}>
+            {duplicateCount > 0 ? `REVIEW ${duplicateCount} DUPLICATE SKILL(S)` : "CHECK DUPLICATE SKILLS"}
+          </ActionButton>
+        </div>
+      </Panel>
+
       <Panel title="Inventory" className="xl:col-span-2">
         <div className="grid grid-cols-[repeat(auto-fill,minmax(9.5rem,1fr))] gap-2 p-3">
           {KIND_ORDER.map((kind) => (

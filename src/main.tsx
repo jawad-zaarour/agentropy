@@ -10,11 +10,10 @@ import "@fontsource/ibm-plex-sans/500.css";
 import "./theme/theme.css";
 
 import App from "./app/App";
-import { applyCrt, applyTheme, loadCrt, loadTheme } from "./theme/tokens";
+import { applyTheme, loadTheme } from "./theme/tokens";
 
 // Apply the saved theme before the first paint, so there is no flash.
 applyTheme(loadTheme());
-applyCrt(loadCrt());
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

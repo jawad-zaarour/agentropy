@@ -272,6 +272,12 @@ pub struct Body {
     pub truncated: bool,
     /// True when secret-looking values were replaced before display.
     pub masked: bool,
+    /// Optimistic concurrency hash for editable text files.
+    pub content_hash: Option<String>,
+    /// True when the item can be edited directly in the editor.
+    pub editable: bool,
+    /// Explanation shown when editing is disabled.
+    pub readonly_reason: Option<String>,
 }
 
 /// A window into long content such as a transcript.
@@ -321,4 +327,91 @@ pub struct Template {
     pub kind: Kind,
     pub name: String,
     pub description: String,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum DuplicateKind {
+    /// Byte-for-byte identical skill folders across multiple locations.
+    Exact,
+    /// Same skill name in multiple locations with differing content.
+    NameConflict,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DuplicateSkillMember {
+    pub entity_id: String,
+    pub name: String,
+    pub scope: Scope,
+    pub project: Option<String>,
+    pub project_name: Option<String>,
+    pub source_path: String,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+    pub content_hash: String,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DuplicateSkillGroup {
+    pub id: String,
+    pub skill_name: String,
+    pub slug: String,
+    pub kind: DuplicateKind,
+    pub has_global: bool,
+    pub global_entity_id: Option<String>,
+    pub global_matches: bool,
+    #[ts(type = "number")]
+    pub wasted_bytes: u64,
+    pub members: Vec<DuplicateSkillMember>,
+    pub preview_text: String,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SkillDiff {
+    pub left_id: String,
+    pub right_id: String,
+    pub left_label: String,
+    pub right_label: String,
+    pub identical: bool,
+    pub diff_lines: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum McpTransport {
+    Stdio,
+    Http,
+    Sse,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct McpSecretKey {
+    pub key: String,
+    pub masked_preview: String,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct McpEditDraft {
+    pub entity_id: String,
+    pub name: String,
+    pub scope: Scope,
+    pub project: Option<String>,
+    pub transport: McpTransport,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    pub env_keys: Vec<McpSecretKey>,
+    pub header_keys: Vec<McpSecretKey>,
 }

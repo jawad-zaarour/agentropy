@@ -6,32 +6,46 @@ interface PromptHeaderProps {
   /** True while agentropy can change things. It is off at every start. */
   editing: boolean;
   onToggleEditing: () => void;
+  onOpenPalette?: () => void;
   children?: ReactNode;
 }
 
-/** The top bar: a command prompt that mirrors where you are. */
-export function PromptHeader({ command, editing, onToggleEditing, children }: PromptHeaderProps) {
+/** The top bar: a command prompt breadcrumb, command palette trigger, editing lock, and theme switcher. */
+export function PromptHeader({ command, editing, onToggleEditing, onOpenPalette, children }: PromptHeaderProps) {
   return (
-    <header className="crt-chrome flex shrink-0 flex-wrap items-center gap-x-5 gap-y-1 border-b border-line px-3 py-2">
+    <header className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-line bg-bg px-3 py-2">
       <h1 className="sr-only">agentropy</h1>
-      <p className="glow min-w-0 flex-1 truncate font-semibold">
+      <p className="min-w-0 flex-1 truncate font-semibold">
         <span aria-hidden="true" className="text-accent">
           &gt;{" "}
         </span>
         {command}
         <span aria-hidden="true" className="cursor" />
       </p>
-      {/* The words carry the state; colour only reinforces it. */}
+      {onOpenPalette && (
+        <button
+          type="button"
+          onClick={onOpenPalette}
+          title="Open command palette (Ctrl+K)"
+          className="shrink-0 border border-line px-2 py-0.5 text-xs text-dim hover:bg-raised hover:text-fg"
+        >
+          <span className="text-fg">^K</span> COMMANDS
+        </button>
+      )}
       <button
         type="button"
         onClick={onToggleEditing}
         aria-pressed={editing}
         title={
           editing
-            ? "agentropy can delete things after you confirm each action. Click to switch editing off."
-            : "agentropy cannot change anything. Click to switch editing on."
+            ? "agentropy can create, edit, and move items to trash after confirmation. Click to lock read-only."
+            : "agentropy is read-only. Click to enable editing."
         }
-        className={`shrink-0 px-1 text-xs font-semibold hover:bg-raised ${editing ? "text-danger" : "text-accent"}`}
+        className={`shrink-0 border px-2 py-0.5 text-xs font-semibold ${
+          editing
+            ? "border-danger text-danger hover:bg-danger hover:text-bg"
+            : "border-accent text-accent hover:bg-accent hover:text-bg"
+        }`}
       >
         {editing ? "[EDITING ON]" : "[READ-ONLY]"}
         <span className="sr-only">{editing ? ". Switch editing off." : ". Switch editing on."}</span>

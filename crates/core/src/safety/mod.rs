@@ -24,7 +24,8 @@ mod trash;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::model::{Kind, Scope};
+use crate::mask::{MASK, mask_args, mask_json};
+use crate::model::{McpTransport, Scope};
 
 pub use executor::{Executor, Receipt, SafetyError};
 pub use trash::{RestoreReport, SkippedItem, Trash, TrashEntry, TrashError, TrashItem};
@@ -32,20 +33,98 @@ pub use trash::{RestoreReport, SkippedItem, Trash, TrashEntry, TrashError, Trash
 /// How long a copy stays in the trash before it is removed for good.
 pub const TRASH_DAYS: i64 = 30;
 
+/// Target location for a Claude Code rule / memory file.
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum RuleTarget {
+    /// `<project>/.claude/rules/<name>.md` or `~/.claude/rules/<name>.md`
+    ModularRule,
+    /// `<project>/CLAUDE.md` or `~/.claude/CLAUDE.md`
+    ClaudeMd,
+    /// `<project>/CLAUDE.local.md`
+    ClaudeLocalMd,
+}
+
+/// How an env var or HTTP header key should be handled when adding/editing an MCP server.
+#[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "kebab-case")]
+#[ts(export)]
+pub enum SecretFieldOp {
+    /// Keep the existing secret value from disk (never exposed to the UI).
+    Keep { key: String },
+    /// Set or replace with a new value entered by the user.
+    Set { key: String, value: String },
+}
+
+/// Typed input for adding or updating an MCP server.
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct McpServerInput {
+    pub name: String,
+    pub scope: Scope,
+    pub project: Option<String>,
+    pub transport: McpTransport,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    pub env: Vec<SecretFieldOp>,
+    pub headers: Vec<SecretFieldOp>,
+    /// Set when editing an existing MCP server.
+    pub source_entity_id: Option<String>,
+}
+
 /// What the user asked for, in tool-neutral terms.
 #[derive(Serialize, Deserialize, TS, Clone, Debug)]
-#[serde(tag = "change", rename_all = "kebab-case")]
+#[serde(
+    tag = "change",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 #[ts(export)]
 pub enum Change {
-    Create {
-        kind: Kind,
+    CreateSkill {
         scope: Scope,
         project: Option<String>,
-        name: String,
+        slug: String,
+        content: String,
+        overwrite: bool,
     },
-    Edit {
+    CreateAgent {
+        scope: Scope,
+        project: Option<String>,
+        slug: String,
+        content: String,
+        overwrite: bool,
+    },
+    CreateRule {
+        scope: Scope,
+        project: Option<String>,
+        target: RuleTarget,
+        relative_name: String,
+        content: String,
+        overwrite: bool,
+    },
+    EditMarkdown {
         entity_id: String,
         new_text: String,
+        expected_hash: String,
+    },
+    UpsertMcp {
+        input: McpServerInput,
+    },
+    CopyItem {
+        entity_id: String,
+        target_scope: Scope,
+        target_project: Option<String>,
+        new_name: Option<String>,
+        overwrite: bool,
+    },
+    PromoteSkill {
+        source_entity_id: String,
+        duplicate_entity_ids: Vec<String>,
+        overwrite_global: bool,
     },
     Delete {
         entity_ids: Vec<String>,
@@ -123,6 +202,11 @@ pub enum FileOp {
     CreateDir {
         path: String,
     },
+    /// Copy a file or folder tree (e.g. copying a skill folder to another project).
+    CopyTree {
+        from: String,
+        to: String,
+    },
 }
 
 /// A provider's description of how to carry out a [`Change`]. Showing this to
@@ -144,6 +228,47 @@ pub struct ChangePlan {
     pub reversible: bool,
     /// When set, the user must type this word to confirm.
     pub confirm_word: Option<String>,
+}
+
+impl ChangePlan {
+    /// Return a copy safe to display in the UI: any inline JSON or CLI args
+    /// that may hold secrets (such as `claude mcp add-json`) are masked.
+    pub fn redacted(&self) -> ChangePlan {
+        let mut copy = self.clone();
+        for op in &mut copy.ops {
+            match op {
+                FileOp::RunTool { args, .. } => {
+                    // Mask JSON payload in `mcp add-json` or secret CLI flags.
+                    if args.len() >= 2 && args[0] == "mcp" && args[1] == "add-json" {
+                        if let Some(last) = args.last_mut()
+                            && let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(last)
+                        {
+                            mask_json(&mut parsed);
+                            if let Ok(masked_text) = serde_json::to_string(&parsed) {
+                                *last = masked_text;
+                            } else {
+                                *last = MASK.to_string();
+                            }
+                        }
+                    } else {
+                        *args = mask_args(args);
+                    }
+                }
+                FileOp::Write { path, after, .. }
+                    if (path.ends_with(".mcp.json") || path.ends_with(".claude.json"))
+                        && let Ok(mut parsed) =
+                            serde_json::from_str::<serde_json::Value>(after) =>
+                {
+                    mask_json(&mut parsed);
+                    if let Ok(masked_text) = serde_json::to_string_pretty(&parsed) {
+                        *after = masked_text;
+                    }
+                }
+                _ => {}
+            }
+        }
+        copy
+    }
 }
 
 /// A plan waiting for the user's decision. The UI sends back only the id, so

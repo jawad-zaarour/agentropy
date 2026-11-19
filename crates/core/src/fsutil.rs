@@ -182,12 +182,99 @@ pub fn stem_of(path: &Path) -> String {
 
 /// FNV-1a, used to derive short stable ids from paths.
 pub fn fnv1a(text: &str) -> String {
+    fnv1a_bytes(text.as_bytes())
+}
+
+pub fn fnv1a_bytes(bytes: &[u8]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in text.as_bytes() {
+    for byte in bytes {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+/// Normalise CRLF to LF so content hashes match across Windows and Unix.
+pub fn normalize_lf(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// Content hash combining FNV-1a and byte length on LF-normalised text.
+pub fn content_hash(text: &str) -> String {
+    let normalized = normalize_lf(text);
+    format!("{}-{}", fnv1a(&normalized), normalized.len())
+}
+
+/// Deterministic hash of every non-hidden regular file inside a directory,
+/// ordered by relative POSIX path. Used to detect exact duplicate skills.
+pub fn dir_content_hash(dir: &Path) -> Option<String> {
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    collect_dir_bytes(dir, dir, &mut files).ok()?;
+    if files.is_empty() {
+        return None;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut acc = Vec::new();
+    for (rel, bytes) in &files {
+        acc.extend_from_slice(rel.as_bytes());
+        acc.push(0);
+        // Normalise text line endings for .md/.txt/.json files.
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            let norm = normalize_lf(text);
+            acc.extend_from_slice(norm.trim_end().as_bytes());
+        } else {
+            acc.extend_from_slice(bytes);
+        }
+        acc.push(0);
+    }
+    Some(format!("{}-{}", fnv1a_bytes(&acc), acc.len()))
+}
+
+fn collect_dir_bytes(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_dir_bytes(root, &path, out)?;
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            let rel_posix = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((rel_posix, fs::read(&path)?));
+        }
+    }
+    Ok(())
+}
+
+/// Write UTF-8 content to `path` via a temporary sibling file and rename so a
+/// partial write cannot corrupt an existing file.
+pub fn atomic_write(path: &Path, content: &str) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target path has no parent directory",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let name = name_of(path);
+    let tmp = parent.join(format!(".{name}.agentropy-tmp-{}", std::process::id()));
+    fs::write(&tmp, content.as_bytes())?;
+    if let Err(error) = fs::rename(&tmp, path) {
+        // On Windows, replacing an existing file via rename can fail on some FS;
+        // copy over or remove-then-rename after verifying tmp exists.
+        if fs::write(path, content.as_bytes()).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -199,5 +286,11 @@ mod tests {
         assert_eq!(fnv1a(""), "cbf29ce484222325");
         assert_ne!(fnv1a("a"), fnv1a("b"));
         assert_eq!(fnv1a("skill|/x/SKILL.md"), fnv1a("skill|/x/SKILL.md"));
+    }
+
+    #[test]
+    fn content_hash_normalises_line_endings() {
+        assert_eq!(content_hash("a\r\nb\r\n"), content_hash("a\nb\n"));
+        assert_ne!(content_hash("a\nb"), content_hash("a\nc"));
     }
 }

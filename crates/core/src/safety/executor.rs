@@ -9,6 +9,7 @@ use ts_rs::TS;
 
 use super::trash::{RestoreReport, Trash, TrashError};
 use super::{ChangePlan, FileOp, OwnedPaths, ToolCommand, VALUE_ARG};
+use crate::fsutil::{atomic_write, content_hash, copy_tree};
 use crate::host::Host;
 use crate::paths::project_key;
 
@@ -22,12 +23,18 @@ pub enum SafetyError {
         "The plan reaches outside the tool's own data folder ({0}). agentropy stopped; nothing was changed."
     )]
     OutsideOwnedFolders(String),
+    #[error("the file changed on disk since you opened it ({0}). Reload and try again.")]
+    Conflict(String),
+    #[error("the target already exists ({0}). Enable overwrite or choose a different name.")]
+    AlreadyExists(String),
     #[error("a safe copy could not be made, so nothing was removed: {0}")]
     Backup(#[from] TrashError),
     #[error("a copy of the definition could not be kept, so nothing was removed: {0}")]
     Value(String),
     #[error("the item could not be moved to the trash, and everything was put back: {0}")]
     Move(String),
+    #[error("could not write the file ({0}): {1}")]
+    Write(String, String),
     #[error("{0}")]
     Tool(String),
 }
@@ -89,15 +96,13 @@ impl Executor {
 
     /// Carry out a plan, in a fixed order whatever order the plan lists:
     ///
-    /// 1. every safe copy (`Backup`, `KeepValue`);
-    /// 2. every move into the trash (`Trash`);
-    /// 3. the tool's own commands (`RunTool`).
+    /// 1. validate every path against `owned` and check preconditions (`before_hash`, existence);
+    /// 2. every safe copy (`Backup`, `KeepValue`) and move (`Trash`) into trash;
+    /// 3. directory creation, tree copies, and atomic file writes (`CreateDir`, `CopyTree`, `Write`);
+    /// 4. the tool's own commands (`RunTool`).
     ///
-    /// `owned` is what belongs to the tool: a plan that copies, moves or
-    /// reads anything else is refused before anything happens.
-    ///
-    /// If a copy or a move fails, what was moved is put back and nothing is
-    /// removed. If a command fails, the copies stay in the trash.
+    /// `owned` is what belongs to the tool: a plan that touches anything else
+    /// is refused before anything happens.
     pub fn apply(
         &self,
         host: &Host,
@@ -112,7 +117,11 @@ impl Executor {
         let mut copies: Vec<&str> = Vec::new();
         let mut values: Vec<Value> = Vec::new();
         let mut moves: Vec<&str> = Vec::new();
+        let mut dirs: Vec<&str> = Vec::new();
+        let mut tree_copies: Vec<(&str, &str)> = Vec::new();
+        let mut writes: Vec<(&str, Option<&str>, &str)> = Vec::new();
         let mut commands: Vec<(&str, &[String], Option<&str>)> = Vec::new();
+
         for op in &plan.ops {
             match op {
                 FileOp::Backup { path } => copies.push(path),
@@ -128,14 +137,15 @@ impl Executor {
                     undo,
                 }),
                 FileOp::Trash { path } => moves.push(path),
+                FileOp::CreateDir { path } => dirs.push(path),
+                FileOp::CopyTree { from, to } => tree_copies.push((from, to)),
+                FileOp::Write {
+                    path,
+                    before_hash,
+                    after,
+                } => writes.push((path, before_hash.as_deref(), after)),
                 FileOp::RunTool { program, args, cwd } => {
                     commands.push((program, args, cwd.as_deref()))
-                }
-                FileOp::Write { .. } | FileOp::CreateDir { .. } => {
-                    return Err(SafetyError::Unsupported(
-                        "Editing files directly is not available in this version. Nothing was changed."
-                            .to_string(),
-                    ));
                 }
             }
         }
@@ -149,20 +159,76 @@ impl Executor {
         let roots = keys(&owned.roots);
         let files = keys(&owned.files);
         let documents = keys(&owned.documents);
-        for path in copies.iter().chain(moves.iter()) {
+        let is_owned = |path: &str| -> bool {
             let key = project_key(path, host.os);
-            let inside = roots
+            if climbs(&key) {
+                return false;
+            }
+            roots
                 .iter()
-                .any(|root| key.starts_with(&format!("{root}/")))
-                || files.contains(&key);
-            if !inside || climbs(&key) {
+                .any(|root| key == *root || key.starts_with(&format!("{root}/")))
+                || files.contains(&key)
+        };
+
+        let is_writable = |path: &str| -> bool {
+            let key = project_key(path, host.os);
+            if climbs(&key) {
+                return false;
+            }
+            is_owned(path) || (documents.contains(&key) && key.ends_with("/.mcp.json"))
+        };
+
+        for path in copies.iter().chain(moves.iter()).chain(dirs.iter()) {
+            if !is_owned(path) {
                 return Err(SafetyError::OutsideOwnedFolders((*path).to_string()));
+            }
+        }
+        for (path, _, _) in &writes {
+            if !is_writable(path) {
+                return Err(SafetyError::OutsideOwnedFolders((*path).to_string()));
+            }
+        }
+        for (from, to) in &tree_copies {
+            if !is_owned(from) {
+                return Err(SafetyError::OutsideOwnedFolders((*from).to_string()));
+            }
+            if !is_owned(to) {
+                return Err(SafetyError::OutsideOwnedFolders((*to).to_string()));
+            }
+            if !Path::new(from).exists() {
+                return Err(SafetyError::Write(
+                    (*from).to_string(),
+                    "source folder or file does not exist".to_string(),
+                ));
             }
         }
         for value in &values {
             let key = project_key(value.path, host.os);
             if !documents.contains(&key) || climbs(&key) {
                 return Err(SafetyError::OutsideOwnedFolders(value.path.to_string()));
+            }
+        }
+
+        // Verify write preconditions (hash match / no accidental clobber) before touching disk.
+        let copy_keys: Vec<String> = copies
+            .iter()
+            .chain(moves.iter())
+            .map(|p| project_key(p, host.os))
+            .collect();
+        for (path, before_hash, _) in &writes {
+            let target = Path::new(path);
+            let target_key = project_key(path, host.os);
+            let backed_up = copy_keys
+                .iter()
+                .any(|k| target_key == *k || target_key.starts_with(&format!("{k}/")));
+            if let Some(expected) = before_hash {
+                let current = std::fs::read_to_string(target)
+                    .map_err(|_| SafetyError::Conflict((*path).to_string()))?;
+                if content_hash(&current) != *expected {
+                    return Err(SafetyError::Conflict((*path).to_string()));
+                }
+            } else if target.exists() && !backed_up {
+                return Err(SafetyError::AlreadyExists((*path).to_string()));
             }
         }
 
@@ -183,29 +249,78 @@ impl Executor {
         }
 
         let mut kept = None;
-        if !copies.is_empty() || !moves.is_empty() || !kept_values.is_empty() {
-            let mut writer = self.trash.begin(&plan.summary, provider)?;
-            for path in &copies {
-                if let Err(error) = writer.keep(Path::new(path)) {
-                    writer.abort();
-                    return Err(SafetyError::Backup(error));
+        let has_trash_ops = !copies.is_empty() || !moves.is_empty() || !kept_values.is_empty();
+        if has_trash_ops || !dirs.is_empty() || !tree_copies.is_empty() {
+            if has_trash_ops {
+                let mut writer = self.trash.begin(&plan.summary, provider)?;
+                for path in &copies {
+                    if let Err(error) = writer.keep(Path::new(path)) {
+                        writer.abort();
+                        return Err(SafetyError::Backup(error));
+                    }
+                }
+                for (value, text) in &kept_values {
+                    let label = format!("{} (in {})", value.name, value.path);
+                    if let Err(error) =
+                        writer.keep_value(&label, value.name, text, value.undo.clone())
+                    {
+                        writer.abort();
+                        return Err(SafetyError::Backup(error));
+                    }
+                }
+                // Move any destination paths out of the way before CopyTree runs,
+                // while keeping source paths on disk until after CopyTree succeeds.
+                let tree_dest_keys: Vec<String> = tree_copies
+                    .iter()
+                    .map(|(_, to)| project_key(to, host.os))
+                    .collect();
+                let mut deferred_moves: Vec<&str> = Vec::new();
+                for path in &moves {
+                    let key = project_key(path, host.os);
+                    if tree_dest_keys.contains(&key) {
+                        if let Err(error) = writer.take(Path::new(path)) {
+                            writer.abort();
+                            return Err(SafetyError::Move(error.to_string()));
+                        }
+                    } else {
+                        deferred_moves.push(path);
+                    }
+                }
+                for dir in &dirs {
+                    if let Err(error) = std::fs::create_dir_all(Path::new(dir)) {
+                        writer.abort();
+                        return Err(SafetyError::Write((*dir).to_string(), error.to_string()));
+                    }
+                }
+                for (from, to) in &tree_copies {
+                    if let Err(error) = copy_tree(Path::new(from), Path::new(to)) {
+                        writer.abort();
+                        return Err(SafetyError::Write((*to).to_string(), error.to_string()));
+                    }
+                }
+                for path in deferred_moves {
+                    if let Err(error) = writer.take(Path::new(path)) {
+                        writer.abort();
+                        return Err(SafetyError::Move(error.to_string()));
+                    }
+                }
+                kept = Some(writer.commit()?);
+            } else {
+                for dir in &dirs {
+                    std::fs::create_dir_all(Path::new(dir)).map_err(|error| {
+                        SafetyError::Write((*dir).to_string(), error.to_string())
+                    })?;
+                }
+                for (from, to) in &tree_copies {
+                    copy_tree(Path::new(from), Path::new(to)).map_err(|error| {
+                        SafetyError::Write((*to).to_string(), error.to_string())
+                    })?;
                 }
             }
-            for (value, text) in &kept_values {
-                let label = format!("{} (in {})", value.name, value.path);
-                if let Err(error) = writer.keep_value(&label, value.name, text, value.undo.clone())
-                {
-                    writer.abort();
-                    return Err(SafetyError::Backup(error));
-                }
-            }
-            for path in &moves {
-                if let Err(error) = writer.take(Path::new(path)) {
-                    writer.abort();
-                    return Err(SafetyError::Move(error.to_string()));
-                }
-            }
-            kept = Some(writer.commit()?);
+        }
+        for (path, _, after) in writes {
+            atomic_write(Path::new(path), after)
+                .map_err(|error| SafetyError::Write(path.to_string(), error.to_string()))?;
         }
 
         let mut tool_output = String::new();

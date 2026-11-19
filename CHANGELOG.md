@@ -23,5 +23,11 @@ All notable changes to agentropy are recorded here. The format follows [Keep a C
 - An editing switch in the top bar. agentropy is read-only at every start.
 - Open sessions are detected and shown on projects and sessions.
 - The projects list shows each project's path, so projects with the same name can be told apart.
-- Terminal-style UI with GREEN, AMBER and PAPER themes, full keyboard operation and reduced-motion support.
-- Fixture-based tests for the core, a contrast test for the themes, and CI on Windows, macOS and Linux.
+- Terminal-style WebTUI / Monospace Web UI with DARK and PAPER themes, full keyboard operation, `Ctrl+K` command palette, and reduced-motion support.
+- Suppressed native WebView2 right-click menu (`Share`, `Save as`, `Print`), replacing it with custom row actions and text copy/paste menus.
+- Create, edit, and copy Claude Code skills, subagents (including delete with 30-day Trash restore), and best-practices rules (`CLAUDE.md`, `CLAUDE.local.md`, `.claude/rules/*.md` with `paths:` glob frontmatter and starter templates) for Global (`~/.claude`) or specific project scope.
+- Add, edit, and copy MCP servers across User (`~/.claude.json`), Project Shared (`.mcp.json`), and Project Local scopes while preserving masked secrets on disk and redacting plans sent to the UI.
+- Markdown Preview (`react-markdown` + `remark-gfm` + YAML frontmatter table) and Editor mode (`Ctrl+S` direct save with automatic 30-day Trash backup and `before_hash` conflict detection).
+- Duplicate Skills finder screen to detect exact duplicate skills across projects, diff same-name variants, and promote exact duplicates to Global (`~/.claude/skills/`) while trashing redundant project copies.
+- Enhanced Map with `JUMP>` search, `100%` / `75%` zoom, `OPEN PROJECTS`, and expandable `INHERITED (GLOBAL & PLUGINS)` per project.
+- Fixture-based tests for the core (`claude_fixture`, `claude_delete`, `claude_v2`), contrast tests for `DARK` and `PAPER`, and Vitest unit tests.

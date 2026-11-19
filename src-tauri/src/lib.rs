@@ -8,10 +8,17 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use agentropy_core::providers::claude::{
+    PROVIDER as CLAUDE_PROVIDER, analyze_duplicate_skills, diff_skills as core_diff_skills,
+    get_mcp_edit_draft as core_mcp_draft,
+};
 use agentropy_core::safety::{
     Change, ChangePlan, Executor, PendingPlan, Receipt, RestoreReport, Trash, TrashEntry,
 };
-use agentropy_core::{Body, Host, Inventory, Page, Registry, ScanRequest, scan_all};
+use agentropy_core::{
+    Body, DuplicateSkillGroup, Entity, Host, Inventory, McpEditDraft, Page, Registry, ScanRequest,
+    SkillDiff, scan_all,
+};
 
 const EDITING_OFF: &str = "Editing is off. Switch it on in the top bar first.";
 
@@ -96,44 +103,181 @@ fn set_editing(state: State<'_>, enabled: bool) -> bool {
     enabled
 }
 
+fn last_scan_entities(shared: &Shared) -> Result<Vec<Entity>, String> {
+    locked(&shared.last_scan)
+        .as_ref()
+        .map(|inventory| inventory.entities.clone())
+        .ok_or_else(|| "Scan first.".to_string())
+}
+
+fn queue_plan(shared: &Shared, provider_id: &str, change: &Change) -> Result<PendingPlan, String> {
+    if shared.executor.is_read_only() {
+        return Err(EDITING_OFF.to_string());
+    }
+    let entities = last_scan_entities(shared)?;
+    let provider = shared
+        .registry
+        .get(provider_id)
+        .ok_or("The provider for this item is not available.")?;
+    let plan = provider
+        .plan(&shared.host, change, &entities)
+        .map_err(|error| error.to_string())?;
+
+    let plan_id = format!("plan-{}", shared.next_plan.fetch_add(1, Ordering::SeqCst));
+    let mut waiting = locked(&shared.pending);
+    waiting.push(Pending {
+        plan_id: plan_id.clone(),
+        provider: provider_id.to_string(),
+        plan: plan.clone(),
+    });
+    if waiting.len() > MAX_PENDING {
+        waiting.remove(0);
+    }
+    Ok(PendingPlan {
+        plan_id,
+        plan: plan.redacted(),
+    })
+}
+
+fn provider_for_change<'a>(change: &Change, entities: &'a [Entity]) -> Result<&'a str, String> {
+    let target_id = match change {
+        Change::EditMarkdown { entity_id, .. }
+        | Change::CopyItem { entity_id, .. }
+        | Change::PromoteSkill {
+            source_entity_id: entity_id,
+            ..
+        } => Some(entity_id.as_str()),
+        Change::UpsertMcp { input } => input.source_entity_id.as_deref(),
+        Change::Delete { entity_ids } => entity_ids.first().map(String::as_str),
+        Change::CreateSkill { .. } | Change::CreateAgent { .. } | Change::CreateRule { .. } => None,
+    };
+    if let Some(id) = target_id {
+        let entity = entities
+            .iter()
+            .find(|entity| entity.id == id)
+            .ok_or("This item is no longer in the inventory. Rescan and try again.")?;
+        Ok(entity.provider.as_str())
+    } else {
+        Ok(CLAUDE_PROVIDER)
+    }
+}
+
 /// Work out what deleting an item would do, without doing it.
 #[tauri::command]
 async fn plan_delete(state: State<'_>, id: String) -> Result<PendingPlan, String> {
     let shared = state.inner().clone();
     background(move || {
+        let entities = last_scan_entities(&shared)?;
+        let provider_id = entities
+            .iter()
+            .find(|entity| entity.id == id)
+            .map(|entity| entity.provider.clone())
+            .ok_or("This item is no longer in the inventory. Rescan and try again.")?;
+        let change = Change::Delete {
+            entity_ids: vec![id],
+        };
+        queue_plan(&shared, &provider_id, &change)
+    })
+    .await
+}
+
+/// Plan any create, edit, copy, promote, or delete change without modifying disk.
+#[tauri::command]
+async fn plan_change(state: State<'_>, change: Change) -> Result<PendingPlan, String> {
+    let shared = state.inner().clone();
+    background(move || {
+        let entities = last_scan_entities(&shared)?;
+        let provider_id = provider_for_change(&change, &entities)?.to_string();
+        queue_plan(&shared, &provider_id, &change)
+    })
+    .await
+}
+
+/// Save an edited Markdown item directly, keeping a 30-day backup in Trash and
+/// verifying `expected_hash` so concurrent external edits are never clobbered.
+#[tauri::command]
+async fn save_markdown(
+    state: State<'_>,
+    entity_id: String,
+    new_text: String,
+    expected_hash: String,
+) -> Result<Receipt, String> {
+    let shared = state.inner().clone();
+    background(move || {
         if shared.executor.is_read_only() {
             return Err(EDITING_OFF.to_string());
         }
-        let entities = locked(&shared.last_scan)
-            .as_ref()
-            .map(|inventory| inventory.entities.clone())
-            .ok_or("Scan first.")?;
+        let entities = last_scan_entities(&shared)?;
         let entity = entities
             .iter()
-            .find(|entity| entity.id == id)
+            .find(|e| e.id == entity_id)
             .ok_or("This item is no longer in the inventory. Rescan and try again.")?;
         let provider = shared
             .registry
             .get(&entity.provider)
             .ok_or("The provider for this item is not available.")?;
-        let change = Change::Delete {
-            entity_ids: vec![id.clone()],
+        let change = Change::EditMarkdown {
+            entity_id,
+            new_text,
+            expected_hash,
         };
         let plan = provider
             .plan(&shared.host, &change, &entities)
             .map_err(|error| error.to_string())?;
+        let owned = provider.owned_paths(&shared.host, &entities);
+        shared
+            .executor
+            .apply(&shared.host, &entity.provider, &plan, &owned)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
 
-        let plan_id = format!("plan-{}", shared.next_plan.fetch_add(1, Ordering::SeqCst));
-        let mut waiting = locked(&shared.pending);
-        waiting.push(Pending {
-            plan_id: plan_id.clone(),
-            provider: entity.provider.clone(),
-            plan: plan.clone(),
-        });
-        if waiting.len() > MAX_PENDING {
-            waiting.remove(0);
-        }
-        Ok(PendingPlan { plan_id, plan })
+/// Analyse duplicated and conflicting skills across all scanned projects.
+#[tauri::command]
+async fn find_duplicate_skills(state: State<'_>) -> Result<Vec<DuplicateSkillGroup>, String> {
+    let shared = state.inner().clone();
+    background(move || {
+        let entities = last_scan_entities(&shared)?;
+        Ok(analyze_duplicate_skills(&shared.host, &entities))
+    })
+    .await
+}
+
+/// Return a line-by-line diff between two skills.
+#[tauri::command]
+async fn diff_skills(
+    state: State<'_>,
+    left_id: String,
+    right_id: String,
+) -> Result<SkillDiff, String> {
+    let shared = state.inner().clone();
+    background(move || {
+        let entities = last_scan_entities(&shared)?;
+        let left = entities
+            .iter()
+            .find(|e| e.id == left_id)
+            .ok_or("Left skill is no longer in the inventory.")?;
+        let right = entities
+            .iter()
+            .find(|e| e.id == right_id)
+            .ok_or("Right skill is no longer in the inventory.")?;
+        core_diff_skills(&shared.host, &entities, left, right).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+/// Return UI-safe editable fields (with secrets masked) for an MCP server.
+#[tauri::command]
+async fn get_mcp_edit_draft(state: State<'_>, id: String) -> Result<McpEditDraft, String> {
+    let shared = state.inner().clone();
+    background(move || {
+        let entities = last_scan_entities(&shared)?;
+        let entity = entities
+            .iter()
+            .find(|e| e.id == id)
+            .ok_or("This MCP server is no longer in the inventory.")?;
+        core_mcp_draft(&shared.host, entity).map_err(|e| e.to_string())
     })
     .await
 }
@@ -246,6 +390,11 @@ pub fn run() {
             read_entity,
             set_editing,
             plan_delete,
+            plan_change,
+            save_markdown,
+            find_duplicate_skills,
+            diff_skills,
+            get_mcp_edit_draft,
             apply_plan,
             list_trash,
             restore_trash,

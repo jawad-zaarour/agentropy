@@ -4,6 +4,7 @@ import { sampleInventory } from "../../lib/sample";
 import {
   buildIndex,
   childrenOf,
+  findJumpTarget,
   GROUP_LIMIT,
   initialExpanded,
   type MapIndex,
@@ -139,13 +140,15 @@ describe("the map of a machine", () => {
     expect(labels(childrenOf(index, walk(index, plugin, "SKILLS")))).toEqual(["paint"]);
   });
 
-  it("groups a project's own items and says what else is loaded there", () => {
+  it("groups a project's own items and expands inherited global & plugin items", () => {
     const { index } = machine();
     const project = walk(index, rootNode(index, null), "PROJECTS", "app");
     expect(project.note).toBe("2 SESSIONS");
     const children = childrenOf(index, project);
-    expect(labels(children)).toEqual(["SESSIONS", "MEMORY", "SKILLS", "PLUS EVERY-PROJECT ITEMS AND PLUGINS"]);
-    expect(children[children.length - 1].type).toBe("note");
+    expect(labels(children)).toEqual(["SESSIONS", "MEMORY", "SKILLS", "INHERITED (GLOBAL & PLUGINS)"]);
+    expect(children[children.length - 1].type).toBe("group");
+    const inherited = childrenOf(index, children[children.length - 1]);
+    expect(inherited.every((n) => n.type === "ref")).toBe(true);
     // Newest session first.
     expect(labels(childrenOf(index, children[0]))).toEqual(["Second talk", "First talk"]);
   });
@@ -301,5 +304,12 @@ describe("on the sample data", () => {
         expect(index.byId.has(node.entityId), node.id).toBe(true);
       }
     }
+  });
+
+  it("finds ancestor paths for jump queries", () => {
+    const found = findJumpTarget(index, root, "code-review");
+    expect(found).not.toBeNull();
+    expect(found!.expandIds).toContain("root");
+    expect(found!.targetId).toContain("e:");
   });
 });

@@ -42,6 +42,7 @@ type Spec =
   | { t: "entity"; id: string; withOwner: boolean }
   | { t: "uses"; session: string; list: UseList }
   | { t: "used-in"; id: string }
+  | { t: "inherited" }
   | { t: "leaf" };
 
 export interface MapNode {
@@ -509,16 +510,21 @@ export function childrenOf(index: MapIndex, parent: MapNode, limit: number = GRO
       }
       if (entity.kind === "project") {
         const owner: Owner = { where: "project", key: entity.project ?? "" };
+        const inheritedCount = index.global.length + index.plugins.length;
         return [
           ...present(PROJECT_KINDS.map((kind) => groupNode(index, parent.id, owner, kind))),
-          node({
-            id: `${parent.id}/also`,
-            type: "note",
-            label: "PLUS EVERY-PROJECT ITEMS AND PLUGINS",
-            help: HELP.alsoApplies,
-            spec: { t: "leaf" },
-          }),
-        ];
+          inheritedCount > 0
+            ? node({
+                id: `${parent.id}/inherited`,
+                type: "group",
+                label: "INHERITED (GLOBAL & PLUGINS)",
+                note: formatCount(inheritedCount),
+                expandable: true,
+                help: HELP.alsoApplies,
+                spec: { t: "inherited" },
+              })
+            : null,
+        ].filter((item): item is MapNode => item !== null);
       }
       const children: (MapNode | null)[] = [];
       if (entity.kind === "session") {
@@ -601,6 +607,15 @@ export function childrenOf(index: MapIndex, parent: MapNode, limit: number = GRO
       return shown;
     }
 
+    case "inherited": {
+      const all = [...index.global, ...index.plugins].sort(byName);
+      const shown = all.slice(0, limit).map((entity) => entityNode(index, parent.id, entity, "ref", "APPLIES HERE"));
+      if (all.length > limit) {
+        shown.push(moreNode(parent.id, all.length - limit));
+      }
+      return shown;
+    }
+
     case "leaf":
       return [];
   }
@@ -668,4 +683,74 @@ export function pathTo(visible: VisibleNode[], id: string): VisibleNode[] {
     current = current.parentId === null ? undefined : byId.get(current.parentId);
   }
   return path;
+}
+
+/**
+ * Find the ancestor node IDs to expand so the first entity matching `query`
+ * becomes visible and selected in the map. Pure and bounded to ownership tree.
+ */
+export function findJumpTarget(
+  index: MapIndex,
+  root: MapNode,
+  query: string,
+): { expandIds: string[]; targetId: string } | null {
+  const needle = query.trim().toLowerCase();
+  if (!needle) {
+    return null;
+  }
+  const match = index.inventory.entities
+    .slice()
+    .sort(byName)
+    .find((e) => e.name.toLowerCase().includes(needle) || (e.description ?? "").toLowerCase().includes(needle));
+  if (!match) {
+    return null;
+  }
+
+  // If focused on a project/item, fall back to building from whole machine root if needed.
+  const baseId = root.id;
+  if (root.spec.t !== "root") {
+    return null;
+  }
+
+  const plugin = index.providedBy.get(match.id);
+  if (plugin) {
+    const pluginId = `${baseId}/plugins/e:${plugin.id}`;
+    return {
+      expandIds: [baseId, `${baseId}/plugins`, pluginId, `${pluginId}/g:${match.kind}`],
+      targetId: `${pluginId}/g:${match.kind}/e:${match.id}`,
+    };
+  }
+  if (match.kind === "plugin") {
+    return {
+      expandIds: [baseId, `${baseId}/plugins`],
+      targetId: `${baseId}/plugins/e:${match.id}`,
+    };
+  }
+  if (match.kind === "project") {
+    return {
+      expandIds: [baseId, `${baseId}/projects`],
+      targetId: `${baseId}/projects/e:${match.id}`,
+    };
+  }
+  if (match.project !== null && index.projectByKey.has(match.project)) {
+    const proj = index.projectByKey.get(match.project)!;
+    const projNodeId = `${baseId}/projects/e:${proj.id}`;
+    const groupNodeId = `${projNodeId}/g:${match.kind}`;
+    return {
+      expandIds: [baseId, `${baseId}/projects`, projNodeId, groupNodeId],
+      targetId: `${groupNodeId}/e:${match.id}`,
+    };
+  }
+  if (match.project === null && (match.scope === "user" || match.scope === "managed")) {
+    const groupNodeId = `${baseId}/global/g:${match.kind}`;
+    return {
+      expandIds: [baseId, `${baseId}/global`, groupNodeId],
+      targetId: `${groupNodeId}/e:${match.id}`,
+    };
+  }
+  const groupNodeId = `${baseId}/other/g:${match.kind}`;
+  return {
+    expandIds: [baseId, `${baseId}/other`, groupNodeId],
+    targetId: `${groupNodeId}/e:${match.id}`,
+  };
 }

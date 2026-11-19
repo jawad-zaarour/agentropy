@@ -14,16 +14,17 @@ agentropy reads files that can hold sensitive material: conversation transcripts
 **Changing**
 
 - **Read-only at every start.** The one component allowed to act (`safety::Executor`) refuses everything until editing is switched on in the top bar, and the switch resets when the app closes.
-- **Two kinds of change exist**, and neither rewrites a file:
-  - *Deleting a session* moves its transcript, its companion folder and its checkpoint snapshots into agentropy's trash. No program is run.
-  - *Deleting a project's records* runs Claude Code's own `claude purge <path>`, after showing that command's dry-run output. Before the purge, the transcript folders and checkpoint snapshots it will remove are copied into the trash and the copy is verified; if the copy fails, nothing is removed.
-- **Every change needs an explicit confirmation** of a plan that lists the steps and the files involved.
-- **Confined to the tool's own folder.** The executor refuses to copy or move anything outside Claude Code's data folder (`~/.claude`), including paths that climb out with `..`. Project folders and `~/.claude.json` are outside it. Session ids are used as folder names only when they are plain names.
-- **Refusals.** A session that is registered as open, or whose transcript was written to in the last two minutes, cannot be deleted. A project with an open session cannot be deleted. When a project's transcript folder is shared with another project, the user must type the project name.
-- **A failed move is undone.** If one file of a session cannot be moved, the files already moved are put back.
-- **The project's own folder is never involved.** Only Claude Code's records about it are.
+- **All mutations run through `safety::Executor` with Trash backups:**
+  - *Creating, editing, and copying* skills, subagents, rules/`CLAUDE.md`, and Markdown items use `CreateDir`, `CopyTree`, and atomic `Write` after backing up any replaced file to Trash for 30 days. Direct Markdown edits verify `before_hash` so concurrent external edits are never clobbered.
+  - *Adding, editing, and copying MCP servers* preserves existing secret `env` and `headers` values inside the Rust core (`SecretFieldOp::Keep`) without ever exposing secrets to the UI, and `ChangePlan::redacted()` masks any secret-bearing arguments or JSON before returning a plan preview to the UI.
+  - *Deleting a session, skill, subagent, or memory/rule file* moves its files into agentropy's 30-day trash.
+  - *Deleting a project's records or removing an MCP server* keeps a verified copy/definition in Trash first, then invokes Claude Code's own `claude purge` or `claude mcp remove`.
+- **Every plan previews what will happen** (and direct Markdown saves create a 30-day Trash backup + `before_hash` check).
+- **Confined to Claude Code's owned paths.** `Executor` refuses to copy, move, or write anything outside `~/.claude`, `<project>/.claude`, `<project>/CLAUDE.md`, `<project>/CLAUDE.local.md`, and `<project>/.mcp.json` (and never modifies `~/.claude.json` directly—only via `claude` CLI), rejecting `..` traversal segments.
+- **Refusals.** A session that is registered as open, or whose transcript was written to in the last two minutes, cannot be deleted. A project with an open session cannot be deleted. When a project's transcript folder is shared with another project, the user must type the project name. Plugin, managed, built-in, synced, symlinked, and `AGENTS.md` files are refused for edits/deletes.
+- **A failed move or copy is rolled back.** If any step in `TrashWriter` / `CopyTree` fails, the writer aborts and restores moved files.
 - **Copies expire after 30 days.**
-- **The UI cannot choose what runs.** It sends an item id to get a plan, and a plan id to apply it. Paths, programs and arguments are decided in the core, and a plan can be applied once.
+- **The UI cannot choose arbitrary paths.** Plans are derived in `agentropy-core` from scanned entity IDs and validated slugs/project keys, and each `PendingPlan` can be applied at most once.
 - **Restoring never overwrites.** An item whose original path is occupied stays in the trash.
 
 **Always**
@@ -31,7 +32,7 @@ agentropy reads files that can hold sensitive material: conversation transcripts
 - **No network.** The desktop shell registers no HTTP, shell or file-system plugins.
 - **A strict content security policy** limits the UI to its own bundled scripts, styles and fonts.
 
-These properties are covered by tests in `crates/core` (see `tests/claude_fixture.rs`, `tests/claude_delete.rs`, `src/mask.rs`, `src/host.rs`).
+These properties are covered by tests in `crates/core` (see `tests/claude_fixture.rs`, `tests/claude_delete.rs`, `tests/claude_v2.rs`, `src/mask.rs`, `src/host.rs`).
 
 ## What it does not protect against
 

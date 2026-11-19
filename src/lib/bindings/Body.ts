@@ -11,4 +11,16 @@ language: string, truncated: boolean,
 /**
  * True when secret-looking values were replaced before display.
  */
-masked: boolean, };
+masked: boolean, 
+/**
+ * Optimistic concurrency hash for editable text files.
+ */
+contentHash: string | null, 
+/**
+ * True when the item can be edited directly in the editor.
+ */
+editable: boolean, 
+/**
+ * Explanation shown when editing is disabled.
+ */
+readonlyReason: string | null, };

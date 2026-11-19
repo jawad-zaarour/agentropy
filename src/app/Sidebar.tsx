@@ -5,12 +5,14 @@ export type View =
   | { type: "overview" }
   /** The map, centred on one item (`focus`) or on the whole machine. */
   | { type: "map"; focus: string | null }
+  | { type: "duplicates" }
   | { type: "kind"; kind: Kind }
   | { type: "trash" };
 
 interface SidebarProps {
   inventory: Inventory | null;
   trashCount: number;
+  duplicateCount: number;
   view: View;
   onView: (view: View) => void;
 }
@@ -23,13 +25,11 @@ interface MenuButtonProps {
   label: string;
   selected: boolean;
   count?: number;
+  badgeTone?: "plain" | "accent";
   onClick: () => void;
 }
 
-function MenuButton({ label, selected, count, onClick }: MenuButtonProps) {
-  // The selected entry is inverse video and carries a ">" marker, so it does
-  // not depend on colour. Its focus ring is drawn inside, in the background
-  // colour, to stay visible on the inverted strip.
+function MenuButton({ label, selected, count, badgeTone = "plain", onClick }: MenuButtonProps) {
   const tone = selected
     ? "bg-fg font-semibold text-bg focus-visible:outline-bg"
     : `hover:bg-raised ${count === 0 ? "text-dim" : ""}`;
@@ -44,7 +44,11 @@ function MenuButton({ label, selected, count, onClick }: MenuButtonProps) {
         {selected ? ">" : ""}
       </span>
       <span className="min-w-0 flex-1 truncate">{label}</span>
-      {count !== undefined && <span className="shrink-0">{formatCount(count)}</span>}
+      {count !== undefined && (
+        <span className={`shrink-0 ${!selected && badgeTone === "accent" && count > 0 ? "text-accent font-semibold" : ""}`}>
+          {formatCount(count)}
+        </span>
+      )}
     </button>
   );
 }
@@ -64,7 +68,7 @@ function viewValue(view: View): string {
 }
 
 function viewFromValue(value: string): View {
-  if (value === "overview" || value === "trash") {
+  if (value === "overview" || value === "trash" || value === "duplicates") {
     return { type: value };
   }
   if (value === "map") {
@@ -73,23 +77,30 @@ function viewFromValue(value: string): View {
   return { type: "kind", kind: value as Kind };
 }
 
-/** Section navigation, styled as a terminal menu. */
-export function Sidebar({ inventory, trashCount, view, onView }: SidebarProps) {
+/** Section navigation, styled as a WebTUI menu. */
+export function Sidebar({ inventory, trashCount, duplicateCount, view, onView }: SidebarProps) {
   return (
     <>
-      {/* Wide windows: the menu. */}
+      {/* Wide windows: persistent vertical sidebar. */}
       <nav
         aria-label="Sections"
-        className="crt-chrome hidden w-52 shrink-0 flex-col overflow-y-auto border-r border-line py-2 text-sm md:flex lg:w-60"
+        className="hidden w-52 shrink-0 flex-col overflow-y-auto border-r border-line bg-bg py-2 text-sm md:flex lg:w-60"
       >
         <MenuButton label="OVERVIEW" selected={view.type === "overview"} onClick={() => onView({ type: "overview" })} />
         <MenuButton label="MAP" selected={view.type === "map"} onClick={() => onView({ type: "map", focus: null })} />
+        <MenuButton
+          label="DUPLICATES"
+          count={duplicateCount}
+          badgeTone="accent"
+          selected={view.type === "duplicates"}
+          onClick={() => onView({ type: "duplicates" })}
+        />
         <Heading>INVENTORY</Heading>
         <ul>
           {KIND_ORDER.map((kind) => (
             <li key={kind}>
               <MenuButton
-                label={KIND_LABEL[kind]}
+                label={kind === "memory" ? "MEMORY & RULES" : KIND_LABEL[kind]}
                 count={countOf(inventory, kind)}
                 selected={view.type === "kind" && view.kind === kind}
                 onClick={() => onView({ type: "kind", kind })}
@@ -97,7 +108,7 @@ export function Sidebar({ inventory, trashCount, view, onView }: SidebarProps) {
             </li>
           ))}
         </ul>
-        <Heading>KEPT COPIES</Heading>
+        <Heading>SAFETY</Heading>
         <MenuButton
           label="TRASH"
           count={trashCount}
@@ -106,8 +117,8 @@ export function Sidebar({ inventory, trashCount, view, onView }: SidebarProps) {
         />
       </nav>
 
-      {/* Narrow windows: the same choices in one native control. */}
-      <nav aria-label="Sections" className="crt-chrome shrink-0 border-b border-line px-3 py-1 text-sm md:hidden">
+      {/* Narrow windows: native dropdown selector. */}
+      <nav aria-label="Sections" className="shrink-0 border-b border-line bg-bg px-3 py-1 text-sm md:hidden">
         <label>
           <span className="text-dim">SECTION </span>
           <select
@@ -117,9 +128,10 @@ export function Sidebar({ inventory, trashCount, view, onView }: SidebarProps) {
           >
             <option value="overview">OVERVIEW</option>
             <option value="map">MAP</option>
+            <option value="duplicates">DUPLICATES ({duplicateCount})</option>
             {KIND_ORDER.map((kind) => (
               <option key={kind} value={kind}>
-                {KIND_LABEL[kind]} ({countOf(inventory, kind)})
+                {kind === "memory" ? "MEMORY & RULES" : KIND_LABEL[kind]} ({countOf(inventory, kind)})
               </option>
             ))}
             <option value="trash">TRASH ({trashCount})</option>

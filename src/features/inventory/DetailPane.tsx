@@ -3,13 +3,20 @@ import { Panel } from "../../components/ui/Panel";
 import { ScopeTag, StatusTag, Tag } from "../../components/ui/Tag";
 import { type Body, type Entity, errorText, readEntity } from "../../lib/api";
 import { attrLabel, attrValue, formatBytes, formatTime, KIND_TAG, surfaceLabel } from "../../lib/format";
+import { MarkdownEditor } from "../editors/MarkdownEditor";
+import { MarkdownView } from "../editors/MarkdownView";
 
 type Loaded = { id: string; body: Body } | { id: string; message: string };
+type MdMode = "preview" | "edit" | "raw";
 
 interface DetailPaneProps {
   entity: Entity | null;
   projectName: string | null;
   className?: string;
+  /** Incrementing token to force reloading the active item's body after a save. */
+  reloadToken?: number;
+  /** Called when the user clicks Save inside Editor mode. */
+  onSaveMarkdown?: (entity: Entity, newText: string, expectedHash: string) => Promise<void>;
   /** Buttons for what can be done with this item, shown under its name. */
   actions?: React.ReactNode;
 }
@@ -23,12 +30,23 @@ function Fact({ label, children }: { label: string; children: React.ReactNode })
   );
 }
 
-/** Everything known about the selected item, then its content. */
-export function DetailPane({ entity, projectName, className = "", actions }: DetailPaneProps) {
+/** Everything known about the selected item, plus Markdown Preview / Editor modes. */
+export function DetailPane({
+  entity,
+  projectName,
+  className = "",
+  reloadToken = 0,
+  onSaveMarkdown,
+  actions,
+}: DetailPaneProps) {
   const [loaded, setLoaded] = useState<Loaded | null>(null);
+  const [mdMode, setMdMode] = useState<MdMode>("preview");
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const entityId = entity?.id ?? null;
 
   useEffect(() => {
+    setSaveError(null);
     if (entityId === null) {
       return;
     }
@@ -47,7 +65,14 @@ export function DetailPane({ entity, projectName, className = "", actions }: Det
     return () => {
       cancelled = true;
     };
-  }, [entityId]);
+  }, [entityId, reloadToken]);
+
+  // Reset back to Preview if switching to a non-editable item while in Edit mode.
+  const current = entity && loaded?.id === entity.id ? loaded : null;
+  const currentBody = current && "body" in current ? current.body : null;
+  const isMarkdown = currentBody?.language === "markdown";
+  const effectiveMode: MdMode =
+    mdMode === "edit" && (!isMarkdown || !currentBody?.editable) ? "preview" : mdMode;
 
   if (!entity) {
     return (
@@ -57,11 +82,46 @@ export function DetailPane({ entity, projectName, className = "", actions }: Det
     );
   }
 
-  // Content for another item may still be on screen while this one loads.
-  const current = loaded?.id === entity.id ? loaded : null;
   const attributes = Object.entries(entity.attrs).filter(
-    ([, value]) => value !== null && value !== "" && !(Array.isArray(value) && value.length === 0),
+    ([key, value]) =>
+      key !== "contentHash" && value !== null && value !== "" && !(Array.isArray(value) && value.length === 0),
   );
+
+  async function handleSave(nextText: string) {
+    if (!entity || !currentBody?.contentHash || !onSaveMarkdown) {
+      return;
+    }
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await onSaveMarkdown(entity, nextText, currentBody.contentHash);
+    } catch (error) {
+      setSaveError(errorText(error));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const modeBtn = (mode: MdMode, label: string, disabled = false, title?: string) => {
+    const active = effectiveMode === mode;
+    return (
+      <button
+        type="button"
+        disabled={disabled}
+        title={title}
+        onClick={() => setMdMode(mode)}
+        className={`border px-2 py-0.5 text-xs ${
+          disabled
+            ? "cursor-not-allowed border-line text-dim opacity-60"
+            : active
+              ? "border-fg bg-fg font-semibold text-bg"
+              : "border-line text-dim hover:bg-raised hover:text-fg"
+        }`}
+      >
+        {label}
+      </button>
+    );
+  };
 
   return (
     <Panel title="Detail" className={className} scrollFocus>
@@ -74,7 +134,7 @@ export function DetailPane({ entity, projectName, className = "", actions }: Det
           {entity.sensitive && <Tag tone="accent">SENSITIVE</Tag>}
         </p>
         {entity.description && <p className="mt-2 font-sans text-sm text-dim">{entity.description}</p>}
-        {actions && <div className="mt-3 flex flex-wrap items-center gap-3">{actions}</div>}
+        {actions && <div className="mt-3 flex flex-wrap items-center gap-2">{actions}</div>}
       </div>
 
       <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 border-b border-line p-3 text-sm">
@@ -91,13 +151,39 @@ export function DetailPane({ entity, projectName, className = "", actions }: Det
         ))}
       </dl>
 
-      {/* Content sits outside every CRT effect, so it stays perfectly sharp. */}
       <div className="p-3">
-        <h4 className="mb-2 flex flex-wrap items-center gap-x-2 text-xs tracking-widest text-dim">
-          CONTENT
-          {current && "body" in current && current.body.masked && <Tag tone="accent">SECRETS MASKED</Tag>}
-          {current && "body" in current && current.body.truncated && <Tag tone="accent">TRUNCATED</Tag>}
-        </h4>
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <h4 className="flex flex-wrap items-center gap-x-2 text-xs tracking-widest text-dim">
+            CONTENT
+            {currentBody?.masked && <Tag tone="accent">SECRETS MASKED</Tag>}
+            {currentBody?.truncated && <Tag tone="accent">TRUNCATED</Tag>}
+            {isMarkdown && currentBody && !currentBody.editable && (
+              <Tag tone="dim">READ-ONLY</Tag>
+            )}
+          </h4>
+          {isMarkdown && currentBody && (
+            <div className="flex items-center gap-1" role="group" aria-label="Markdown mode">
+              {modeBtn("preview", "PREVIEW")}
+              {modeBtn(
+                "edit",
+                "EDIT",
+                !currentBody.editable || !onSaveMarkdown,
+                currentBody.readonlyReason ?? "Edit this Markdown file",
+              )}
+              {modeBtn("raw", "RAW")}
+            </div>
+          )}
+        </div>
+
+        {isMarkdown && currentBody?.readonlyReason && (
+          <p className="mb-2 text-xs text-dim">[NOTE] {currentBody.readonlyReason}</p>
+        )}
+        {saveError && (
+          <p role="alert" className="mb-2 border border-danger bg-raised p-2 text-xs text-danger">
+            [ERR] {saveError}
+          </p>
+        )}
+
         {current === null && (
           <p role="status" className="text-dim">
             [..] LOADING
@@ -108,8 +194,23 @@ export function DetailPane({ entity, projectName, className = "", actions }: Det
             <span className="font-mono">[--]</span> {current.message}
           </p>
         )}
-        {current && "body" in current && (
-          <pre className="font-mono text-[13px] leading-relaxed break-words whitespace-pre-wrap">{current.body.text}</pre>
+        {currentBody && (
+          <>
+            {isMarkdown && effectiveMode === "preview" ? (
+              <MarkdownView text={currentBody.text} />
+            ) : isMarkdown && effectiveMode === "edit" ? (
+              <MarkdownEditor
+                initialText={currentBody.text}
+                showLineBudget={entity.kind === "memory"}
+                saving={saving}
+                onSave={(nextText) => void handleSave(nextText)}
+              />
+            ) : (
+              <pre className="font-mono text-[13px] leading-relaxed break-words whitespace-pre-wrap">
+                {currentBody.text}
+              </pre>
+            )}
+          </>
         )}
       </div>
     </Panel>

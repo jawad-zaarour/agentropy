@@ -9,6 +9,7 @@ import { layoutTree, NODE_HEIGHT, type Placed, stepVertical } from "./layout";
 import {
   buildIndex,
   childrenOf,
+  findJumpTarget,
   initialExpanded,
   type MapIndex,
   type MapNode,
@@ -26,6 +27,9 @@ interface MapViewProps {
   /** Open the list screen of an item's kind with the item selected. */
   onShowInList: (entity: Entity) => void;
   onOpenList: (kind: Kind) => void;
+  onCopyEntity?: (entity: Entity) => void;
+  onSaveMarkdown?: (entity: Entity, newText: string, expectedHash: string) => Promise<void>;
+  reloadToken?: number;
 }
 
 // Scope colours follow the legend in docs/design.md: user = primary,
@@ -177,27 +181,27 @@ function Legend() {
   return (
     <ul aria-label="Legend" className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-dim">
       <li>
-        COLOUR = WHERE IT APPLIES:{" "}
+        SCOPE:{" "}
         <span className="text-fg">
-          <span aria-hidden="true">■ </span>USER (EVERY PROJECT)
+          <span aria-hidden="true">■ </span>GLOBAL (ALL PROJECTS)
         </span>{" "}
         <span className="text-cyan">
-          <span aria-hidden="true">■ </span>PROJECT
+          <span aria-hidden="true">■ </span>PROJECT-ONLY
         </span>{" "}
         <span className="text-accent">
           <span aria-hidden="true">■ </span>PLUGIN
         </span>
       </li>
       <li>
-        <span className={`${sample} border-fg text-fg`}>ITEM</span>
+        <span className={`${sample} border-fg text-fg`}>OWNED HERE</span>
       </li>
       <li>
         <span className={`${sample} border-dashed border-fg text-fg`}>
-          <span aria-hidden="true">→ </span>LINK TO AN ITEM
+          <span aria-hidden="true">→ </span>SHARED / USED LINK
         </span>
       </li>
       <li>
-        <span className={`${sample} border-dotted border-line`}>NOT ON THIS MACHINE</span>
+        <span className={`${sample} border-dotted border-line`}>EXTERNAL / BUILT-IN</span>
       </li>
     </ul>
   );
@@ -245,11 +249,23 @@ interface TreeProps extends MapViewProps {
   root: MapNode;
 }
 
-function MapTree({ index, root, focusId, onFocus, onShowInList, onOpenList }: TreeProps) {
+function MapTree({
+  index,
+  root,
+  focusId,
+  onFocus,
+  onShowInList,
+  onOpenList,
+  onCopyEntity,
+  onSaveMarkdown,
+  reloadToken,
+}: TreeProps) {
   const start = remembered.get(root.id);
   const [expanded, setExpanded] = useState<Set<string>>(() => start?.expanded ?? initialExpanded(root));
   const [limits, setLimits] = useState<Map<string, number>>(() => start?.limits ?? new Map());
   const [selectedId, setSelectedId] = useState<string>(() => start?.selectedId ?? root.id);
+  const [jumpQuery, setJumpQuery] = useState("");
+  const [zoom, setZoom] = useState<75 | 100>(100);
   const screenRef = useRef<HTMLDivElement>(null);
   const treeRef = useRef<HTMLDivElement>(null);
   const elements = useRef(new Map<string, HTMLDivElement>());
@@ -428,8 +444,43 @@ function MapTree({ index, root, focusId, onFocus, onShowInList, onOpenList }: Tr
 
   const entity = current.item.node.entityId === null ? undefined : index.byId.get(current.item.node.entityId);
   const project = entity?.project ? index.projectByKey.get(entity.project) : undefined;
-  // The diagram needs the width more than the side panel does.
-  const sideClass = "min-h-0 flex-[2] xl:max-w-[26rem]";
+  const sideClass = "min-h-0 flex-[2] xl:max-w-[28rem]";
+  const canCopy =
+    entity !== undefined &&
+    (entity.kind === "skill" ||
+      entity.kind === "mcp-server" ||
+      entity.kind === "agent" ||
+      entity.kind === "memory");
+
+  function handleJump(query: string) {
+    setJumpQuery(query);
+    if (!query.trim()) {
+      return;
+    }
+    const found = findJumpTarget(index, root, query);
+    if (found) {
+      setExpanded((prev) => {
+        const next = new Set(prev);
+        for (const id of found.expandIds) {
+          next.add(id);
+        }
+        return next;
+      });
+      setSelectedId(found.targetId);
+    }
+  }
+
+  function expandProjects() {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      next.add(root.id);
+      next.add(`${root.id}/projects`);
+      for (const proj of index.projects) {
+        next.add(`${root.id}/projects/e:${proj.id}`);
+      }
+      return next;
+    });
+  }
 
   return (
     <div
@@ -438,8 +489,6 @@ function MapTree({ index, root, focusId, onFocus, onShowInList, onOpenList }: Tr
         engaged.current = true;
       }}
       onBlur={(event) => {
-        // Focus that moves to another part of the app has left for good. Focus
-        // that just vanishes (no new target) is restored by the effect above.
         if (event.relatedTarget instanceof Node && !screenRef.current?.contains(event.relatedTarget)) {
           engaged.current = false;
         }
@@ -447,9 +496,9 @@ function MapTree({ index, root, focusId, onFocus, onShowInList, onOpenList }: Tr
       className="flex min-h-0 flex-1 flex-col gap-3 p-3 xl:flex-row"
     >
       <Panel title="Map" className="min-h-0 flex-[5]">
-        <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-line px-3 py-1 text-sm">
+        <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-line px-3 py-1.5 text-xs">
           <nav aria-label="Path to the selected node" className="min-w-0 flex-1">
-            <ol className="flex flex-wrap items-center gap-x-1">
+            <ol className="flex flex-wrap items-center gap-x-1 text-sm">
               {path.map((item, position) => (
                 <li key={item.node.id} className="flex min-w-0 items-center gap-x-1">
                   {position > 0 && (
@@ -474,20 +523,53 @@ function MapTree({ index, root, focusId, onFocus, onShowInList, onOpenList }: Tr
               ))}
             </ol>
           </nav>
+
+          {root.spec.t === "root" && (
+            <label className="flex items-center gap-1.5 border border-line bg-raised px-2 py-0.5">
+              <span className="text-dim">JUMP&gt;</span>
+              <input
+                type="search"
+                value={jumpQuery}
+                onChange={(e) => handleJump(e.target.value)}
+                placeholder="project, skill, mcp…"
+                spellCheck={false}
+                className="w-36 bg-transparent text-xs text-fg placeholder:text-dim focus:outline-none"
+              />
+            </label>
+          )}
+
+          <div className="flex items-center gap-1" role="group" aria-label="Map zoom">
+            {([100, 75] as const).map((pct) => (
+              <button
+                key={pct}
+                type="button"
+                onClick={() => setZoom(pct)}
+                className={`border px-1.5 py-0.5 ${zoom === pct ? "border-fg bg-fg font-semibold text-bg" : "border-line text-dim hover:text-fg"}`}
+              >
+                {pct}%
+              </button>
+            ))}
+          </div>
+
           {focusId !== null && (
-            <button type="button" className="min-h-6 shrink-0 px-1 hover:bg-raised" onClick={() => onFocus(null)}>
-              [WHOLE MACHINE]
+            <button type="button" className="border border-line px-1.5 py-0.5 hover:bg-raised" onClick={() => onFocus(null)}>
+              WHOLE MACHINE
+            </button>
+          )}
+          {root.spec.t === "root" && (
+            <button type="button" className="border border-line px-1.5 py-0.5 hover:bg-raised" onClick={expandProjects}>
+              OPEN PROJECTS
             </button>
           )}
           <button
             type="button"
-            className="min-h-6 shrink-0 px-1 hover:bg-raised"
+            className="border border-line px-1.5 py-0.5 hover:bg-raised"
             onClick={() => {
               setExpanded(new Set([root.id]));
               setSelectedId(root.id);
             }}
           >
-            [CLOSE ALL]
+            CLOSE ALL
           </button>
         </div>
         <div className="shrink-0 border-b border-line px-3 py-1">
@@ -495,40 +577,52 @@ function MapTree({ index, root, focusId, onFocus, onShowInList, onOpenList }: Tr
         </div>
         <div className="min-h-0 flex-1 overflow-auto">
           <div
-            ref={treeRef}
-            role="tree"
-            aria-label={focusId === null ? "Map of this machine" : `Map around ${root.label}`}
-            onKeyDown={onKeyDown}
-            className="plot-screen relative min-h-full min-w-full"
-            style={{ width: layout.width, height: layout.height }}
+            style={{
+              width: layout.width * (zoom / 100),
+              height: layout.height * (zoom / 100),
+            }}
+            className="min-h-full min-w-full"
           >
-            <svg
-              aria-hidden="true"
-              width={layout.width}
-              height={layout.height}
-              className="pointer-events-none absolute top-0 left-0"
+            <div
+              ref={treeRef}
+              role="tree"
+              aria-label={focusId === null ? "Map of this machine" : `Map around ${root.label}`}
+              onKeyDown={onKeyDown}
+              className="plot-screen relative origin-top-left"
+              style={{
+                width: layout.width,
+                height: layout.height,
+                transform: zoom === 100 ? undefined : `scale(${zoom / 100})`,
+              }}
             >
-              {layout.wires.map((wire) => (
-                <path key={wire.childId} d={wire.d} className="trace" />
-              ))}
-              {/* The route to the selected node is drawn last, on top, as the bright trace. */}
-              {layout.wires
-                .filter((wire) => onPath.has(wire.childId))
-                .map((wire) => (
-                  <path key={wire.childId} d={wire.d} className="trace trace-live" />
+              <svg
+                aria-hidden="true"
+                width={layout.width}
+                height={layout.height}
+                className="pointer-events-none absolute top-0 left-0"
+              >
+                {layout.wires.map((wire) => (
+                  <path key={wire.childId} d={wire.d} className="trace" />
                 ))}
-            </svg>
-            {layout.placed.map((spot) => (
-              <NodeBox
-                key={spot.item.node.id}
-                spot={spot}
-                index={index}
-                selected={spot.item.node.id === currentId}
-                register={register}
-                onPick={pick}
-                onToggle={toggle}
-              />
-            ))}
+                {/* The route to the selected node is drawn last, on top, as the bright trace. */}
+                {layout.wires
+                  .filter((wire) => onPath.has(wire.childId))
+                  .map((wire) => (
+                    <path key={wire.childId} d={wire.d} className="trace trace-live" />
+                  ))}
+              </svg>
+              {layout.placed.map((spot) => (
+                <NodeBox
+                  key={spot.item.node.id}
+                  spot={spot}
+                  index={index}
+                  selected={spot.item.node.id === currentId}
+                  register={register}
+                  onPick={pick}
+                  onToggle={toggle}
+                />
+              ))}
+            </div>
           </div>
         </div>
       </Panel>
@@ -538,10 +632,15 @@ function MapTree({ index, root, focusId, onFocus, onShowInList, onOpenList }: Tr
           entity={entity}
           projectName={project?.name ?? null}
           className={sideClass}
+          reloadToken={reloadToken}
+          onSaveMarkdown={onSaveMarkdown}
           actions={
             <>
               {entity.id !== focusId && <ActionButton onClick={() => onFocus(entity.id)}>FOCUS MAP HERE</ActionButton>}
               <ActionButton onClick={() => onShowInList(entity)}>SHOW IN LIST</ActionButton>
+              {canCopy && onCopyEntity && (
+                <ActionButton onClick={() => onCopyEntity(entity)}>COPY TO…</ActionButton>
+              )}
               {current.item.node.help && <span className="basis-full font-sans text-xs text-dim">{current.item.node.help}</span>}
             </>
           }

@@ -8,6 +8,7 @@ export type ScanState =
 export type KeyHint = [key: string, action: string];
 
 export const BASE_HINTS: KeyHint[] = [
+  ["^K", "COMMANDS"],
   ["F5", "RESCAN"],
   ["/", "FILTER"],
   ["↑↓", "MOVE"],
@@ -17,8 +18,7 @@ export const BASE_HINTS: KeyHint[] = [
 /** The bottom bar: scan status on the left, keyboard hints on the right. */
 export function StatusLine({ state, hints = BASE_HINTS }: { state: ScanState; hints?: KeyHint[] }) {
   return (
-    <footer className="crt-chrome flex shrink-0 flex-wrap items-center justify-between gap-x-6 gap-y-1 border-t border-line px-3 py-1 text-xs">
-      {/* A live region: screen readers announce each new status. */}
+    <footer className="flex shrink-0 flex-wrap items-center justify-between gap-x-6 gap-y-1 border-t border-line bg-bg px-3 py-1 text-xs">
       <p role="status" className="min-w-0 truncate">
         {state.phase === "scanning" && (
           <>

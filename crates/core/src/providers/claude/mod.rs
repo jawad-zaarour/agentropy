@@ -1,17 +1,22 @@
 //! The Claude provider: the Claude Code CLI and the Claude desktop app.
 
+mod agents;
 mod discard;
+mod duplicates;
 mod forget;
 mod layout;
+mod markdown;
 mod mcp;
 mod purge;
+mod rules;
 mod running;
 mod scan;
 mod sessions;
+mod skills;
 
 use std::path::Path;
 
-use crate::fsutil::path_string;
+use crate::fsutil::{content_hash, path_string};
 use crate::host::{Host, ReadError};
 use crate::mask::mask_json;
 use crate::model::{
@@ -21,8 +26,10 @@ use crate::model::{
 use crate::provider::Provider;
 use crate::safety::{Change, ChangePlan, OwnedPaths, PlanError};
 
+pub use duplicates::{analyze_duplicate_skills, diff_skills};
 use layout::Layout;
 pub use layout::{CLI, DESKTOP, PROVIDER};
+pub use mcp::get_mcp_edit_draft;
 
 pub struct ClaudeProvider;
 
@@ -93,8 +100,8 @@ impl Provider for ClaudeProvider {
     }
 
     fn capabilities(&self) -> Capabilities {
-        let read_only = || Support::No {
-            reason: "Not available in this version; it arrives in v0.2.".to_string(),
+        let unsupported = || Support::No {
+            reason: "Not editable for this item kind.".to_string(),
         };
         let kinds = Kind::ALL
             .iter()
@@ -106,23 +113,26 @@ impl Provider for ClaudeProvider {
                     },
                     _ => Support::Yes,
                 },
-                create: read_only(),
-                edit: read_only(),
+                create: match kind {
+                    Kind::Skill | Kind::Memory | Kind::Agent | Kind::McpServer => Support::Yes,
+                    _ => unsupported(),
+                },
+                edit: match kind {
+                    Kind::Skill | Kind::Memory | Kind::Agent | Kind::Command | Kind::McpServer => {
+                        Support::Yes
+                    }
+                    _ => unsupported(),
+                },
                 delete: match kind {
-                    // Removes Claude Code's records of the project through its
-                    // own `claude purge`, after keeping a copy in the trash.
                     Kind::Project => Support::Yes,
-                    // Moves the session's files into the trash.
                     Kind::Session => Support::Yes,
-                    // Moves the skill folder or the memory file into the trash.
-                    Kind::Skill | Kind::Memory => Support::Experimental {
-                        note: "Your own skills and memory files. Not what a plugin provides, what is synced from your account, or AGENTS.md.".to_string(),
+                    Kind::Skill | Kind::Memory | Kind::Agent => Support::Experimental {
+                        note: "Your own items. Not what a plugin provides, what is synced from your account, or AGENTS.md.".to_string(),
                     },
-                    // Removed by `claude mcp remove`, after keeping the definition.
                     Kind::McpServer => Support::Experimental {
                         note: "Servers set up in Claude Code. Not what a plugin provides or what belongs to the desktop app.".to_string(),
                     },
-                    _ => read_only(),
+                    _ => unsupported(),
                 },
             })
             .collect();
@@ -149,7 +159,28 @@ impl Provider for ClaudeProvider {
             )),
             Kind::Memory | Kind::Skill | Kind::Command | Kind::Agent => {
                 let (text, truncated) = host.read_text(path, page.limit)?;
-                Ok(Body { text, language: "markdown".to_string(), truncated, masked: false })
+                let (editable, readonly_reason) = if truncated {
+                    (false, Some("File exceeds editor size limit.".to_string()))
+                } else {
+                    match markdown::check_editable(entity) {
+                        Ok(()) => (true, None),
+                        Err(reason) => (false, Some(reason)),
+                    }
+                };
+                let hash = if truncated {
+                    None
+                } else {
+                    Some(content_hash(&text))
+                };
+                Ok(Body {
+                    text,
+                    language: "markdown".to_string(),
+                    truncated,
+                    masked: false,
+                    content_hash: hash,
+                    editable,
+                    readonly_reason,
+                })
             }
             // JSON is never shown raw: it is re-serialised with secrets masked,
             // and narrowed to the fragment that defines this item.
@@ -162,7 +193,15 @@ impl Provider for ClaudeProvider {
                 let masked = mask_json(&mut fragment);
                 let text = serde_json::to_string_pretty(&fragment)
                     .map_err(|error| ReadError::Io(error.to_string()))?;
-                Ok(Body { text, language: "json".to_string(), truncated: false, masked })
+                Ok(Body {
+                    text,
+                    language: "json".to_string(),
+                    truncated: false,
+                    masked,
+                    content_hash: None,
+                    editable: false,
+                    readonly_reason: None,
+                })
             }
         }
     }
@@ -173,44 +212,160 @@ impl Provider for ClaudeProvider {
         change: &Change,
         entities: &[Entity],
     ) -> Result<ChangePlan, PlanError> {
-        let Change::Delete { entity_ids } = change else {
-            return Err(PlanError::Unsupported(
-                "Creating and editing items arrives in v0.2.".to_string(),
-            ));
-        };
-        let [entity_id] = entity_ids.as_slice() else {
-            return Err(PlanError::Unsupported(
-                "Delete one item at a time.".to_string(),
-            ));
-        };
-        let entity = entities
-            .iter()
-            .find(|entity| &entity.id == entity_id)
-            .ok_or_else(|| {
+        let find_entity = |id: &str| {
+            entities.iter().find(|e| e.id == id).ok_or_else(|| {
                 PlanError::NothingToDo(
                     "This item is no longer in the inventory. Rescan and try again.".to_string(),
                 )
-            })?;
-        match entity.kind {
-            Kind::Project => purge::plan(host, entity, entities),
-            Kind::Session => forget::plan(host, entity),
-            Kind::Skill => discard::plan_skill(host, entity, entities),
-            Kind::Memory => discard::plan_memory(host, entity),
-            Kind::McpServer => mcp::plan_remove(host, entity, entities),
-            Kind::Command | Kind::Agent | Kind::Hook | Kind::Plugin | Kind::Setting => {
-                Err(PlanError::Unsupported(
-                    "This kind of item cannot be deleted in this version yet.".to_string(),
-                ))
+            })
+        };
+
+        match change {
+            Change::CreateSkill {
+                scope,
+                project,
+                slug,
+                content,
+                overwrite,
+            } => skills::plan_create(
+                host,
+                entities,
+                *scope,
+                project.as_deref(),
+                slug,
+                content,
+                *overwrite,
+            ),
+            Change::CreateAgent {
+                scope,
+                project,
+                slug,
+                content,
+                overwrite,
+            } => agents::plan_create(
+                host,
+                entities,
+                *scope,
+                project.as_deref(),
+                slug,
+                content,
+                *overwrite,
+            ),
+            Change::CreateRule {
+                scope,
+                project,
+                target,
+                relative_name,
+                content,
+                overwrite,
+            } => rules::plan_create(
+                host,
+                entities,
+                rules::RuleRequest {
+                    scope: *scope,
+                    project: project.as_deref(),
+                    target: *target,
+                    relative_name,
+                    content,
+                    overwrite: *overwrite,
+                },
+            ),
+            Change::EditMarkdown {
+                entity_id,
+                new_text,
+                expected_hash,
+            } => {
+                let entity = find_entity(entity_id)?;
+                markdown::plan_edit(entity, new_text, expected_hash)
+            }
+            Change::UpsertMcp { input } => mcp::plan_upsert(host, input, entities),
+            Change::CopyItem {
+                entity_id,
+                target_scope,
+                target_project,
+                new_name,
+                overwrite,
+            } => {
+                let entity = find_entity(entity_id)?;
+                match entity.kind {
+                    Kind::Skill => skills::plan_copy(
+                        host,
+                        entities,
+                        entity,
+                        *target_scope,
+                        target_project.as_deref(),
+                        new_name.as_deref(),
+                        *overwrite,
+                    ),
+                    Kind::Agent => agents::plan_copy(
+                        host,
+                        entities,
+                        entity,
+                        *target_scope,
+                        target_project.as_deref(),
+                        new_name.as_deref(),
+                        *overwrite,
+                    ),
+                    Kind::Memory => rules::plan_copy(
+                        host,
+                        entities,
+                        entity,
+                        *target_scope,
+                        target_project.as_deref(),
+                        new_name.as_deref(),
+                        *overwrite,
+                    ),
+                    Kind::McpServer => mcp::plan_copy(
+                        host,
+                        entities,
+                        entity,
+                        *target_scope,
+                        target_project.as_deref(),
+                        new_name.as_deref(),
+                        *overwrite,
+                    ),
+                    _ => Err(PlanError::Unsupported(
+                        "Copying is supported for skills, MCP servers, agents, and rules/memory."
+                            .to_string(),
+                    )),
+                }
+            }
+            Change::PromoteSkill {
+                source_entity_id,
+                duplicate_entity_ids,
+                overwrite_global,
+            } => skills::plan_promote(
+                host,
+                entities,
+                source_entity_id,
+                duplicate_entity_ids,
+                *overwrite_global,
+            ),
+            Change::Delete { entity_ids } => {
+                let [entity_id] = entity_ids.as_slice() else {
+                    return Err(PlanError::Unsupported(
+                        "Delete one item at a time.".to_string(),
+                    ));
+                };
+                let entity = find_entity(entity_id)?;
+                match entity.kind {
+                    Kind::Project => purge::plan(host, entity, entities),
+                    Kind::Session => forget::plan(host, entity),
+                    Kind::Skill => discard::plan_skill(host, entity, entities),
+                    Kind::Memory => discard::plan_memory(host, entity),
+                    Kind::Agent => discard::plan_agent(host, entity, entities),
+                    Kind::McpServer => mcp::plan_remove(host, entity, entities),
+                    Kind::Command | Kind::Hook | Kind::Plugin | Kind::Setting => {
+                        Err(PlanError::Unsupported(
+                            "This kind of item cannot be deleted in this version yet.".to_string(),
+                        ))
+                    }
+                }
             }
         }
     }
 
     fn owned_paths(&self, host: &Host, entities: &[Entity]) -> OwnedPaths {
-        // Claude Code's own data folder, and inside each project that still
-        // exists only what is Claude Code's: the `.claude` folder and its two
-        // memory files. Nothing else in a project is ever moved.
-        // `~/.claude.json` and `.mcp.json` are only read (to keep a server's
-        // definition); Claude Code itself is the one that changes them.
         let layout = Layout::resolve(host);
         let mut owned = OwnedPaths {
             roots: vec![path_string(&layout.config_dir)],
@@ -225,7 +380,8 @@ impl Provider for ClaudeProvider {
             for name in ["CLAUDE.md", "CLAUDE.local.md"] {
                 owned.files.push(path_string(&dir.join(name)));
             }
-            owned.documents.push(path_string(&dir.join(".mcp.json")));
+            let mcp_path = path_string(&dir.join(".mcp.json"));
+            owned.documents.push(mcp_path);
         }
         owned
     }

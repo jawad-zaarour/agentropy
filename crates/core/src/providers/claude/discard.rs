@@ -14,6 +14,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::agents::check_agent_path;
 use super::layout::Layout;
 use super::purge::megabytes;
 use super::running::live_sessions;
@@ -264,6 +265,83 @@ pub(super) fn plan_memory(host: &Host, memory: &Entity) -> Result<ChangePlan, Pl
             ),
             "Claude Code no longer loads it when a session starts. Nothing else is changed."
                 .to_string(),
+        ],
+        ops: vec![FileOp::Trash {
+            path: path_string(&file),
+        }],
+        warnings,
+        tool_preview: None,
+        reversible: true,
+        confirm_word: None,
+    })
+}
+
+pub(super) fn plan_agent(
+    host: &Host,
+    agent: &Entity,
+    entities: &[Entity],
+) -> Result<ChangePlan, PlanError> {
+    let layout = Layout::resolve(host);
+    match agent.scope {
+        Scope::Plugin => {
+            let plugin = agent
+                .attrs
+                .get("plugin")
+                .and_then(|value| value.as_str())
+                .unwrap_or("a plugin");
+            return Err(PlanError::Unsupported(format!(
+                "This subagent comes with the plugin {plugin}, so it cannot be removed on its own."
+            )));
+        }
+        Scope::Managed | Scope::Builtin => {
+            return Err(PlanError::Unsupported(
+                "This subagent is provided by your organisation or by Claude Code itself and cannot be removed here."
+                    .to_string(),
+            ));
+        }
+        Scope::User | Scope::Project | Scope::ProjectLocal => {}
+    }
+
+    let file = PathBuf::from(&agent.source.path);
+    if !file.is_file() {
+        return Err(PlanError::NothingToDo(
+            "This subagent is already gone. Rescan to refresh the list.".to_string(),
+        ));
+    }
+    if is_link(&file) {
+        return Err(PlanError::Unsupported(
+            "This subagent is a link to a file somewhere else; delete the link yourself."
+                .to_string(),
+        ));
+    }
+    if !check_agent_path(&file) {
+        return Err(PlanError::Unsupported(
+            "This subagent is not inside an agents folder, so agentropy leaves it alone."
+                .to_string(),
+        ));
+    }
+
+    let mut warnings = Vec::new();
+    if !in_config(host, &layout, &file) {
+        warnings.push(project_file_warning("subagent", &file));
+    }
+    let uses = used_by(entities, agent, "usedAgents");
+    if uses > 0 {
+        warnings.push(format!(
+            "{uses} session(s) on this machine delegated to this subagent. Their transcripts are not changed."
+        ));
+    }
+
+    let bytes = dir_stats(&file).bytes;
+    Ok(ChangePlan {
+        summary: format!("Delete subagent {}", agent.name),
+        steps: vec![
+            format!(
+                "Move {} ({}) to agentropy's trash for {TRASH_DAYS} days.",
+                agent.name,
+                megabytes(bytes)
+            ),
+            "Claude Code stops offering this subagent. Nothing else is changed.".to_string(),
         ],
         ops: vec![FileOp::Trash {
             path: path_string(&file),

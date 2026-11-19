@@ -2,7 +2,22 @@
 // It is loaded only in development and only outside the desktop window; the
 // real app always reads from the Rust core. Nothing here is real.
 
-import type { Body, Entity, Inventory, Kind, PendingPlan, Receipt, RestoreReport, Scope, Status, TrashEntry } from "./api";
+import type {
+  Body,
+  Change,
+  DuplicateSkillGroup,
+  Entity,
+  Inventory,
+  Kind,
+  McpEditDraft,
+  PendingPlan,
+  Receipt,
+  RestoreReport,
+  Scope,
+  SkillDiff,
+  Status,
+  TrashEntry,
+} from "./api";
 import type { Edge } from "./bindings/Edge";
 import type { ToolCommand } from "./bindings/ToolCommand";
 
@@ -585,8 +600,12 @@ export function sampleBody(id: string): Body {
       language: "json",
       truncated: false,
       masked: true,
+      contentHash: null,
+      editable: false,
+      readonlyReason: null,
     };
   }
+  const editable = item?.scope !== "plugin" && item?.scope !== "managed" && item?.scope !== "builtin";
   return {
     text: [
       "---",
@@ -603,5 +622,59 @@ export function sampleBody(id: string): Body {
     language: "markdown",
     truncated: false,
     masked: false,
+    contentHash: editable ? "sample-hash-1" : null,
+    editable,
+    readonlyReason: editable ? null : "Plugin files are read-only. Copy to a project or user scope to customise.",
+  };
+}
+
+export function samplePlanChange(change: Change): PendingPlan {
+  planSerial += 1;
+  return {
+    planId: `sample-plan-${planSerial}`,
+    plan: {
+      summary: `Sample plan (${change.change})`,
+      steps: ["Previewed in browser dev mode. Run inside Tauri desktop to apply to disk."],
+      ops: [],
+      warnings: [],
+      toolPreview: null,
+      reversible: true,
+      confirmWord: null,
+    },
+  };
+}
+
+export function sampleSaveMarkdown(): Receipt {
+  return { trashId: "sample-backup", keptBytes: 512, keptFiles: 1, toolOutput: "" };
+}
+
+export function sampleFindDuplicateSkills(): DuplicateSkillGroup[] {
+  return [];
+}
+
+export function sampleDiffSkills(leftId: string, rightId: string): SkillDiff {
+  return {
+    leftId,
+    rightId,
+    leftLabel: leftId,
+    rightLabel: rightId,
+    identical: false,
+    diffLines: ["- # Old", "+ # New"],
+  };
+}
+
+export function sampleGetMcpEditDraft(id: string): McpEditDraft {
+  const item = buildEntities().find((e) => e.id === id);
+  return {
+    entityId: id,
+    name: item?.name ?? "sample-mcp",
+    scope: item?.scope ?? "user",
+    project: item?.project ?? null,
+    transport: "stdio",
+    command: "npx",
+    args: ["-y", "@modelcontextprotocol/server-filesystem"],
+    url: null,
+    envKeys: [{ key: "API_TOKEN", maskedPreview: "••••••" }],
+    headerKeys: [],
   };
 }

@@ -511,13 +511,7 @@ fn nothing_to_do_and_unsupported_requests_say_so() {
     }
 
     // Kinds with no delete yet say so.
-    for kind in [
-        Kind::Command,
-        Kind::Agent,
-        Kind::Hook,
-        Kind::Plugin,
-        Kind::Setting,
-    ] {
+    for kind in [Kind::Command, Kind::Hook, Kind::Plugin, Kind::Setting] {
         let item = inventory.entities.iter().find(|e| e.kind == kind).unwrap();
         assert!(
             matches!(
@@ -548,12 +542,10 @@ fn nothing_to_do_and_unsupported_requests_say_so() {
 #[test]
 fn deletion_is_offered_only_for_the_kinds_that_have_a_plan() {
     for capability in ClaudeProvider.capabilities().kinds {
-        assert!(matches!(capability.create, Support::No { .. }));
-        assert!(matches!(capability.edit, Support::No { .. }));
         match capability.kind {
             Kind::Project | Kind::Session => assert_eq!(capability.delete, Support::Yes),
             // Offered, but not for every item of the kind.
-            Kind::Skill | Kind::Memory | Kind::McpServer => {
+            Kind::Skill | Kind::Memory | Kind::Agent | Kind::McpServer => {
                 assert!(matches!(capability.delete, Support::Experimental { .. }))
             }
             _ => assert!(matches!(capability.delete, Support::No { .. })),
@@ -562,7 +554,7 @@ fn deletion_is_offered_only_for_the_kinds_that_have_a_plan() {
 }
 
 #[test]
-fn direct_file_edits_are_refused() {
+fn direct_file_edits_without_hash_or_backup_are_refused() {
     let sandbox = Sandbox::new();
     let target = sandbox.config().join("settings.json");
     let before = fs::read_to_string(&target).unwrap();
@@ -583,7 +575,7 @@ fn direct_file_edits_are_refused() {
     executor.set_read_only(false);
     assert!(matches!(
         apply(&executor, &sandbox.host(), &plan),
-        Err(SafetyError::Unsupported(_))
+        Err(SafetyError::AlreadyExists(_))
     ));
     assert_eq!(fs::read_to_string(&target).unwrap(), before);
 }
