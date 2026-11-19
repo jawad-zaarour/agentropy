@@ -1,0 +1,237 @@
+//! The machine as providers see it: home folder, environment and file reads.
+//!
+//! Providers never call `std::env` or guess the home folder themselves. Going
+//! through a [`Host`] is what lets tests run every provider against a fixture
+//! folder, on any operating system, without the real tool installed.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use crate::paths::project_key;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Os {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+impl Os {
+    pub fn current() -> Os {
+        if cfg!(windows) {
+            Os::Windows
+        } else if cfg!(target_os = "macos") {
+            Os::MacOs
+        } else {
+            Os::Linux
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum HostError {
+    #[error("could not find the home folder (neither USERPROFILE nor HOME is set)")]
+    NoHome,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    #[error("this item is sensitive, so its content is not shown")]
+    Sensitive,
+    #[error("this file is on the deny list (credentials or tokens) and is never read")]
+    Denied,
+    #[error("{0}")]
+    Unsupported(String),
+    #[error("the file no longer exists")]
+    NotFound,
+    #[error("could not read the file: {0}")]
+    Io(String),
+}
+
+/// File names that hold credentials or tokens. They are never opened.
+const DENIED_NAMES: &[&str] = &[
+    ".credentials.json",
+    "oauth_creds.json",
+    "auth.json",
+    "mcp-oauth-tokens.json",
+    "mcp_oauth_tokens.json",
+    "a2a-oauth-tokens.json",
+    "google_accounts.json",
+    ".env",
+];
+
+/// File extensions that hold key material.
+const DENIED_EXTENSIONS: &[&str] = &["key", "pem", "age", "p12", "pfx"];
+
+#[derive(Clone, Debug)]
+pub struct Host {
+    pub os: Os,
+    pub home: PathBuf,
+    env: HashMap<String, String>,
+    /// Fixtures only: where a project path found in tool data really lives.
+    project_map: HashMap<String, PathBuf>,
+    fixture: bool,
+}
+
+impl Host {
+    /// The real machine.
+    pub fn system() -> Result<Host, HostError> {
+        let env: HashMap<String, String> = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
+        let home = env
+            .get("USERPROFILE")
+            .or_else(|| env.get("HOME"))
+            .map(PathBuf::from)
+            .ok_or(HostError::NoHome)?;
+        Ok(Host {
+            os: Os::current(),
+            home,
+            env,
+            project_map: HashMap::new(),
+            fixture: false,
+        })
+    }
+
+    /// A fake machine rooted at `home`. Nothing outside it is ever touched.
+    pub fn fixture(home: impl Into<PathBuf>, os: Os) -> Host {
+        Host {
+            os,
+            home: home.into(),
+            env: HashMap::new(),
+            project_map: HashMap::new(),
+            fixture: true,
+        }
+    }
+
+    pub fn with_env(mut self, key: &str, value: &str) -> Host {
+        self.env.insert(key.to_string(), value.to_string());
+        self
+    }
+
+    /// Fixtures only: map a project path as written in tool data to a real folder.
+    pub fn with_project(mut self, raw_path: &str, real: impl Into<PathBuf>) -> Host {
+        self.project_map
+            .insert(project_key(raw_path, self.os), real.into());
+        self
+    }
+
+    pub fn is_fixture(&self) -> bool {
+        self.fixture
+    }
+
+    pub fn env(&self, key: &str) -> Option<&str> {
+        self.env
+            .get(key)
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+    }
+
+    /// The existing folder for a project path found in tool data, if any.
+    pub fn project_dir(&self, raw_path: &str) -> Option<PathBuf> {
+        let candidate = if self.fixture {
+            self.project_map
+                .get(&project_key(raw_path, self.os))?
+                .clone()
+        } else {
+            PathBuf::from(raw_path)
+        };
+        candidate.is_dir().then_some(candidate)
+    }
+
+    /// True for files that hold credentials or tokens.
+    pub fn is_denied(&self, path: &Path) -> bool {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if DENIED_NAMES.contains(&name.as_str()) {
+            return true;
+        }
+        let extension = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if DENIED_EXTENSIONS.contains(&extension.as_str()) {
+            return true;
+        }
+        // Claude Code IDE lock files carry a per-session auth token.
+        let in_ide_dir = path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|dir| dir.eq_ignore_ascii_case("ide"));
+        in_ide_dir && extension == "lock"
+    }
+
+    /// Read a text file, up to `max_bytes`. Returns the text and whether it was cut.
+    pub fn read_text(&self, path: &Path, max_bytes: u64) -> Result<(String, bool), ReadError> {
+        if self.is_denied(path) {
+            return Err(ReadError::Denied);
+        }
+        let file = fs::File::open(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => ReadError::NotFound,
+            _ => ReadError::Io(e.to_string()),
+        })?;
+        let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut bytes = Vec::new();
+        file.take(max_bytes)
+            .read_to_end(&mut bytes)
+            .map_err(|e| ReadError::Io(e.to_string()))?;
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
+        Ok((text, total > max_bytes))
+    }
+
+    /// Read and parse a JSON file. `Ok(None)` means the file does not exist.
+    pub fn read_json(&self, path: &Path) -> Result<Option<serde_json::Value>, ReadError> {
+        match self.read_text(path, 64 * 1024 * 1024) {
+            Ok((text, _)) => serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|e| ReadError::Io(format!("not valid JSON: {e}"))),
+            Err(ReadError::NotFound) => Ok(None),
+            Err(other) => Err(other),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_files_are_denied() {
+        let host = Host::fixture("/nowhere", Os::Linux);
+        for denied in [
+            "/h/.claude/.credentials.json",
+            "/h/.gemini/oauth_creds.json",
+            "/h/.codex/auth.json",
+            "/h/.claude/ide/41234.lock",
+            "/h/.claude/sessions/100.abc.key",
+            "/h/project/.env",
+        ] {
+            assert!(
+                host.is_denied(Path::new(denied)),
+                "{denied} should be denied"
+            );
+        }
+        for allowed in [
+            "/h/.claude/settings.json",
+            "/h/.claude/daemon.lock",
+            "/h/x/SKILL.md",
+        ] {
+            assert!(
+                !host.is_denied(Path::new(allowed)),
+                "{allowed} should be readable"
+            );
+        }
+    }
+
+    #[test]
+    fn reading_a_denied_file_fails_before_touching_disk() {
+        let host = Host::fixture("/nowhere", Os::Linux);
+        let result = host.read_text(Path::new("/nowhere/.credentials.json"), 10);
+        assert!(matches!(result, Err(ReadError::Denied)));
+    }
+}

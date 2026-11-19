@@ -1,0 +1,242 @@
+// Sample data for developing the UI in a plain browser (`npm run dev`).
+// It is loaded only in development and only outside the desktop window; the
+// real app always reads from the Rust core. Nothing here is real.
+
+import type { Body, Entity, Inventory, Kind, Scope, Status } from "./api";
+
+const HOME = "C:\\Users\\sample";
+const NOW = Date.UTC(2026, 10, 19, 12, 0);
+const DAY = 86_400_000;
+
+let serial = 0;
+
+function entity(kind: Kind, name: string, extra: Partial<Entity> = {}): Entity {
+  serial += 1;
+  return {
+    id: `${kind}:sample${serial.toString().padStart(4, "0")}`,
+    provider: "claude",
+    kind,
+    scope: "user",
+    name,
+    description: null,
+    source: { path: `${HOME}\\.claude\\${kind}\\${name}`, pointer: null },
+    project: null,
+    consumers: ["claude-code", "claude-desktop"],
+    status: "active",
+    sizeBytes: 1024 * (1 + (serial % 37)),
+    modifiedMs: NOW - (serial % 60) * DAY,
+    sensitive: false,
+    attrs: {},
+    ...extra,
+  };
+}
+
+const PROJECTS = ["storefront", "billing-api", "docs-site", "ml-notebooks", "infra", "old-prototype"];
+
+function buildEntities(): Entity[] {
+  serial = 0;
+  const items: Entity[] = [];
+  const projectKey = (name: string) => `c:/work/${name}`;
+
+  PROJECTS.forEach((name, index) => {
+    const gone = name === "old-prototype";
+    items.push(
+      entity("project", name, {
+        scope: "project",
+        project: projectKey(name),
+        description: `C:\\work\\${name}`,
+        source: { path: `C:\\work\\${name}`, pointer: null },
+        status: gone ? "orphaned" : "active",
+        sizeBytes: (index + 1) * 18_500_000,
+        modifiedMs: null,
+        attrs: {
+          path: `C:\\work\\${name}`,
+          folderExists: !gone,
+          knownFrom: ["state", "transcripts"],
+          sessions: 4 + index * 3,
+          transcriptBytes: (index + 1) * 18_500_000,
+          lastActivity: new Date(NOW - index * 3 * DAY).toISOString(),
+          autoMemory: index % 2 === 0,
+        },
+      }),
+    );
+  });
+
+  const titles = ["Fix the login redirect", "Add CSV export", "Refactor the price rules", "Investigate flaky test", "Write the migration", "Review the PR"];
+  for (let i = 0; i < 64; i += 1) {
+    const project = PROJECTS[i % PROJECTS.length];
+    items.push(
+      entity("session", `${titles[i % titles.length]} #${i + 1}`, {
+        scope: "project",
+        project: projectKey(project),
+        source: { path: `${HOME}\\.claude\\projects\\C--work-${project}\\${i.toString(16).padStart(8, "0")}.jsonl`, pointer: null },
+        sizeBytes: 220_000 + i * 97_531,
+        modifiedMs: NOW - i * 0.6 * DAY,
+        attrs: {
+          sessionId: `${i.toString(16).padStart(8, "0")}-0000-4000-8000-000000000000`,
+          cwd: `C:\\work\\${project}`,
+          userMessages: 6 + (i % 20),
+          assistantMessages: 9 + (i % 31),
+          records: 120 + i * 7,
+          startedFrom: i % 4 === 0 ? "claude-desktop" : "cli",
+          stillBeingWritten: i === 0,
+          gitBranch: i % 3 === 0 ? "main" : "feature/work",
+        },
+      }),
+    );
+  }
+
+  const skills: [string, Scope, string][] = [
+    ["code-review", "user", "Reviews a diff for bugs and risky changes."],
+    ["release-notes", "user", "Drafts release notes from merged pull requests."],
+    ["sql-tuning", "user", "Explains query plans and suggests indexes."],
+    ["test-writer", "user", "Writes unit tests for the selected function."],
+    ["api-conventions", "project", "House rules for REST endpoints in this repo."],
+    ["deploy-checklist", "project", "Pre-deployment checks for the storefront."],
+    ["figma-to-code", "plugin", "Turns a Figma frame into components."],
+    ["diagram", "plugin", "Draws architecture diagrams."],
+  ];
+  for (const [name, scope, description] of skills) {
+    items.push(
+      entity("skill", name, {
+        scope,
+        description,
+        project: scope === "project" ? projectKey("storefront") : null,
+        source: { path: `${HOME}\\.claude\\skills\\${name}\\SKILL.md`, pointer: null },
+        attrs: { folder: `${HOME}\\.claude\\skills\\${name}`, files: 3, ...(scope === "plugin" ? { plugin: "design@official" } : {}) },
+      }),
+    );
+  }
+
+  items.push(entity("memory", "CLAUDE.md", { description: null, source: { path: `${HOME}\\.claude\\CLAUDE.md`, pointer: null } }));
+  for (const project of PROJECTS.slice(0, 4)) {
+    items.push(entity("memory", "CLAUDE.md", { scope: "project", project: projectKey(project), source: { path: `C:\\work\\${project}\\CLAUDE.md`, pointer: null } }));
+    items.push(entity("memory", "MEMORY.md", { scope: "project", project: projectKey(project), description: "Auto memory written by Claude Code", attrs: { auto: true } }));
+  }
+
+  items.push(entity("command", "git:commit", { description: "Write a commit message for the staged changes." }));
+  items.push(entity("agent", "reviewer", { description: "Reviews code changes before a commit.", attrs: { model: "sonnet" } }));
+  items.push(entity("agent", "researcher", { scope: "project", project: projectKey("docs-site"), description: "Finds and summarises sources." }));
+
+  items.push(entity("hook", "PreToolUse [Bash]", { description: "node scripts/check-command.js", sizeBytes: 0, source: { path: `${HOME}\\.claude\\settings.json`, pointer: "/hooks/PreToolUse/0/hooks/0" }, attrs: { event: "PreToolUse", matcher: "Bash", type: "command", action: "node scripts/check-command.js" } }));
+  items.push(entity("hook", "Stop", { scope: "project", project: projectKey("storefront"), description: "npm run lint", sizeBytes: 0, attrs: { event: "Stop", matcher: "", type: "command", action: "npm run lint" } }));
+
+  const servers: [string, Scope, Status, string][] = [
+    ["filesystem", "user", "active", "npx -y @modelcontextprotocol/server-filesystem C:\\work"],
+    ["postgres", "project-local", "active", "uvx postgres-mcp"],
+    ["search", "project", "active", "https://mcp.example.invalid/search"],
+    ["legacy-db", "project-local", "disabled", "node legacy-db.js"],
+  ];
+  for (const [name, scope, status, description] of servers) {
+    items.push(
+      entity("mcp-server", name, {
+        scope,
+        status,
+        description,
+        sizeBytes: 0,
+        project: scope === "user" ? null : projectKey("billing-api"),
+        source: { path: `${HOME}\\.claude.json`, pointer: `/mcpServers/${name}` },
+        attrs: { transport: description.startsWith("http") ? "http" : "stdio", envNames: name === "postgres" ? ["DATABASE_URL"] : [], headerNames: [] },
+      }),
+    );
+  }
+
+  items.push(entity("plugin", "design", { description: "Design tools: Figma import and diagrams.", sizeBytes: 31_400_000, attrs: { pluginId: "design@official", marketplace: "official", version: "2.4.0", files: 412 } }));
+  items.push(entity("plugin", "old-linter", { status: "broken", description: null, sizeBytes: 0, attrs: { pluginId: "old-linter@community", marketplace: "community", version: "0.3.1", files: 0 } }));
+
+  items.push(entity("setting", "settings.json", { source: { path: `${HOME}\\.claude\\settings.json`, pointer: null }, attrs: { keys: ["model", "enabledPlugins", "hooks", "theme"] } }));
+  items.push(entity("setting", ".claude.json", { sensitive: true, sizeBytes: 219_000, description: "Global state written by Claude Code: account, MCP servers, per-project state.", source: { path: `${HOME}\\.claude.json`, pointer: null }, attrs: { keyCount: 95, projectEntries: 6 } }));
+
+  return items;
+}
+
+export function sampleInventory(): Inventory {
+  const entities = buildEntities();
+  const kinds: Kind[] = ["project", "session", "memory", "skill", "command", "agent", "hook", "mcp-server", "plugin", "setting"];
+  return {
+    providers: [
+      {
+        info: {
+          id: "claude",
+          name: "Claude",
+          surfaces: [
+            { id: "claude-code", name: "Claude Code" },
+            { id: "claude-desktop", name: "Claude desktop" },
+          ],
+          docsUrl: "https://code.claude.com/docs/en/claude-directory",
+        },
+        detection: {
+          surfaces: [
+            { surface: "claude-code", installed: true, version: null, roots: [`${HOME}\\.claude`, `${HOME}\\.claude.json`], notes: [] },
+            {
+              surface: "claude-desktop",
+              installed: true,
+              version: null,
+              roots: [`${HOME}\\AppData\\Local\\Claude-Data\\claude_sample`],
+              notes: ["Chat conversations are kept with your account, not in local files, so they are not listed."],
+            },
+          ],
+        },
+        capabilities: { kinds: [] },
+      },
+    ],
+    entities,
+    edges: [],
+    diagnostics: [
+      { level: "info", provider: "claude", message: "3 transcript record(s) of unrecognised type were skipped (future-record). The transcript format is internal to Claude Code and changes between versions.", path: null },
+      { level: "warn", provider: "claude", message: "Plugin old-linter@community is recorded as installed but its folder is missing.", path: null },
+    ],
+    disk: [
+      { surface: "claude-desktop", label: "vm_bundles", path: `${HOME}\\AppData\\Local\\Claude-Data\\claude_sample\\vm_bundles`, bytes: 9_651 * 1_048_576, files: 16 },
+      { surface: "claude-code", label: "cli versions (~/.local/share/claude)", path: `${HOME}\\.local\\share\\claude`, bytes: 1_084 * 1_048_576, files: 3 },
+      { surface: "claude-code", label: "projects", path: `${HOME}\\.claude\\projects`, bytes: 473 * 1_048_576, files: 272 },
+      { surface: "claude-desktop", label: "Cache", path: `${HOME}\\AppData\\Local\\Claude-Data\\claude_sample\\Cache`, bytes: 283 * 1_048_576, files: 1248 },
+      { surface: "claude-code", label: "plugins", path: `${HOME}\\.claude\\plugins`, bytes: 87 * 1_048_576, files: 2386 },
+      { surface: "claude-code", label: "file-history", path: `${HOME}\\.claude\\file-history`, bytes: 41 * 1_048_576, files: 2361 },
+      { surface: "claude-code", label: "skills", path: `${HOME}\\.claude\\skills`, bytes: 9 * 1_048_576, files: 481 },
+      { surface: "claude-code", label: "(loose files)", path: `${HOME}\\.claude`, bytes: 2_100_000, files: 11 },
+    ],
+    counts: kinds.map((kind) => ({ kind, count: entities.filter((item) => item.kind === kind).length })),
+    scannedAtMs: NOW,
+    durationMs: 1284,
+    readOnly: true,
+  };
+}
+
+export function sampleBody(id: string): Body {
+  const item = buildEntities().find((entity) => entity.id === id);
+  if (item?.sensitive) {
+    throw new Error("this item is sensitive, so its content is not shown");
+  }
+  if (id.startsWith("session:")) {
+    throw new Error("The session reader arrives in v0.1. Size, dates and message counts are listed above.");
+  }
+  if (id.startsWith("project:") || id.startsWith("plugin:")) {
+    throw new Error("This item is a folder. Select one of the items inside it to see its content.");
+  }
+  if (id.startsWith("mcp-server:") || id.startsWith("hook:") || id.startsWith("setting:")) {
+    return {
+      text: JSON.stringify({ command: "uvx", args: ["postgres-mcp"], env: { DATABASE_URL: "••••••" } }, null, 2),
+      language: "json",
+      truncated: false,
+      masked: true,
+    };
+  }
+  return {
+    text: [
+      "---",
+      `name: ${item?.name ?? "sample"}`,
+      `description: ${item?.description ?? "A sample item."}`,
+      "---",
+      "",
+      `# ${item?.name ?? "Sample"}`,
+      "",
+      "1. Read the request and the files it names.",
+      "2. Make the smallest change that solves it.",
+      "3. Report what changed, most important first.",
+    ].join("\n"),
+    language: "markdown",
+    truncated: false,
+    masked: false,
+  };
+}

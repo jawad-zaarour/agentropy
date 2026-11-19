@@ -1,0 +1,38 @@
+{
+  "userID": "fixture-user",
+  "oauthAccount": {
+    "emailAddress": "nobody@example.invalid"
+  },
+  "mcpServers": {
+    "search": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "search-server",
+        "--api-key",
+        "sk-fixture-not-a-real-key"
+      ],
+      "env": {
+        "SEARCH_TOKEN": "fixture-secret-value"
+      }
+    }
+  },
+  "projects": {
+    "C:/work/app": {
+      "mcpServers": {
+        "local-db": {
+          "type": "http",
+          "url": "https://user:pw@db.example.invalid/mcp?token=abc"
+        }
+      },
+      "disabledMcpServers": [
+        "local-db"
+      ],
+      "lastSessionFirstPrompt": "a private prompt that must never be shown"
+    },
+    "C:\\work\\app": {
+      "mcpServers": {}
+    },
+    "C:/work/gone": {}
+  }
+}

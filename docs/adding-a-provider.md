@@ -1,0 +1,73 @@
+# Adding a provider
+
+A provider teaches agentropy about one tool family. The Claude provider (`crates/core/src/providers/claude/`) is the reference; this page describes the shape to copy.
+
+Before writing code, add the tool's storage layout to [storage-layouts.md](storage-layouts.md), with a source for every path. Guessing paths is how adapters break.
+
+## 1. Create the module
+
+```text
+crates/core/src/providers/<tool>/
+├─ mod.rs        the Provider implementation
+├─ layout.rs     every path the provider uses, in one place
+└─ scan.rs       the read-only scan
+```
+
+Register it in `Registry::builtin()` in `crates/core/src/provider.rs` and declare the module in `providers/mod.rs`.
+
+## 2. Implement the interface
+
+```rust
+pub trait Provider: Send + Sync {
+    fn info(&self) -> ProviderInfo;                 // id, name, surfaces
+    fn detect(&self, host: &Host) -> Detection;     // what is installed, and where
+    fn capabilities(&self) -> Capabilities;         // per kind: read / create / edit / delete
+    fn scan(&self, host: &Host, request: &ScanRequest) -> Scan;
+    fn read(&self, host: &Host, entity: &Entity, page: Page) -> Result<Body, ReadError>;
+    fn plan(&self, host: &Host, change: &Change) -> Result<ChangePlan, PlanError>;
+    fn watch(&self, host: &Host) -> Vec<WatchPath>;
+    fn running(&self, host: &Host) -> Vec<RunningInstance> { Vec::new() }
+    fn templates(&self) -> Vec<Template> { Vec::new() }
+}
+```
+
+A tool family can have several **surfaces** (Claude: the CLI and the desktop app; Antigravity: app, CLI and IDE). List them in `info()` and name the ones that read each item in `Entity::consumers`.
+
+## 3. Follow the rules
+
+| Rule | Why |
+|---|---|
+| Reach the machine only through `Host`: `host.home`, `host.env(..)`, `host.read_text(..)`, `host.read_json(..)`, `host.project_dir(..)`. | Tests swap in a fixture folder and a forced operating system. |
+| Keep every path in `layout.rs`. | A vendor moving a folder becomes a one-file change. |
+| Never fail the scan. Push a `Diagnostic` and continue. | Formats change between releases. |
+| Parse tolerantly: ignore unknown keys, treat wrong-typed fields as absent, count what you skipped. | Same reason. |
+| Never return a secret. Keep only the *names* of environment variables and headers; mask arguments and URLs with `mask`. | The inventory is serialised to the UI. |
+| Derive ids with `kind + normalised path (+ pointer)`, not with the provider name. | A file read by several tools (`~/.agents/skills`, `AGENTS.md`) is then reported once, with all its consumers. |
+| Use `paths::project_key` for project paths. | Tools spell the same path differently, even within one tool. |
+| Say what cannot be done. Use `Support::No { reason }` and `ReadError::Unsupported`. | The UI shows the reason instead of an empty screen. |
+
+## 4. Test against a fixture
+
+Build a fake home folder under `crates/core/tests/fixtures/<tool>/<case>/` that reproduces the awkward cases you found, then assert on the scan:
+
+```rust
+let host = Host::fixture(fixture("basic").join("home"), Os::Windows)
+    .with_project("C:\\work\\app", fixture("basic").join("projects").join("app"));
+let inventory = scan_all(&Registry::builtin(), &host, &ScanRequest::default());
+```
+
+Forcing `Os::Windows` (or `Linux`, `MacOs`) makes the same assertions hold on every CI runner. Include at least:
+
+- a secret in configuration, with an assertion that it appears nowhere in the serialised inventory;
+- a credential file, with an assertion that no item points at it;
+- one malformed or unexpected input per parser.
+
+Fixtures must be invented data. Never copy real transcripts or configuration into the repository.
+
+## 5. Check it on a real machine
+
+```sh
+cargo run -p agentropy-core --example scan_summary
+```
+
+This prints counts, sizes and diagnostics only. Compare them with what the tool itself reports.

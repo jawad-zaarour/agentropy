@@ -1,0 +1,74 @@
+//! The provider interface: one tool family is one self-contained module.
+
+use crate::host::{Host, ReadError};
+use crate::model::{
+    Body, Capabilities, Detection, Entity, Page, ProviderInfo, RunningInstance, Scan, ScanRequest,
+    Template, WatchPath,
+};
+use crate::providers::claude::ClaudeProvider;
+use crate::safety::{Change, ChangePlan, PlanError};
+
+/// One tool family (for example "Claude": the Claude Code CLI and the Claude
+/// desktop app).
+///
+/// Providers never write to disk. To change something they return a
+/// [`ChangePlan`]; the core's executor is the only writer.
+pub trait Provider: Send + Sync {
+    /// Id, display name and the surfaces this provider covers.
+    fn info(&self) -> ProviderInfo;
+
+    /// Which surfaces are installed, and where their data lives.
+    fn detect(&self, host: &Host) -> Detection;
+
+    /// Per item kind: can it be read, created, edited, deleted?
+    fn capabilities(&self) -> Capabilities;
+
+    /// Everything this provider can find. Must return partial results rather
+    /// than fail: problems go into `Scan::diagnostics`.
+    fn scan(&self, host: &Host, request: &ScanRequest) -> Scan;
+
+    /// Heavy content on demand: a file's text, one page of a transcript.
+    fn read(&self, host: &Host, entity: &Entity, page: Page) -> Result<Body, ReadError>;
+
+    /// Turn a requested change into a list of file operations. A dry run by design.
+    fn plan(&self, host: &Host, change: &Change) -> Result<ChangePlan, PlanError>;
+
+    /// Paths to watch, and the item kinds each one invalidates.
+    fn watch(&self, host: &Host) -> Vec<WatchPath>;
+
+    /// Live sessions, if the tool exposes any signal.
+    fn running(&self, _host: &Host) -> Vec<RunningInstance> {
+        Vec::new()
+    }
+
+    /// Scaffolds such as "new skill" or "new agent".
+    fn templates(&self) -> Vec<Template> {
+        Vec::new()
+    }
+}
+
+/// The set of providers agentropy knows about.
+pub struct Registry {
+    providers: Vec<Box<dyn Provider>>,
+}
+
+impl Registry {
+    /// Every provider built into this version.
+    pub fn builtin() -> Registry {
+        Registry {
+            providers: vec![Box::new(ClaudeProvider)],
+        }
+    }
+
+    pub fn with(providers: Vec<Box<dyn Provider>>) -> Registry {
+        Registry { providers }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &dyn Provider> {
+        self.providers.iter().map(|p| p.as_ref())
+    }
+
+    pub fn get(&self, id: &str) -> Option<&dyn Provider> {
+        self.iter().find(|p| p.info().id == id)
+    }
+}

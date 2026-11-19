@@ -1,0 +1,324 @@
+//! The tool-neutral data model shared by every provider and by the UI.
+//!
+//! TypeScript types are generated from these definitions by `cargo test`
+//! (see `.cargo/config.toml`), so the UI cannot drift from the core.
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// What an item is.
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum Kind {
+    Project,
+    Session,
+    Memory,
+    Skill,
+    Command,
+    Agent,
+    Hook,
+    McpServer,
+    Plugin,
+    Setting,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 10] = [
+        Kind::Project,
+        Kind::Session,
+        Kind::Memory,
+        Kind::Skill,
+        Kind::Command,
+        Kind::Agent,
+        Kind::Hook,
+        Kind::McpServer,
+        Kind::Plugin,
+        Kind::Setting,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Project => "project",
+            Kind::Session => "session",
+            Kind::Memory => "memory",
+            Kind::Skill => "skill",
+            Kind::Command => "command",
+            Kind::Agent => "agent",
+            Kind::Hook => "hook",
+            Kind::McpServer => "mcp-server",
+            Kind::Plugin => "plugin",
+            Kind::Setting => "setting",
+        }
+    }
+}
+
+/// Where an item is defined. Higher tiers usually override lower ones.
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum Scope {
+    /// Set by an administrator; read-only for us.
+    Managed,
+    /// The user's global configuration.
+    User,
+    /// Checked into a project.
+    Project,
+    /// Per-project but private to this machine.
+    ProjectLocal,
+    /// Shipped by an installed plugin or extension.
+    Plugin,
+    /// Bundled with the tool itself.
+    Builtin,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum Status {
+    Active,
+    Disabled,
+    /// Overridden by a same-named item in a higher scope.
+    Shadowed,
+    /// Points at something that does not exist.
+    Broken,
+    /// Left behind: its project folder or owner is gone.
+    Orphaned,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum Relation {
+    Contains,
+    Provides,
+    Uses,
+    Imports,
+    Overrides,
+}
+
+/// The file an item comes from, plus an optional JSON pointer inside it.
+#[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Source {
+    pub path: String,
+    pub pointer: Option<String>,
+}
+
+/// One discovered item: a skill, a session, an MCP server, and so on.
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Entity {
+    /// Derived from kind + source, not from the provider, so that a file read
+    /// by several tools is reported once and lists all of them in `consumers`.
+    pub id: String,
+    /// The provider that reported it first.
+    pub provider: String,
+    pub kind: Kind,
+    pub scope: Scope,
+    pub name: String,
+    pub description: Option<String>,
+    pub source: Source,
+    /// Normalised project path key (see [`crate::paths::project_key`]).
+    pub project: Option<String>,
+    /// Every tool surface that reads this item, e.g. `claude-code`.
+    pub consumers: Vec<String>,
+    pub status: Status,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+    #[ts(type = "number | null")]
+    pub modified_ms: Option<i64>,
+    /// Sensitive items are listed but their content is never shown.
+    pub sensitive: bool,
+    /// Tool-specific extras, rendered generically by the UI.
+    #[ts(type = "Record<string, unknown>")]
+    pub attrs: serde_json::Value,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Edge {
+    pub from: String,
+    pub to: String,
+    pub rel: Relation,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+/// Something the scan could not understand or wants the user to know.
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Diagnostic {
+    pub level: Level,
+    pub provider: String,
+    pub message: String,
+    pub path: Option<String>,
+}
+
+/// Disk use of one top-level folder or file belonging to a tool surface.
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DiskEntry {
+    pub surface: String,
+    pub label: String,
+    pub path: String,
+    #[ts(type = "number")]
+    pub bytes: u64,
+    #[ts(type = "number")]
+    pub files: u64,
+}
+
+/// What one provider found.
+#[derive(Default, Clone, Debug)]
+pub struct Scan {
+    pub entities: Vec<Entity>,
+    pub edges: Vec<Edge>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub disk: Vec<DiskEntry>,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct ScanRequest {
+    /// Skip transcript parsing (the slow part) and list everything else.
+    pub skip_sessions: bool,
+}
+
+/// Whether an operation is supported for an item kind.
+#[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "support", rename_all = "kebab-case")]
+#[ts(export)]
+pub enum Support {
+    Yes,
+    No { reason: String },
+    Experimental { note: String },
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct KindCapability {
+    pub kind: Kind,
+    pub read: Support,
+    pub create: Support,
+    pub edit: Support,
+    pub delete: Support,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Capabilities {
+    pub kinds: Vec<KindCapability>,
+}
+
+/// A separately installed front end of a tool family, e.g. the Claude Code CLI
+/// and the Claude desktop app.
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SurfaceInfo {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProviderInfo {
+    pub id: String,
+    pub name: String,
+    pub surfaces: Vec<SurfaceInfo>,
+    pub docs_url: String,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SurfaceDetection {
+    pub surface: String,
+    pub installed: bool,
+    pub version: Option<String>,
+    pub roots: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Detection {
+    pub surfaces: Vec<SurfaceDetection>,
+}
+
+/// Content of one item, loaded on demand.
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Body {
+    pub text: String,
+    /// `markdown`, `json` or `text`.
+    pub language: String,
+    pub truncated: bool,
+    /// True when secret-looking values were replaced before display.
+    pub masked: bool,
+}
+
+/// A window into long content such as a transcript.
+#[derive(Clone, Copy, Debug)]
+pub struct Page {
+    pub offset: u64,
+    pub limit: u64,
+}
+
+impl Page {
+    pub fn first() -> Page {
+        Page {
+            offset: 0,
+            limit: 512 * 1024,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WatchPath {
+    pub path: String,
+    pub recursive: bool,
+    pub kinds: Vec<Kind>,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RunningInstance {
+    pub surface: String,
+    #[ts(type = "number")]
+    pub pid: u32,
+    pub project: Option<String>,
+    pub session_id: Option<String>,
+    pub status: Option<String>,
+    /// False when the signal is a heuristic (pid file, lock file, process scan).
+    pub official: bool,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Template {
+    pub id: String,
+    pub kind: Kind,
+    pub name: String,
+    pub description: String,
+}

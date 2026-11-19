@@ -1,0 +1,10 @@
+# Text files are stored and checked out with LF on every platform, whatever
+# the local git configuration says.
+* text=auto eol=lf
+
+# Fixtures are byte-exact test data: no line-ending conversion.
+crates/core/tests/fixtures/** -text
+
+*.png binary
+*.ico binary
+*.icns binary

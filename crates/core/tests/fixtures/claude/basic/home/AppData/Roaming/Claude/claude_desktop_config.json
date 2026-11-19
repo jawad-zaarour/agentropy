@@ -1,0 +1,18 @@
+{
+  "preferences": {
+    "theme": "dark"
+  },
+  "mcpServers": {
+    "files": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "C:\\work"
+      ],
+      "env": {
+        "FS_SECRET": "desktop-secret-value"
+      }
+    }
+  }
+}

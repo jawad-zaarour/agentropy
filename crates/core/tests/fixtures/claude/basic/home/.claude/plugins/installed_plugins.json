@@ -1,0 +1,20 @@
+{
+  "version": 2,
+  "plugins": {
+    "demo@mkt": [
+      {
+        "scope": "user",
+        "installPath": "/somewhere/else/that/does/not/exist",
+        "version": "1.0.0",
+        "installedAt": "2026-10-01T00:00:00.000Z"
+      }
+    ],
+    "ghost@mkt": [
+      {
+        "scope": "user",
+        "installPath": "/gone",
+        "version": "0.1.0"
+      }
+    ]
+  }
+}
