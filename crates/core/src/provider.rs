@@ -40,6 +40,10 @@ pub trait Provider: Send + Sync {
         entities: &[Entity],
     ) -> Result<ChangePlan, PlanError>;
 
+    /// The folders that belong to the tool. The executor refuses to copy or
+    /// move anything outside them, whatever a plan says.
+    fn owned_roots(&self, host: &Host) -> Vec<String>;
+
     /// Paths to watch, and the item kinds each one invalidates.
     fn watch(&self, host: &Host) -> Vec<WatchPath>;
 

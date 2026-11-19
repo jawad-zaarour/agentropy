@@ -152,13 +152,27 @@ function buildEntities(): Entity[] {
 
 // Session-only state, so the delete and restore flows can be tried in a browser.
 let editing = false;
-const deletedProjects = new Set<string>();
+/** What a pretend delete hides: a whole project (by key) or one item (by id). */
+interface Hidden {
+  projectKey?: string;
+  entityId?: string;
+}
+const hidden = new Map<string, Hidden>();
 let trash: TrashEntry[] = [];
-let pending: { planId: string; projectKey: string; name: string } | null = null;
+let pending: { planId: string; hide: Hidden; summary: string; original: string; bytes: number; files: number; output: string } | null = null;
 let planSerial = 0;
 
+function isHidden(item: Entity): boolean {
+  for (const entry of hidden.values()) {
+    if (entry.entityId === item.id || (entry.projectKey !== undefined && entry.projectKey === item.project)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function sampleInventory(): Inventory {
-  const entities = buildEntities().filter((item) => !(item.project && deletedProjects.has(item.project)));
+  const entities = buildEntities().filter((item) => !isHidden(item));
   const kinds: Kind[] = ["project", "session", "memory", "skill", "command", "agent", "hook", "mcp-server", "plugin", "setting"];
   return {
     providers: [
@@ -215,10 +229,57 @@ export function sampleSetEditing(enabled: boolean): boolean {
   return enabled;
 }
 
+function samplePlanDeleteSession(session: Entity): PendingPlan {
+  if (session.attrs.stillBeingWritten === true) {
+    throw new Error("This session is open in Claude Code right now (process 4242). Close it, rescan, and try again.");
+  }
+  const sessionId = String(session.attrs.sessionId);
+  const transcript = session.source.path;
+  const summary = `Delete session ${session.name}`;
+  planSerial += 1;
+  pending = {
+    planId: `plan-${planSerial}`,
+    hide: { entityId: session.id },
+    summary,
+    original: transcript,
+    bytes: session.sizeBytes,
+    files: 9,
+    output: "",
+  };
+  return {
+    planId: pending.planId,
+    plan: {
+      summary,
+      steps: [
+        `Move the conversation and its files (9 file(s), ${(session.sizeBytes / 1_048_576).toFixed(1)} MB) to agentropy's trash for 30 days.`,
+        "Nothing else is changed. Your project files are not touched.",
+      ],
+      ops: [
+        { op: "trash", path: transcript },
+        { op: "trash", path: transcript.replace(/\.jsonl$/, "") },
+        { op: "trash", path: `${HOME}\\.claude\\file-history\\${sessionId}` },
+      ],
+      warnings: [
+        "Until you restore it, this session cannot be resumed or rewound in Claude Code.",
+        "Prompts you typed in this session stay in Claude Code's prompt recall (history.jsonl).",
+        ...(session.attrs.startedFrom === "claude-desktop"
+          ? ["This session was started in the Claude desktop app. It may stay in that app's list, but will no longer open there."]
+          : []),
+      ],
+      toolPreview: null,
+      reversible: true,
+      confirmWord: null,
+    },
+  };
+}
+
 export function samplePlanDelete(id: string): PendingPlan {
   const project = buildEntities().find((item) => item.id === id);
+  if (project?.kind === "session") {
+    return samplePlanDeleteSession(project);
+  }
   if (!project || project.kind !== "project" || !project.project) {
-    throw new Error("Only projects can be deleted in this version. Other kinds arrive in v0.2.");
+    throw new Error("Only projects and sessions can be deleted in this version. Other kinds arrive in v0.2.");
   }
   if (project.name === "storefront") {
     throw new Error("A Claude Code session is open in this project (process 4242). Close it, rescan, and try again.");
@@ -226,7 +287,15 @@ export function samplePlanDelete(id: string): PendingPlan {
   const path = project.source.path;
   const shared = project.name === "billing-api";
   planSerial += 1;
-  pending = { planId: `plan-${planSerial}`, projectKey: project.project, name: project.name };
+  pending = {
+    planId: `plan-${planSerial}`,
+    hide: { projectKey: project.project },
+    summary: `Delete Claude Code's records of ${project.name}`,
+    original: `${HOME}\\.claude\\projects\\C--work-${project.name}`,
+    bytes: 38_797_312,
+    files: 14,
+    output: `Purged 2 items for ${path}.`,
+  };
   return {
     planId: pending.planId,
     plan: {
@@ -269,26 +338,26 @@ export function sampleApplyPlan(planId: string): Receipt {
   if (!pending || pending.planId !== planId) {
     throw new Error("This plan is out of date. Start the action again.");
   }
-  const { projectKey, name } = pending;
+  const { hide, summary, original, bytes, files, output } = pending;
   pending = null;
-  deletedProjects.add(projectKey);
   const createdMs = Date.now();
-  const id = `${createdMs}-sample${trash.length}`;
+  const id = `${createdMs}-sample${planSerial}`;
+  hidden.set(id, hide);
   trash = [
     {
       id,
-      summary: `Delete Claude Code's records of ${name}`,
+      summary,
       provider: "claude",
       createdMs,
       expiresMs: createdMs + 30 * DAY,
-      bytes: 38_797_312,
-      files: 14,
-      items: [{ original: `${HOME}\\.claude\\projects\\C--work-${name}`, stored: `items/0/C--work-${name}`, bytes: 38_797_312, files: 14 }],
+      bytes,
+      files,
+      items: [{ original, stored: "items/0/kept", bytes, files }],
       completed: true,
     },
     ...trash,
   ];
-  return { trashId: id, keptBytes: 38_797_312, keptFiles: 14, toolOutput: `Purged 2 items for C:\\work\\${name}.` };
+  return { trashId: id, keptBytes: bytes, keptFiles: files, toolOutput: output };
 }
 
 export function sampleListTrash(): TrashEntry[] {
@@ -301,8 +370,7 @@ export function sampleRestoreTrash(id: string): RestoreReport {
     throw new Error("this trash entry does not exist any more");
   }
   trash = trash.filter((item) => item.id !== id);
-  const name = entry.summary.split(" ").pop() ?? "";
-  deletedProjects.delete(`c:/work/${name}`);
+  hidden.delete(id);
   return { restored: entry.items.map((item) => item.original), skipped: [] };
 }
 

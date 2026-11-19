@@ -127,6 +127,8 @@ pub struct Host {
     processes: HashMap<u32, String>,
     /// Fixtures only: what stands in for real programs.
     commands: Option<CommandHandler>,
+    /// Fixtures only: the clock.
+    fixture_now_ms: i64,
     fixture: bool,
 }
 
@@ -169,6 +171,7 @@ impl Host {
             project_map: HashMap::new(),
             processes: HashMap::new(),
             commands: None,
+            fixture_now_ms: 0,
             fixture: false,
         })
     }
@@ -184,6 +187,7 @@ impl Host {
             project_map: HashMap::new(),
             processes: HashMap::new(),
             commands: None,
+            fixture_now_ms: i64::MAX / 4,
             fixture: true,
         }
     }
@@ -228,6 +232,26 @@ impl Host {
     /// Where agentropy keeps its own files.
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// The current time in milliseconds since 1970. Fixtures have a clock
+    /// that tests set, and that otherwise stands far in the future, so files
+    /// just copied into a fixture do not look freshly written.
+    pub fn now_ms(&self) -> i64 {
+        if self.fixture {
+            return self.fixture_now_ms;
+        }
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+            .unwrap_or(0)
+    }
+
+    /// Fixtures only: set the clock.
+    pub fn with_now(mut self, now_ms: i64) -> Host {
+        self.fixture_now_ms = now_ms;
+        self
     }
 
     /// Whether a process with this id is running, and under what name.

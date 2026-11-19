@@ -25,6 +25,7 @@ pub trait Provider: Send + Sync {
     fn scan(&self, host: &Host, request: &ScanRequest) -> Scan;
     fn read(&self, host: &Host, entity: &Entity, page: Page) -> Result<Body, ReadError>;
     fn plan(&self, host: &Host, change: &Change, entities: &[Entity]) -> Result<ChangePlan, PlanError>;
+    fn owned_roots(&self, host: &Host) -> Vec<String>;   // the tool's own folders; nothing outside is ever changed
     fn watch(&self, host: &Host) -> Vec<WatchPath>;
     fn running(&self, host: &Host) -> Vec<RunningInstance> { Vec::new() }
     fn templates(&self) -> Vec<Template> { Vec::new() }
@@ -39,7 +40,9 @@ A tool family can have several **surfaces** (Claude: the CLI and the desktop app
 |---|---|
 | Reach the machine only through `Host`: `host.home`, `host.env(..)`, `host.read_text(..)`, `host.read_json(..)`, `host.project_dir(..)`, `host.process(..)`, `host.run(..)`. | Tests swap in a fixture folder, a forced operating system, and stand-ins for processes and programs. |
 | `scan` and `read` must not call `host.run`. Only `plan` may, and only to ask a tool what it *would* do. | Looking must never change or start anything. |
-| To change something, return a `ChangePlan`: `Backup` operations for what will be removed, then `RunTool` with the tool's own command. Refuse (`PlanError::Blocked`) when the tool is using the data. | The executor makes the copies first and is the only thing that acts. |
+| To change something, return a `ChangePlan`. Prefer the tool's own command: `Backup` what it will remove, then `RunTool`. Where the tool has no command and documents its files as safe to remove, use `Trash` to move them into agentropy's trash. Refuse (`PlanError::Blocked`) when the tool is using the data. | The executor makes the copies first and is the only thing that acts. |
+| Return only your tool's own data folders from `owned_roots`. Never a project folder. | The executor rejects any copy or move outside them, whatever a plan says. |
+| Never build a path from data without checking it. An id read from a file is used as a folder name only if it is a plain name. | A crafted id such as `..` must not turn into a parent folder. |
 | Keep every path in `layout.rs`. | A vendor moving a folder becomes a one-file change. |
 | Never fail the scan. Push a `Diagnostic` and continue. | Formats change between releases. |
 | Parse tolerantly: ignore unknown keys, treat wrong-typed fields as absent, count what you skipped. | Same reason. |

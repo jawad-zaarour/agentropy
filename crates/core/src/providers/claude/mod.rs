@@ -1,5 +1,6 @@
 //! The Claude provider: the Claude Code CLI and the Claude desktop app.
 
+mod forget;
 mod layout;
 mod purge;
 mod running;
@@ -109,6 +110,8 @@ impl Provider for ClaudeProvider {
                     // Removes Claude Code's records of the project through its
                     // own `claude purge`, after keeping a copy in the trash.
                     Kind::Project => Support::Yes,
+                    // Moves the session's files into the trash.
+                    Kind::Session => Support::Yes,
                     _ => read_only(),
                 },
             })
@@ -160,7 +163,38 @@ impl Provider for ClaudeProvider {
         change: &Change,
         entities: &[Entity],
     ) -> Result<ChangePlan, PlanError> {
-        purge::plan(host, change, entities)
+        let Change::Delete { entity_ids } = change else {
+            return Err(PlanError::Unsupported(
+                "Creating and editing items arrives in v0.2.".to_string(),
+            ));
+        };
+        let [entity_id] = entity_ids.as_slice() else {
+            return Err(PlanError::Unsupported(
+                "Delete one item at a time.".to_string(),
+            ));
+        };
+        let entity = entities
+            .iter()
+            .find(|entity| &entity.id == entity_id)
+            .ok_or_else(|| {
+                PlanError::NothingToDo(
+                    "This item is no longer in the inventory. Rescan and try again.".to_string(),
+                )
+            })?;
+        match entity.kind {
+            Kind::Project => purge::plan(host, entity, entities),
+            Kind::Session => forget::plan(host, entity),
+            _ => Err(PlanError::Unsupported(
+                "Only projects and sessions can be deleted in this version. Other kinds arrive in v0.2."
+                    .to_string(),
+            )),
+        }
+    }
+
+    fn owned_roots(&self, host: &Host) -> Vec<String> {
+        // Changes are confined to Claude Code's own data folder. Project
+        // folders and `~/.claude.json` are never among them.
+        vec![path_string(&Layout::resolve(host).config_dir)]
     }
 
     fn running(&self, host: &Host) -> Vec<RunningInstance> {

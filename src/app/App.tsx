@@ -16,6 +16,7 @@ import {
   type Entity,
   errorText,
   type Inventory,
+  type Kind,
   listTrash,
   type Receipt,
   restoreTrash,
@@ -43,6 +44,18 @@ type Prompt =
   | { type: "enable-editing"; then?: Entity }
   | { type: "delete"; entity: Entity }
   | { type: "delete-forever"; entry: TrashEntry };
+
+/** The kinds of item that can be deleted, and how the action is worded. */
+const DELETABLE: Partial<Record<Kind, { action: string; explain: string }>> = {
+  project: {
+    action: "DELETE RECORDS…",
+    explain: "Removes what Claude Code keeps about this project. Your project folder is not touched.",
+  },
+  session: {
+    action: "DELETE SESSION…",
+    explain: "Moves this conversation to agentropy's trash. You can restore it for 30 days.",
+  },
+};
 
 const NOTICE_MARK: Record<Notice["tone"], { mark: string; colour: string }> = {
   ok: { mark: "[OK]", colour: "text-fg" },
@@ -175,11 +188,24 @@ export default function App() {
     setPrompt(null);
     setSelectedId(null);
     const [result] = await Promise.all([rescan(), refreshTrash()]);
+    const stillListed = result?.entities.some((item) => item.id === entity.id) ?? false;
+    if (entity.kind === "session") {
+      setNotice(
+        stillListed
+          ? { tone: "warn", text: `SESSION "${entity.name}" IS STILL LISTED AFTER THE DELETE. RESCAN WITH F5.`, trash: true }
+          : {
+              tone: "ok",
+              text: `MOVED SESSION "${entity.name}" TO THE TRASH (${formatBytes(receipt.keptBytes)}). IT STAYS THERE FOR 30 DAYS.`,
+              trash: true,
+            },
+      );
+      return;
+    }
     const kept =
       receipt.trashId === null
         ? "THERE WAS NOTHING TO KEEP A COPY OF."
         : `A COPY (${formatBytes(receipt.keptBytes)}) IS IN THE TRASH FOR 30 DAYS.`;
-    if (result?.entities.some((item) => item.id === entity.id)) {
+    if (stillListed) {
       // Claude Code can write the entry back from a session that is still open.
       setNotice({
         tone: "warn",
@@ -239,20 +265,23 @@ export default function App() {
     [inventory, view],
   );
   const selected = kindEntities.find((entity) => entity.id === selectedId) ?? null;
-  const viewingProjects = view.type === "kind" && view.kind === "project";
+  const canDeleteHere = view.type === "kind" && DELETABLE[view.kind] !== undefined;
+  const selectedDelete = selected ? DELETABLE[selected.kind] : undefined;
 
   const rowActions = useCallback(
-    (entity: Entity): MenuItem[] =>
-      entity.kind === "project"
+    (entity: Entity): MenuItem[] => {
+      const deletable = DELETABLE[entity.kind];
+      return deletable
         ? [
             {
-              label: "DELETE RECORDS…",
+              label: deletable.action,
               hint: editing ? "DEL" : "ASKS TO SWITCH EDITING ON",
               tone: "danger",
               onSelect: () => requestDelete(entity),
             },
           ]
-        : [],
+        : [];
+    },
     // `requestDelete` only reads `editing`, which is listed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [editing],
@@ -265,7 +294,7 @@ export default function App() {
       : view.type === "trash"
         ? "AGENTROPY.TRASH --list"
         : `AGENTROPY.LIST --tool=${tools} --kind=${view.kind}${filter.trim() ? ` --filter="${filter.trim()}"` : ""}`;
-  const hints: KeyHint[] = viewingProjects ? [...BASE_HINTS, ["DEL", "DELETE"]] : BASE_HINTS;
+  const hints: KeyHint[] = canDeleteHere ? [...BASE_HINTS, ["DEL", "DELETE"]] : BASE_HINTS;
 
   return (
     <div className="flex h-full flex-col bg-bg text-fg">
@@ -331,7 +360,7 @@ export default function App() {
                   filterRef={filterRef}
                   projectNames={projectNames}
                   rowActions={rowActions}
-                  onDeleteKey={viewingProjects ? requestDelete : undefined}
+                  onDeleteKey={canDeleteHere ? requestDelete : undefined}
                 />
               </Panel>
               <DetailPane
@@ -339,14 +368,12 @@ export default function App() {
                 projectName={selected?.project ? (projectNames.get(selected.project) ?? null) : null}
                 className="min-h-0 flex-[2] xl:max-w-[34rem]"
                 actions={
-                  selected?.kind === "project" ? (
+                  selected && selectedDelete ? (
                     <>
                       <ActionButton tone="danger" onClick={() => requestDelete(selected)}>
-                        DELETE RECORDS…
+                        {selectedDelete.action}
                       </ActionButton>
-                      <span className="font-sans text-xs text-dim">
-                        Removes what Claude Code keeps about this project. Your project folder is not touched.
-                      </span>
+                      <span className="font-sans text-xs text-dim">{selectedDelete.explain}</span>
                     </>
                   ) : undefined
                 }

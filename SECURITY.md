@@ -14,10 +14,15 @@ agentropy reads files that can hold sensitive material: conversation transcripts
 **Changing**
 
 - **Read-only at every start.** The one component allowed to act (`safety::Executor`) refuses everything until editing is switched on in the top bar, and the switch resets when the app closes.
-- **One kind of change exists:** deleting Claude Code's records of a project. agentropy does not edit Claude Code's files. It runs Claude Code's own `claude purge <path>`, after showing that command's dry-run output and getting an explicit confirmation.
-- **A copy first.** Before the purge, the transcript folders and checkpoint snapshots it will remove are copied into agentropy's trash and the copy is verified. If the copy fails, nothing is removed. Copies expire after 30 days.
-- **Refusals.** A project with an open Claude Code session cannot be deleted. A plan that names a folder outside Claude Code's own data folder is rejected. When the transcript folder is shared with another project, the user must type the project name.
+- **Two kinds of change exist**, and neither rewrites a file:
+  - *Deleting a session* moves its transcript, its companion folder and its checkpoint snapshots into agentropy's trash. No program is run.
+  - *Deleting a project's records* runs Claude Code's own `claude purge <path>`, after showing that command's dry-run output. Before the purge, the transcript folders and checkpoint snapshots it will remove are copied into the trash and the copy is verified; if the copy fails, nothing is removed.
+- **Every change needs an explicit confirmation** of a plan that lists the steps and the files involved.
+- **Confined to the tool's own folder.** The executor refuses to copy or move anything outside Claude Code's data folder (`~/.claude`), including paths that climb out with `..`. Project folders and `~/.claude.json` are outside it. Session ids are used as folder names only when they are plain names.
+- **Refusals.** A session that is registered as open, or whose transcript was written to in the last two minutes, cannot be deleted. A project with an open session cannot be deleted. When a project's transcript folder is shared with another project, the user must type the project name.
+- **A failed move is undone.** If one file of a session cannot be moved, the files already moved are put back.
 - **The project's own folder is never involved.** Only Claude Code's records about it are.
+- **Copies expire after 30 days.**
 - **The UI cannot choose what runs.** It sends an item id to get a plan, and a plan id to apply it. Paths, programs and arguments are decided in the core, and a plan can be applied once.
 - **Restoring never overwrites.** An item whose original path is occupied stays in the trash.
 
@@ -34,6 +39,8 @@ These properties are covered by tests in `crates/core` (see `tests/claude_fixtur
 - Secrets in places the masking does not recognise, for example a key pasted into a Markdown memory file or into a hook command. Markdown is shown as written.
 - What is in the trash. Copies are ordinary files under agentropy's data folder (`%LOCALAPPDATA%\agentropy`, `~/Library/Application Support/agentropy` or `~/.local/share/agentropy`), with the same protection as the originals. Transcripts there can contain anything the session saw.
 - Changes Claude Code makes by itself. A session that is still running can write a purged project's list entry back.
+- A session that is open without being registered and has been idle for more than two minutes. Open sessions are found through the files Claude Code keeps in `~/.claude/sessions`, whose format is not documented; the two-minute rule is the fallback. Deleting such a session moves its transcript away while Claude Code still holds it.
+- Other records of a deleted session. Prompts typed in it stay in `history.jsonl`, and the Claude desktop app keeps its own list entry for sessions started there.
 - Unsigned installers: until builds are signed, verify downloads against the checksums published with each release.
 
 ## Reporting a vulnerability

@@ -7,11 +7,13 @@
 //! What the executor can do in this version:
 //!
 //! - keep a restorable copy of files in agentropy's own [`Trash`];
+//! - move files into that trash, which is how agentropy deletes;
 //! - ask a tool to make a change with the tool's own command.
 //!
-//! It starts read-only and refuses everything until editing is switched on.
-//! Direct edits of tool files (`Write`, `Trash`, `CreateDir`) are defined but
-//! not carried out yet; they arrive with the editing features in v0.2.
+//! It starts read-only and refuses everything until editing is switched on,
+//! and it never copies or moves anything outside the tool's own folders.
+//! Rewriting tool files (`Write`, `CreateDir`) is defined but not carried
+//! out yet; that arrives with the editing features in v0.2.
 
 mod executor;
 mod trash;

@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::TRASH_DAYS;
-use crate::fsutil::{children, copy_tree, dir_stats, fnv1a, name_of, path_string, remove_tree};
+use crate::fsutil::{
+    children, copy_tree, dir_stats, fnv1a, move_tree, name_of, path_string, remove_tree,
+};
 
 const MANIFEST: &str = "manifest.json";
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -103,6 +105,8 @@ pub struct Trash {
 pub struct TrashWriter<'a> {
     trash: &'a Trash,
     entry: TrashEntry,
+    /// What was moved (not copied) into the entry: where from, and where to.
+    moved: Vec<(PathBuf, PathBuf)>,
 }
 
 pub fn now_ms() -> i64 {
@@ -127,13 +131,21 @@ impl Trash {
     /// Start a new entry.
     pub fn begin(&self, summary: &str, provider: &str) -> Result<TrashWriter<'_>, TrashError> {
         let created_ms = now_ms();
-        let id = format!(
+        let base = format!(
             "{created_ms}-{}",
             &fnv1a(&format!("{created_ms}|{summary}"))[..8]
         );
+        // Two changes in the same millisecond must not share an entry.
+        let mut id = base.clone();
+        let mut attempt = 1;
+        while self.dir.join(&id).exists() {
+            attempt += 1;
+            id = format!("{base}-{attempt}");
+        }
         fs::create_dir_all(self.dir.join(&id).join("items"))?;
         Ok(TrashWriter {
             trash: self,
+            moved: Vec::new(),
             entry: TrashEntry {
                 id,
                 summary: summary.to_string(),
@@ -283,14 +295,44 @@ impl TrashWriter<'_> {
         Ok(())
     }
 
+    /// Move a file or folder into the entry. This is how agentropy "deletes":
+    /// the item leaves its place but can be put back.
+    pub fn take(&mut self, source: &Path) -> Result<(), TrashError> {
+        let stored = format!("items/{}/{}", self.entry.items.len(), name_of(source));
+        let target = self.trash.dir.join(&self.entry.id).join(&stored);
+        let stats = move_tree(source, &target)?;
+        self.moved.push((source.to_path_buf(), target));
+        self.entry.bytes += stats.bytes;
+        self.entry.files += stats.files;
+        self.entry.items.push(TrashItem {
+            original: path_string(source),
+            stored,
+            bytes: stats.bytes,
+            files: stats.files,
+        });
+        Ok(())
+    }
+
     /// Finish the entry: from now on it is listed and can be restored.
     pub fn commit(self) -> Result<TrashEntry, TrashError> {
         self.trash.write_manifest(&self.entry)?;
         Ok(self.entry)
     }
 
-    /// Give up and remove the partial copy.
+    /// Give up: put back everything that was moved, then remove the entry.
+    /// If something cannot be put back, the entry is kept and listed instead,
+    /// so nothing is lost.
     pub fn abort(self) {
-        let _ = remove_tree(&self.trash.dir.join(&self.entry.id));
+        let mut all_back = true;
+        for (original, stored) in self.moved.iter().rev() {
+            if original.exists() || move_tree(stored, original).is_err() {
+                all_back = false;
+            }
+        }
+        if all_back {
+            let _ = remove_tree(&self.trash.dir.join(&self.entry.id));
+        } else {
+            let _ = self.trash.write_manifest(&self.entry);
+        }
     }
 }

@@ -6,7 +6,7 @@ A desktop control panel for the AI coding assistants on your machine: see everyt
 
 *Screenshots show built-in sample data, not a real machine.*
 
-> **Status: early (milestone M0).** agentropy supports **Claude Code** and the **Claude desktop app**. It is **read-only until you switch editing on**, and the one change it can make so far is deleting Claude Code's records of a project. More editing, more tools and installers are on the [roadmap](#roadmap). There are no published releases yet; for now you [build from source](#build-from-source).
+> **Status: early (milestone M0).** agentropy supports **Claude Code** and the **Claude desktop app**. It is **read-only until you switch editing on**, and the changes it can make so far are deleting a session and deleting Claude Code's records of a project. More editing, more tools and installers are on the [roadmap](#roadmap). There are no published releases yet; for now you [build from source](#build-from-source).
 
 ## What it does today
 
@@ -17,29 +17,42 @@ A desktop control panel for the AI coding assistants on your machine: see everyt
 - **Shows disk usage** per tool and folder, largest first, including data the vendors' own cleanup commands ignore.
 - **Shows content safely.** Markdown is shown as written. JSON is re-serialised with secrets masked. Credential files are never opened.
 - **Reports what it did not understand**, instead of failing: unknown transcript record types, corrupt lines, plugins whose folder is missing.
-- **Deletes a project's Claude Code records, safely.** See below.
+- **Deletes sessions and project records, safely.** See below.
 
 ![Skills list with detail, AMBER theme](docs/screenshots/skills-amber.png)
 
-## Deleting a project's records
+## Deleting
 
-Right-click a project (or press `Del`, or use the button in the detail pane) to remove what Claude Code keeps about it: its sessions, notes, prompt history and its entry in the project list. **Your project folder and the files in it are never touched.**
+Right-click a row, press `Del`, or use the button in the detail pane. Two kinds of item can be deleted so far. **In both cases your project folder and the files in it are never touched.**
 
-![Delete dialog](docs/screenshots/delete-green.png)
+**A session.** The conversation and everything that belongs to it (subagent transcripts, saved tool output, checkpoint snapshots) are moved to agentropy's trash.
 
-- **Claude Code does the removal.** agentropy runs Claude Code's own `claude purge`, so the tool edits its own files with its own locks.
-- **You see the plan first.** The dialog lists what will happen, including what Claude Code itself says it will remove. Opening it changes nothing.
-- **A copy is kept.** Sessions and notes go to agentropy's trash for 30 days, where you can restore them or remove them for good. The project-list entry and prompt history are not kept.
-- **It refuses when unsafe.** A project with an open Claude Code session cannot be deleted.
-- **It warns about shared folders.** Claude Code stores transcripts under a folder name that two different projects can share (`C:\a\b-c` and `C:\a\b\c`). Its purge removes the whole folder, so agentropy names the other project and asks you to type a confirmation.
+![Session delete dialog](docs/screenshots/session-delete-green.png)
+
+**A project's records.** What Claude Code keeps about the project is removed: its sessions, notes, prompt history and its entry in the project list. Claude Code does this removal itself (agentropy runs its `claude purge`), after agentropy has put a copy of the sessions and notes in the trash.
+
+![Project delete dialog](docs/screenshots/delete-green.png)
+
+What both have in common:
+
+- **You see the plan first.** The dialog lists what will happen and which files are involved. Opening it changes nothing.
+- **Nothing is destroyed straight away.** Copies stay in agentropy's trash for 30 days, where you can restore them (never overwriting anything) or remove them for good.
+- **It refuses when unsafe.** A session that is open in Claude Code, or that was written to in the last two minutes, cannot be deleted. Neither can a project with an open session.
+- **It stays inside Claude Code's own data folder.** A plan that reaches anywhere else is rejected.
 - **Editing is off at every start.** Click `[READ-ONLY]` in the top bar to switch it on.
 
-Deleting needs the `claude` command-line tool. Other kinds of item (skills, sessions, MCP servers) cannot be deleted yet.
+Things to know:
+
+- A deleted session cannot be resumed or rewound until you restore it. The prompts you typed in it stay in Claude Code's prompt recall.
+- A project's list entry, prompt history and project-only MCP servers are not kept in the trash.
+- Claude Code stores transcripts under a folder name that two different projects can share (`C:a-c` and `C:ac`), and its purge removes the whole folder. agentropy names the other project and asks you to type a confirmation.
+- Deleting a project's records needs the `claude` command-line tool. Deleting a session does not.
+- Other kinds of item (skills, MCP servers, plugins) cannot be deleted yet.
 
 ## What it will not do
 
 - **It changes nothing unless you switch editing on**, and then only after you confirm each action. Scanning and viewing never write and never run a program.
-- **It does not edit Claude Code's files itself.** The only change it can make goes through `claude purge`.
+- **It does not edit Claude Code's files.** It moves a session's files into its trash, and it asks Claude Code to remove a project's records. It never rewrites a file.
 - **It does not talk to the network.** The app has no HTTP, shell or file-system plugins; the UI can call a fixed set of commands and passes ids, never paths. Fonts are bundled.
 - **It does not read credentials.** `.credentials.json`, OAuth token caches, key files and IDE lock files are on a deny list in the core.
 - **It cannot show Claude desktop chat history.** That is kept with your account, not in local files.
@@ -111,7 +124,7 @@ Background reading:
 
 | Release | Theme | Contents |
 |---|---|---|
-| M0 (done) | Scaffold | Provider interface, Claude scan, terminal UI, tests, CI; deleting a project's records, with a trash |
+| M0 (done) | Scaffold | Provider interface, Claude scan, terminal UI, tests, CI; deleting sessions and a project's records, with a trash |
 | v0.1 | See | Session reader and search, activity stats, live refresh, Antigravity/Gemini configuration (read-only), installers |
 | v0.2 | Manage | Create, edit and delete for the other item kinds, with preview, backup and undo |
 | v0.3 | Understand | Relationship graph, "why does this apply here" view, health checks, disk cleanup planner |

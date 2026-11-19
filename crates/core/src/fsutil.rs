@@ -83,6 +83,28 @@ fn copy_dir(source: &Path, target: &Path, stats: &mut DirStats) -> io::Result<()
     Ok(())
 }
 
+/// Move a file or a folder. A plain rename when both ends are on the same
+/// volume; otherwise a copy that is checked for completeness before the
+/// source is removed.
+pub fn move_tree(source: &Path, target: &Path) -> io::Result<DirStats> {
+    let before = dir_stats(source);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::rename(source, target).is_ok() {
+        return Ok(before);
+    }
+    let copied = copy_tree(source, target)?;
+    if copied.bytes != before.bytes || copied.files != before.files {
+        let _ = remove_tree(target);
+        return Err(io::Error::other(
+            "the files changed while they were being moved",
+        ));
+    }
+    remove_tree(source)?;
+    Ok(copied)
+}
+
 /// Remove a file or a whole folder.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
     if fs::symlink_metadata(path)?.is_dir() {

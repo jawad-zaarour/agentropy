@@ -228,6 +228,37 @@ fn has_project(inventory: &Inventory, name: &str) -> bool {
         .any(|entity| entity.kind == Kind::Project && entity.name == name)
 }
 
+/// Apply a plan the way the app does: confined to the provider's own folders.
+fn apply(
+    executor: &Executor,
+    host: &Host,
+    plan: &ChangePlan,
+) -> Result<agentropy_core::safety::Receipt, SafetyError> {
+    executor.apply(host, "claude", plan, &ClaudeProvider.owned_roots(host))
+}
+
+fn session<'a>(inventory: &'a Inventory, id_prefix: &str) -> &'a Entity {
+    inventory
+        .entities
+        .iter()
+        .find(|entity| {
+            entity.kind == Kind::Session
+                && entity.attrs["sessionId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(id_prefix))
+        })
+        .unwrap_or_else(|| panic!("no session starting with {id_prefix}"))
+}
+
+fn has_session(inventory: &Inventory, id_prefix: &str) -> bool {
+    inventory.entities.iter().any(|entity| {
+        entity.kind == Kind::Session
+            && entity.attrs["sessionId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(id_prefix))
+    })
+}
+
 fn plan_delete(host: &Host, inventory: &Inventory, id: &str) -> Result<ChangePlan, PlanError> {
     let change = Change::Delete {
         entity_ids: vec![id.to_string()],
@@ -284,7 +315,7 @@ fn deleting_a_project_keeps_a_copy_then_asks_claude_code_to_purge() {
     // Read-only until editing is switched on.
     let executor = sandbox.executor();
     assert!(matches!(
-        executor.apply(&host, "claude", &plan),
+        apply(&executor, &host, &plan),
         Err(SafetyError::ReadOnly)
     ));
     assert!(folder.is_dir());
@@ -292,7 +323,7 @@ fn deleting_a_project_keeps_a_copy_then_asks_claude_code_to_purge() {
     assert!(executor.trash().list().is_empty());
 
     executor.set_read_only(false);
-    let receipt = executor.apply(&host, "claude", &plan).unwrap();
+    let receipt = apply(&executor, &host, &plan).unwrap();
     assert_eq!(sandbox.real_purges(), 1);
     assert!(
         !folder.exists(),
@@ -418,7 +449,7 @@ fn a_failed_purge_leaves_the_copy_in_the_trash() {
 
     let executor = sandbox.executor();
     executor.set_read_only(false);
-    match executor.apply(&host, "claude", &plan) {
+    match apply(&executor, &host, &plan) {
         Err(SafetyError::Tool(message)) => {
             assert!(message.contains("EBUSY"), "{message}");
             assert!(
@@ -493,12 +524,12 @@ fn nothing_to_do_and_unsupported_requests_say_so() {
 }
 
 #[test]
-fn only_project_deletion_is_offered() {
+fn only_project_and_session_deletion_is_offered() {
     for capability in ClaudeProvider.capabilities().kinds {
         assert!(matches!(capability.create, Support::No { .. }));
         assert!(matches!(capability.edit, Support::No { .. }));
         match capability.kind {
-            Kind::Project => assert_eq!(capability.delete, Support::Yes),
+            Kind::Project | Kind::Session => assert_eq!(capability.delete, Support::Yes),
             _ => assert!(matches!(capability.delete, Support::No { .. })),
         }
     }
@@ -525,7 +556,7 @@ fn direct_file_edits_are_refused() {
     let executor = sandbox.executor();
     executor.set_read_only(false);
     assert!(matches!(
-        executor.apply(&sandbox.host(), "claude", &plan),
+        apply(&executor, &sandbox.host(), &plan),
         Err(SafetyError::Unsupported(_))
     ));
     assert_eq!(fs::read_to_string(&target).unwrap(), before);
@@ -581,6 +612,255 @@ fn old_trash_entries_expire() {
     assert_eq!(trash.purge_expired(entry.expires_ms - 1), 0);
     assert_eq!(trash.purge_expired(entry.expires_ms), 1);
     assert!(trash.list().is_empty());
+}
+
+#[test]
+fn deleting_a_session_moves_its_files_to_the_trash_and_back() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let id = "33333333-3333-4333-8333-333333333333";
+    let folder = sandbox.folder("C--work-app");
+    let transcript = folder.join(format!("{id}.jsonl"));
+    let sidecar = folder.join(id);
+    let history = sandbox.config().join("file-history").join(id);
+    fs::create_dir_all(&history).unwrap();
+    fs::write(history.join("abc@v1"), "snapshot").unwrap();
+
+    let inventory = sandbox.scan(&host);
+    let target = session(&inventory, "3333");
+    let plan = plan_delete(&host, &inventory, &target.id).unwrap();
+
+    assert_eq!(plan.summary, "Delete session Fix the login bug");
+    assert!(plan.reversible);
+    assert_eq!(plan.confirm_word, None);
+    assert_eq!(plan.tool_preview, None);
+    assert!(plan.steps[0].contains("Move the conversation and its files (3 file(s)"));
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|w| w.contains("cannot be resumed"))
+    );
+    assert!(plan.warnings.iter().any(|w| w.contains("prompt recall")));
+    let moved: Vec<&str> = plan
+        .ops
+        .iter()
+        .map(|op| match op {
+            FileOp::Trash { path } => path.as_str(),
+            other => panic!("a session delete only moves files, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        moved,
+        vec![
+            transcript.to_str().unwrap(),
+            sidecar.to_str().unwrap(),
+            history.to_str().unwrap()
+        ]
+    );
+
+    // Read-only first; then the move.
+    let executor = sandbox.executor();
+    assert!(matches!(
+        apply(&executor, &host, &plan),
+        Err(SafetyError::ReadOnly)
+    ));
+    assert!(transcript.is_file());
+    executor.set_read_only(false);
+    let receipt = apply(&executor, &host, &plan).unwrap();
+
+    assert!(!transcript.exists() && !sidecar.exists() && !history.exists());
+    assert_eq!(receipt.kept_files, 3);
+    assert!(
+        sandbox.calls.lock().unwrap().is_empty(),
+        "deleting a session runs no program"
+    );
+    let trash = executor.trash().list();
+    assert_eq!(trash.len(), 1);
+    assert!(trash[0].completed);
+    assert_eq!(trash[0].items.len(), 3);
+
+    // The session is gone from the list; its project is still known.
+    let after = sandbox.scan(&host);
+    assert!(!has_session(&after, "3333"));
+    assert_eq!(project(&after, "app").attrs["sessions"], 0);
+    assert!(
+        folder.is_dir(),
+        "the project's transcript folder itself stays"
+    );
+
+    let report = executor.trash().restore(&trash[0].id).unwrap();
+    assert_eq!(report.restored.len(), 3);
+    assert!(transcript.is_file());
+    assert!(sidecar.join("subagents").join("agent-abc.jsonl").is_file());
+    assert!(history.join("abc@v1").is_file());
+    let restored = sandbox.scan(&host);
+    assert_eq!(session(&restored, "3333").name, "Fix the login bug");
+}
+
+#[test]
+fn an_open_or_just_written_session_cannot_be_deleted() {
+    let sandbox = Sandbox::new();
+    let id = "33333333-3333-4333-8333-333333333333";
+    let transcript = sandbox.folder("C--work-app").join(format!("{id}.jsonl"));
+    let written = fs::metadata(&transcript)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    // Written to thirty seconds ago: it may still be open.
+    let host = sandbox.host().with_now(written + 30_000);
+    let inventory = sandbox.scan(&host);
+    match plan_delete(&host, &inventory, &session(&inventory, "3333").id) {
+        Err(PlanError::Blocked(reason)) => {
+            assert!(reason.contains("less than two minutes ago"), "{reason}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+
+    // Ten minutes later it is fine.
+    let host = sandbox.host().with_now(written + 600_000);
+    let inventory = sandbox.scan(&host);
+    assert!(plan_delete(&host, &inventory, &session(&inventory, "3333").id).is_ok());
+
+    // Registered as open, with a live Claude Code process: refused, however old.
+    let sessions = sandbox.config().join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(
+        sessions.join("4242.json"),
+        format!(r#"{{"pid":4242,"sessionId":"{id}","cwd":"C:\\work\\app"}}"#),
+    )
+    .unwrap();
+    let host = sandbox.host().with_process(4242, "claude.exe");
+    let inventory = sandbox.scan(&host);
+    match plan_delete(&host, &inventory, &session(&inventory, "3333").id) {
+        Err(PlanError::Blocked(reason)) => {
+            assert!(reason.contains("open in Claude Code right now"), "{reason}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    // Another session of another project is not affected by that.
+    assert!(plan_delete(&host, &inventory, &session(&inventory, "1111").id).is_ok());
+    assert!(transcript.is_file());
+}
+
+#[test]
+fn a_session_started_in_the_desktop_app_carries_a_note() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let inventory = sandbox.scan(&host);
+
+    // Session 2222 was started from the desktop app. Its transcript ends in a
+    // half-written line and it has no companion folders.
+    let plan = plan_delete(&host, &inventory, &session(&inventory, "2222").id).unwrap();
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|w| w.contains("Claude desktop app")),
+        "{:?}",
+        plan.warnings
+    );
+    assert_eq!(plan.ops.len(), 1, "only the transcript exists for it");
+
+    // Deleting one session leaves the other one in the same folder alone.
+    let executor = sandbox.executor();
+    executor.set_read_only(false);
+    apply(&executor, &host, &plan).unwrap();
+    let after = sandbox.scan(&host);
+    assert!(!has_session(&after, "2222"));
+    assert!(has_session(&after, "1111"));
+    assert!(
+        sandbox
+            .folder("C--work-b-c")
+            .join("memory")
+            .join("MEMORY.md")
+            .is_file()
+    );
+}
+
+#[test]
+fn nothing_outside_the_tools_own_folder_can_be_moved_or_copied() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let executor = sandbox.executor();
+    executor.set_read_only(false);
+    let project_file = sandbox.root.join("projects").join("app").join("CLAUDE.md");
+    let state_file = sandbox.root.join("home").join(".claude.json");
+    let climbing = sandbox
+        .config()
+        .join("projects")
+        .join("..")
+        .join("..")
+        .join(".claude.json");
+
+    for outside in [&project_file, &state_file, &climbing] {
+        for op in [
+            FileOp::Trash {
+                path: outside.to_string_lossy().into_owned(),
+            },
+            FileOp::Backup {
+                path: outside.to_string_lossy().into_owned(),
+            },
+        ] {
+            let plan = ChangePlan {
+                summary: "reach outside".into(),
+                steps: vec![],
+                ops: vec![op],
+                warnings: vec![],
+                tool_preview: None,
+                reversible: true,
+                confirm_word: None,
+            };
+            assert!(
+                matches!(
+                    apply(&executor, &host, &plan),
+                    Err(SafetyError::OutsideOwnedFolders(_))
+                ),
+                "{} must be refused",
+                outside.display()
+            );
+        }
+    }
+    assert!(project_file.is_file());
+    assert!(state_file.is_file());
+    assert!(executor.trash().list().is_empty());
+}
+
+#[test]
+fn a_move_that_fails_part_way_puts_everything_back() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let executor = sandbox.executor();
+    executor.set_read_only(false);
+    let present = sandbox
+        .folder("C--work-app")
+        .join("33333333-3333-4333-8333-333333333333.jsonl");
+    let missing = sandbox.folder("C--work-app").join("no-such-session.jsonl");
+
+    let plan = ChangePlan {
+        summary: "half a delete".into(),
+        steps: vec![],
+        ops: vec![
+            FileOp::Trash {
+                path: present.to_string_lossy().into_owned(),
+            },
+            FileOp::Trash {
+                path: missing.to_string_lossy().into_owned(),
+            },
+        ],
+        warnings: vec![],
+        tool_preview: None,
+        reversible: true,
+        confirm_word: None,
+    };
+    assert!(matches!(
+        apply(&executor, &host, &plan),
+        Err(SafetyError::Move(_))
+    ));
+    assert!(present.is_file(), "the first file was put back");
+    assert!(executor.trash().list().is_empty());
 }
 
 #[test]

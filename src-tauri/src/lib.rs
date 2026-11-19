@@ -163,9 +163,15 @@ async fn apply_plan(
             }
             waiting.remove(position)
         };
+        let provider = shared
+            .registry
+            .get(&pending.provider)
+            .ok_or("The provider for this item is not available.")?;
+        // The executor confines the change to the tool's own folders.
+        let owned_roots = provider.owned_roots(&shared.host);
         shared
             .executor
-            .apply(&shared.host, &pending.provider, &pending.plan)
+            .apply(&shared.host, &pending.provider, &pending.plan, &owned_roots)
             .map_err(|error| error.to_string())
     })
     .await

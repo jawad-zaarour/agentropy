@@ -21,36 +21,13 @@ use crate::fsutil::{dir_stats, path_string};
 use crate::host::Host;
 use crate::model::{Entity, Kind, Scope};
 use crate::paths::project_key;
-use crate::safety::{Change, ChangePlan, FileOp, PlanError, TRASH_DAYS};
+use crate::safety::{ChangePlan, FileOp, PlanError, TRASH_DAYS};
 
 pub(super) fn plan(
     host: &Host,
-    change: &Change,
+    project: &Entity,
     entities: &[Entity],
 ) -> Result<ChangePlan, PlanError> {
-    let Change::Delete { entity_ids } = change else {
-        return Err(PlanError::Unsupported(
-            "Creating and editing items arrives in v0.2.".to_string(),
-        ));
-    };
-    let [entity_id] = entity_ids.as_slice() else {
-        return Err(PlanError::Unsupported(
-            "Delete one project at a time.".to_string(),
-        ));
-    };
-    let project = entities
-        .iter()
-        .find(|entity| &entity.id == entity_id)
-        .ok_or_else(|| {
-            PlanError::NothingToDo(
-                "This item is no longer in the inventory. Rescan and try again.".to_string(),
-            )
-        })?;
-    if project.kind != Kind::Project {
-        return Err(PlanError::Unsupported(
-            "Only projects can be deleted in this version. Other kinds arrive in v0.2.".to_string(),
-        ));
-    }
     let key = project.project.clone().unwrap_or_default();
     let path = project.source.path.clone();
     let layout = Layout::resolve(host);
@@ -246,7 +223,7 @@ fn display_of(entities: &[Entity], key: &str) -> String {
         .unwrap_or_else(|| key.to_string())
 }
 
-fn megabytes(bytes: u64) -> String {
+pub(super) fn megabytes(bytes: u64) -> String {
     if bytes < 1024 * 1024 {
         format!("{:.0} KB", (bytes as f64 / 1024.0).ceil())
     } else {
