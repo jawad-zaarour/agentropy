@@ -1,10 +1,12 @@
-//! Deleting a project's Claude Code records, end to end, against a throwaway
-//! copy of the fixture home.
+//! Deleting things, end to end, against a throwaway copy of the fixture home:
+//! a project's Claude Code records, a session, a skill, a memory file, an MCP
+//! server.
 //!
-//! The real removal is done by Claude Code's own `claude purge`. Here a small
-//! stand-in plays that command, printing the same kind of plan and removing
-//! the same things, so the tests can check what agentropy adds around it: the
-//! copy in the trash, the read-only switch, and the refusals.
+//! Where the real removal is done by Claude Code's own command (`claude
+//! purge`, `claude mcp remove`), a small stand-in plays that command, printing
+//! the same kind of output and changing the same things, so the tests can
+//! check what agentropy adds around it: the copy in the trash, the read-only
+//! switch, and the refusals.
 
 use std::fs;
 use std::io;
@@ -15,7 +17,8 @@ use std::sync::{Arc, Mutex};
 use agentropy_core::paths::{claude_encode, project_key};
 use agentropy_core::providers::claude::ClaudeProvider;
 use agentropy_core::safety::{
-    Change, ChangePlan, Executor, FileOp, PlanError, SafetyError, Trash, TrashError,
+    Change, ChangePlan, Executor, FileOp, PlanError, SafetyError, ToolCommand, Trash, TrashError,
+    VALUE_ARG,
 };
 use agentropy_core::{
     CommandOutput, Entity, Host, Inventory, Kind, Os, Provider, Registry, ScanRequest, Status,
@@ -79,12 +82,16 @@ impl Sandbox {
 
     fn host_with(&self, behaviour: FakeClaude) -> Host {
         let home = self.root.join("home");
+        let projects = self.root.join("projects");
         let calls = Arc::clone(&self.calls);
         Host::fixture(&home, Os::Windows)
             .with_project("C:\\work\\app", self.root.join("projects").join("app"))
             .with_data_dir(self.root.join("data"))
-            .with_commands(move |_program, args| {
+            .with_commands(move |_program, args, cwd| {
                 calls.lock().unwrap().push(args.to_vec());
+                if args.first().map(String::as_str) == Some("mcp") {
+                    return fake_claude_mcp(&home, &projects, args, cwd);
+                }
                 fake_claude(&home, behaviour, args)
             })
     }
@@ -234,7 +241,13 @@ fn apply(
     host: &Host,
     plan: &ChangePlan,
 ) -> Result<agentropy_core::safety::Receipt, SafetyError> {
-    executor.apply(host, "claude", plan, &ClaudeProvider.owned_roots(host))
+    let entities = scan_all(&Registry::builtin(), host, &ScanRequest::default()).entities;
+    executor.apply(
+        host,
+        "claude",
+        plan,
+        &ClaudeProvider.owned_paths(host, &entities),
+    )
 }
 
 fn session<'a>(inventory: &'a Inventory, id_prefix: &str) -> &'a Entity {
@@ -297,7 +310,7 @@ fn deleting_a_project_keeps_a_copy_then_asks_claude_code_to_purge() {
     let [
         FileOp::Backup { path: kept_folder },
         FileOp::Backup { path: kept_history },
-        FileOp::RunTool { program, args },
+        FileOp::RunTool { program, args, cwd },
     ] = plan.ops.as_slice()
     else {
         panic!("unexpected operations: {:?}", plan.ops);
@@ -305,6 +318,7 @@ fn deleting_a_project_keeps_a_copy_then_asks_claude_code_to_purge() {
     assert_eq!(Path::new(kept_folder), folder);
     assert_eq!(Path::new(kept_history), history);
     assert_eq!(program, "claude");
+    assert_eq!(*cwd, None);
     assert_eq!(args, &["purge", "C:\\work\\app", "--yes"]);
     assert_eq!(
         sandbox.real_purges(),
@@ -496,15 +510,23 @@ fn nothing_to_do_and_unsupported_requests_say_so() {
         other => panic!("expected nothing to do, got {other:?}"),
     }
 
-    let skill = inventory
-        .entities
-        .iter()
-        .find(|e| e.kind == Kind::Skill)
-        .unwrap();
-    assert!(matches!(
-        plan_delete(&host, &inventory, &skill.id),
-        Err(PlanError::Unsupported(_))
-    ));
+    // Kinds with no delete yet say so.
+    for kind in [
+        Kind::Command,
+        Kind::Agent,
+        Kind::Hook,
+        Kind::Plugin,
+        Kind::Setting,
+    ] {
+        let item = inventory.entities.iter().find(|e| e.kind == kind).unwrap();
+        assert!(
+            matches!(
+                plan_delete(&host, &inventory, &item.id),
+                Err(PlanError::Unsupported(_))
+            ),
+            "{kind:?} must not be deletable yet"
+        );
+    }
 
     let two = Change::Delete {
         entity_ids: vec!["a".into(), "b".into()],
@@ -524,12 +546,16 @@ fn nothing_to_do_and_unsupported_requests_say_so() {
 }
 
 #[test]
-fn only_project_and_session_deletion_is_offered() {
+fn deletion_is_offered_only_for_the_kinds_that_have_a_plan() {
     for capability in ClaudeProvider.capabilities().kinds {
         assert!(matches!(capability.create, Support::No { .. }));
         assert!(matches!(capability.edit, Support::No { .. }));
         match capability.kind {
             Kind::Project | Kind::Session => assert_eq!(capability.delete, Support::Yes),
+            // Offered, but not for every item of the kind.
+            Kind::Skill | Kind::Memory | Kind::McpServer => {
+                assert!(matches!(capability.delete, Support::Experimental { .. }))
+            }
             _ => assert!(matches!(capability.delete, Support::No { .. })),
         }
     }
@@ -786,7 +812,11 @@ fn nothing_outside_the_tools_own_folder_can_be_moved_or_copied() {
     let host = sandbox.host();
     let executor = sandbox.executor();
     executor.set_read_only(false);
-    let project_file = sandbox.root.join("projects").join("app").join("CLAUDE.md");
+    // A project's own files are never touched: only its `.claude` folder and
+    // its two memory files belong to the tool.
+    let project_file = sandbox.root.join("projects").join("app").join("README.md");
+    fs::write(&project_file, "the project's own file").unwrap();
+    let project_mcp = sandbox.root.join("projects").join("app").join(".mcp.json");
     let state_file = sandbox.root.join("home").join(".claude.json");
     let climbing = sandbox
         .config()
@@ -795,7 +825,7 @@ fn nothing_outside_the_tools_own_folder_can_be_moved_or_copied() {
         .join("..")
         .join(".claude.json");
 
-    for outside in [&project_file, &state_file, &climbing] {
+    for outside in [&project_file, &project_mcp, &state_file, &climbing] {
         for op in [
             FileOp::Trash {
                 path: outside.to_string_lossy().into_owned(),
@@ -823,7 +853,34 @@ fn nothing_outside_the_tools_own_folder_can_be_moved_or_copied() {
             );
         }
     }
+    // A value may be kept only from the tool's own settings files.
+    let settings = sandbox.config().join("settings.json");
+    for outside in [&project_file, &settings, &climbing] {
+        let plan = ChangePlan {
+            summary: "read outside".into(),
+            steps: vec![],
+            ops: vec![FileOp::KeepValue {
+                path: outside.to_string_lossy().into_owned(),
+                pointer: "/mcpServers".into(),
+                name: "anything".into(),
+                undo: None,
+            }],
+            warnings: vec![],
+            tool_preview: None,
+            reversible: true,
+            confirm_word: None,
+        };
+        assert!(
+            matches!(
+                apply(&executor, &host, &plan),
+                Err(SafetyError::OutsideOwnedFolders(_))
+            ),
+            "{} must not be read",
+            outside.display()
+        );
+    }
     assert!(project_file.is_file());
+    assert!(project_mcp.is_file());
     assert!(state_file.is_file());
     assert!(executor.trash().list().is_empty());
 }
@@ -871,4 +928,554 @@ fn a_fresh_executor_is_read_only() {
         project(&sandbox.scan(&sandbox.host()), "gone").status,
         Status::Orphaned
     );
+}
+
+// ---- skills, memory files and MCP servers ------------------------------------
+
+fn read_json(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// A stand-in for `claude mcp remove <name> -s <scope>` and
+/// `claude mcp add-json -s <scope> <name> <json>`. Like the real commands,
+/// `local` and `project` act on the project of the folder they are run in,
+/// and say so when started anywhere else.
+fn fake_claude_mcp(
+    home: &Path,
+    projects: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+) -> io::Result<CommandOutput> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (adding, name, scope, definition) = match args.as_slice() {
+        ["mcp", "remove", name, "-s", scope] => (false, *name, *scope, None),
+        ["mcp", "add-json", "-s", scope, name, json] => (true, *name, *scope, Some(*json)),
+        _ => return output(false, "unexpected arguments".to_string()),
+    };
+    let app = projects.join("app");
+    let in_app = cwd == Some(app.as_path());
+    let (file, pointer) = match scope {
+        "user" => (home.join(".claude.json"), "/mcpServers"),
+        "local" if in_app => (
+            home.join(".claude.json"),
+            "/projects/C:~1work~1app/mcpServers",
+        ),
+        "project" if in_app => (app.join(".mcp.json"), "/mcpServers"),
+        _ => {
+            return output(
+                false,
+                format!("No MCP server named \"{name}\" in {scope} scope"),
+            );
+        }
+    };
+    let mut document = read_json(&file);
+    let servers = document
+        .pointer_mut(pointer)
+        .and_then(|value| value.as_object_mut())
+        .expect("the fixture has this map");
+    if adding {
+        if servers.contains_key(name) {
+            return output(
+                false,
+                format!("MCP server {name} already exists in {scope} config"),
+            );
+        }
+        let value = serde_json::from_str(definition.unwrap()).expect("add-json is given JSON");
+        servers.insert(name.to_string(), value);
+    } else if servers.remove(name).is_none() {
+        return output(
+            false,
+            format!("No MCP server named \"{name}\" in {scope} scope"),
+        );
+    }
+    fs::write(&file, serde_json::to_string_pretty(&document).unwrap())?;
+    output(
+        true,
+        if adding {
+            format!("Added MCP server {name} to {scope} config")
+        } else {
+            format!("Removed MCP server {name} from {scope} config")
+        },
+    )
+}
+
+fn item<'a>(inventory: &'a Inventory, kind: Kind, name: &str) -> &'a Entity {
+    inventory
+        .entities
+        .iter()
+        .find(|entity| entity.kind == kind && entity.name == name)
+        .unwrap_or_else(|| panic!("no {kind:?} named {name}"))
+}
+
+fn has_item(inventory: &Inventory, kind: Kind, name: &str) -> bool {
+    inventory
+        .entities
+        .iter()
+        .any(|entity| entity.kind == kind && entity.name == name)
+}
+
+fn refusal(result: Result<ChangePlan, PlanError>) -> String {
+    match result {
+        Err(PlanError::Unsupported(reason)) => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn deleting_a_skill_moves_its_folder_to_the_trash_and_back() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let folder = sandbox.config().join("skills").join("alpha");
+    let inventory = sandbox.scan(&host);
+    let plan = plan_delete(
+        &host,
+        &inventory,
+        &item(&inventory, Kind::Skill, "alpha").id,
+    )
+    .unwrap();
+
+    assert_eq!(plan.summary, "Delete skill alpha");
+    assert!(plan.reversible);
+    assert_eq!(plan.tool_preview, None);
+    assert!(plan.steps[0].contains("Move the skill (2 file(s)"));
+    // One fixture session used it.
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|w| w.contains("1 session(s) on this machine used this skill")),
+        "{:?}",
+        plan.warnings
+    );
+    // It is in Claude Code's own folder, so there is no project warning.
+    assert!(!plan.warnings.iter().any(|w| w.contains("project folder")));
+    let [FileOp::Trash { path }] = plan.ops.as_slice() else {
+        panic!("a skill delete moves one folder, got {:?}", plan.ops);
+    };
+    assert_eq!(Path::new(path), folder);
+    assert!(folder.is_dir(), "planning changes nothing");
+
+    let executor = sandbox.executor();
+    executor.set_read_only(false);
+    let receipt = apply(&executor, &host, &plan).unwrap();
+    assert_eq!(receipt.kept_files, 2);
+    assert!(!folder.exists());
+    assert!(!has_item(&sandbox.scan(&host), Kind::Skill, "alpha"));
+    // The other skills are untouched.
+    assert!(sandbox.config().join("skills").join("synced").is_dir());
+
+    let trash = executor.trash().list();
+    let report = executor.restore(&host, &trash[0].id).unwrap();
+    assert_eq!(report.restored.len(), 1);
+    assert!(folder.join("SKILL.md").is_file());
+    assert!(folder.join("notes.txt").is_file());
+    assert!(has_item(&sandbox.scan(&host), Kind::Skill, "alpha"));
+    assert!(executor.trash().list().is_empty());
+}
+
+#[test]
+fn a_project_skill_is_moved_out_of_the_project_with_a_warning() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let app = sandbox.root.join("projects").join("app");
+    let folder = app.join(".claude").join("skills").join("delta");
+    let inventory = sandbox.scan(&host);
+    let plan = plan_delete(
+        &host,
+        &inventory,
+        &item(&inventory, Kind::Skill, "delta").id,
+    )
+    .unwrap();
+
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|w| w.contains("in your project folder") && w.contains("version control")),
+        "{:?}",
+        plan.warnings
+    );
+    let executor = sandbox.executor();
+    executor.set_read_only(false);
+    apply(&executor, &host, &plan).unwrap();
+    assert!(!folder.exists());
+    // Nothing else in the project moved.
+    assert!(app.join("CLAUDE.md").is_file());
+    assert!(
+        app.join(".claude")
+            .join("agents")
+            .join("helper.md")
+            .is_file()
+    );
+    assert!(app.join(".mcp.json").is_file());
+
+    let trash = executor.trash().list();
+    executor.restore(&host, &trash[0].id).unwrap();
+    assert!(folder.join("SKILL.md").is_file());
+}
+
+#[test]
+fn skills_that_are_not_yours_to_remove_are_refused_with_the_reason() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let inventory = sandbox.scan(&host);
+
+    let from_plugin = refusal(plan_delete(
+        &host,
+        &inventory,
+        &item(&inventory, Kind::Skill, "gamma").id,
+    ));
+    assert!(
+        from_plugin.contains("comes with the plugin demo@mkt"),
+        "{from_plugin}"
+    );
+
+    let synced = refusal(plan_delete(
+        &host,
+        &inventory,
+        &item(&inventory, Kind::Skill, "beta").id,
+    ));
+    assert!(
+        synced.contains("synced from your claude.ai account"),
+        "{synced}"
+    );
+
+    // A skill whose file went away since the scan.
+    fs::remove_dir_all(sandbox.config().join("skills").join("alpha")).unwrap();
+    assert!(matches!(
+        plan_delete(
+            &host,
+            &inventory,
+            &item(&inventory, Kind::Skill, "alpha").id
+        ),
+        Err(PlanError::NothingToDo(_))
+    ));
+}
+
+#[test]
+fn deleting_a_memory_file_moves_it_to_the_trash_and_back() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let app = sandbox.root.join("projects").join("app");
+    fs::write(app.join("AGENTS.md"), "# Shared with other tools\n").unwrap();
+    let inventory = sandbox.scan(&host);
+    let memory = |name: &str, in_project: bool| {
+        inventory
+            .entities
+            .iter()
+            .find(|e| e.kind == Kind::Memory && e.name == name && e.project.is_some() == in_project)
+            .unwrap_or_else(|| panic!("no memory file {name}"))
+    };
+    let warns = |plan: &ChangePlan, text: &str| plan.warnings.iter().any(|w| w.contains(text));
+
+    // Your own CLAUDE.md.
+    let personal = sandbox.config().join("CLAUDE.md");
+    let plan = plan_delete(&host, &inventory, &memory("CLAUDE.md", false).id).unwrap();
+    assert_eq!(plan.summary, "Delete memory file CLAUDE.md");
+    assert!(warns(&plan, "personal CLAUDE.md"));
+    assert!(warns(&plan, "already open keep the instructions"));
+    assert!(matches!(plan.ops.as_slice(), [FileOp::Trash { path }] if Path::new(path) == personal));
+
+    // A rule.
+    let plan = plan_delete(&host, &inventory, &memory("rules/style.md", false).id).unwrap();
+    assert!(!warns(&plan, "project folder"));
+
+    // The index of a project's auto memory.
+    let plan = plan_delete(&host, &inventory, &memory("MEMORY.md", true).id).unwrap();
+    assert!(warns(&plan, "index of this project's auto memory"));
+    assert!(!warns(&plan, "project folder"));
+
+    // A project's CLAUDE.md lives in the project itself.
+    let project_file = app.join("CLAUDE.md");
+    let plan = plan_delete(&host, &inventory, &memory("CLAUDE.md", true).id).unwrap();
+    assert!(warns(&plan, "in your project folder"));
+    let before = fs::read_to_string(&project_file).unwrap();
+
+    let executor = sandbox.executor();
+    executor.set_read_only(false);
+    apply(&executor, &host, &plan).unwrap();
+    assert!(!project_file.exists());
+    assert!(app.join("AGENTS.md").is_file());
+    let trash = executor.trash().list();
+    assert_eq!(trash[0].summary, "Delete memory file CLAUDE.md");
+    executor.restore(&host, &trash[0].id).unwrap();
+    assert_eq!(fs::read_to_string(&project_file).unwrap(), before);
+
+    // AGENTS.md is read by other tools too.
+    let shared = refusal(plan_delete(
+        &host,
+        &inventory,
+        &memory("AGENTS.md", true).id,
+    ));
+    assert!(shared.contains("shared with other tools"), "{shared}");
+}
+
+#[test]
+fn removing_an_mcp_server_keeps_its_definition_and_can_put_it_back() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let state_file = sandbox.root.join("home").join(".claude.json");
+    let original = read_json(&state_file)["mcpServers"]["search"].clone();
+    let inventory = sandbox.scan(&host);
+    let plan = plan_delete(
+        &host,
+        &inventory,
+        &item(&inventory, Kind::McpServer, "search").id,
+    )
+    .unwrap();
+
+    assert_eq!(plan.summary, "Remove MCP server search");
+    assert!(plan.reversible);
+    assert!(plan.steps[0].contains("includes its secrets"));
+    assert!(plan.steps[1].contains("claude mcp remove search -s user"));
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|w| w.contains("1 session(s) on this machine used this server"))
+    );
+    // The plan goes to the UI: it must not carry the definition's secrets.
+    let shown = serde_json::to_string(&plan).unwrap();
+    for secret in ["fixture-secret-value", "sk-fixture"] {
+        assert!(!shown.contains(secret), "the plan leaks {secret}");
+    }
+    let [
+        FileOp::KeepValue {
+            path,
+            pointer,
+            name,
+            undo,
+        },
+        FileOp::RunTool { program, args, cwd },
+    ] = plan.ops.as_slice()
+    else {
+        panic!("unexpected operations: {:?}", plan.ops);
+    };
+    assert_eq!(Path::new(path), state_file);
+    assert_eq!(pointer, "/mcpServers/search");
+    assert_eq!(name, "MCP server search");
+    assert_eq!(
+        *undo,
+        Some(ToolCommand {
+            program: "claude".into(),
+            args: ["mcp", "add-json", "-s", "user", "search", VALUE_ARG]
+                .map(String::from)
+                .to_vec(),
+            cwd: None,
+        })
+    );
+    assert_eq!(program, "claude");
+    assert_eq!(args, &["mcp", "remove", "search", "-s", "user"]);
+    assert_eq!(*cwd, None);
+    assert!(
+        sandbox.calls.lock().unwrap().is_empty(),
+        "planning runs nothing"
+    );
+
+    let executor = sandbox.executor();
+    executor.set_read_only(false);
+    let receipt = apply(&executor, &host, &plan).unwrap();
+    assert!(receipt.tool_output.contains("Removed MCP server search"));
+    assert!(read_json(&state_file)["mcpServers"].get("search").is_none());
+    assert!(!has_item(&sandbox.scan(&host), Kind::McpServer, "search"));
+
+    // The trash holds the whole definition, secrets included, and how to undo.
+    let trash = executor.trash().list();
+    assert_eq!(trash.len(), 1);
+    assert!(trash[0].completed);
+    let kept = &trash[0].items[0];
+    assert!(kept.original.starts_with("MCP server search (in "));
+    assert!(kept.undo.is_some());
+    let stored = executor.trash().dir().join(&trash[0].id).join(&kept.stored);
+    assert_eq!(read_json(&stored), original);
+
+    // The plain file restore cannot put a value back; the executor can.
+    let skipped = executor.trash().restore(&trash[0].id).unwrap();
+    assert_eq!(skipped.restored.len(), 0);
+    assert_eq!(executor.trash().list().len(), 1);
+
+    let report = executor.restore(&host, &trash[0].id).unwrap();
+    assert_eq!(report.restored.len(), 1);
+    assert!(report.skipped.is_empty());
+    assert_eq!(read_json(&state_file)["mcpServers"]["search"], original);
+    assert!(executor.trash().list().is_empty());
+    assert!(has_item(&sandbox.scan(&host), Kind::McpServer, "search"));
+}
+
+#[test]
+fn project_and_local_servers_are_removed_from_inside_the_project_folder() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let app = sandbox.root.join("projects").join("app");
+    let state_file = sandbox.root.join("home").join(".claude.json");
+    let executor = sandbox.executor();
+    executor.set_read_only(false);
+
+    // Local scope: defined in ~/.claude.json under the project's entry.
+    let inventory = sandbox.scan(&host);
+    let plan = plan_delete(
+        &host,
+        &inventory,
+        &item(&inventory, Kind::McpServer, "local-db").id,
+    )
+    .unwrap();
+    let [_, FileOp::RunTool { args, cwd, .. }] = plan.ops.as_slice() else {
+        panic!("unexpected operations: {:?}", plan.ops);
+    };
+    assert_eq!(args, &["mcp", "remove", "local-db", "-s", "local"]);
+    assert_eq!(cwd.as_deref().map(Path::new), Some(app.as_path()));
+    assert!(plan.steps[1].contains("run in"));
+    assert!(!serde_json::to_string(&plan).unwrap().contains("user:pw"));
+    apply(&executor, &host, &plan).unwrap();
+    assert!(
+        read_json(&state_file)["projects"]["C:/work/app"]["mcpServers"]
+            .get("local-db")
+            .is_none()
+    );
+
+    // Project scope: defined in the project's .mcp.json.
+    let inventory = sandbox.scan(&host);
+    let plan = plan_delete(
+        &host,
+        &inventory,
+        &item(&inventory, Kind::McpServer, "docs").id,
+    )
+    .unwrap();
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|w| w.contains("shared with everyone"))
+    );
+    assert!(
+        plan.steps
+            .iter()
+            .any(|step| step.contains("in your project folder"))
+    );
+    let [
+        FileOp::KeepValue { path, .. },
+        FileOp::RunTool { args, cwd, .. },
+    ] = plan.ops.as_slice()
+    else {
+        panic!("unexpected operations: {:?}", plan.ops);
+    };
+    assert_eq!(Path::new(path), app.join(".mcp.json"));
+    assert_eq!(args, &["mcp", "remove", "docs", "-s", "project"]);
+    assert_eq!(cwd.as_deref().map(Path::new), Some(app.as_path()));
+    apply(&executor, &host, &plan).unwrap();
+    assert!(
+        read_json(&app.join(".mcp.json"))["mcpServers"]
+            .get("docs")
+            .is_none()
+    );
+    // The file itself stays: Claude Code changed it, agentropy did not move it.
+    assert!(app.join(".mcp.json").is_file());
+
+    // Both come back, each from inside the project folder.
+    for entry in executor.trash().list() {
+        let report = executor.restore(&host, &entry.id).unwrap();
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    }
+    assert_eq!(
+        read_json(&state_file)["projects"]["C:/work/app"]["mcpServers"]["local-db"]["type"],
+        "http"
+    );
+    assert_eq!(
+        read_json(&app.join(".mcp.json"))["mcpServers"]["docs"]["command"],
+        "uvx"
+    );
+    assert!(executor.trash().list().is_empty());
+}
+
+#[test]
+fn servers_that_claude_code_cannot_remove_are_refused_with_the_reason() {
+    let sandbox = Sandbox::new();
+    // A server set up only for a project whose folder is gone.
+    let state_file = sandbox.root.join("home").join(".claude.json");
+    let mut state = read_json(&state_file);
+    state["projects"]["C:/work/gone"]["mcpServers"] =
+        serde_json::json!({ "orphan": { "command": "node" } });
+    fs::write(&state_file, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+
+    let host = sandbox.host();
+    let inventory = sandbox.scan(&host);
+    let refuse = |name: &str| {
+        refusal(plan_delete(
+            &host,
+            &inventory,
+            &item(&inventory, Kind::McpServer, name).id,
+        ))
+    };
+    assert!(refuse("plugin-docs").contains("comes with the plugin demo@mkt"));
+    assert!(refuse("files").contains("belongs to the Claude desktop app"));
+    assert!(refuse("orphan").contains("folder no longer exists"));
+    assert!(sandbox.calls.lock().unwrap().is_empty());
+
+    // Without the command-line tool there is no way to remove a server.
+    let no_tool = Host::fixture(sandbox.root.join("home"), Os::Windows);
+    let inventory = sandbox.scan(&no_tool);
+    let reason = refusal(plan_delete(
+        &no_tool,
+        &inventory,
+        &item(&inventory, Kind::McpServer, "search").id,
+    ));
+    assert!(reason.contains("was not found"), "{reason}");
+}
+
+#[test]
+fn a_failed_removal_keeps_the_copy_and_a_restore_never_overwrites() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let state_file = sandbox.root.join("home").join(".claude.json");
+    let executor = sandbox.executor();
+    executor.set_read_only(false);
+    let inventory = sandbox.scan(&host);
+    let id = item(&inventory, Kind::McpServer, "search").id.clone();
+
+    // First removal works; a server with the same name is then added again.
+    let plan = plan_delete(&host, &inventory, &id).unwrap();
+    apply(&executor, &host, &plan).unwrap();
+    let mut state = read_json(&state_file);
+    state["mcpServers"]["search"] = serde_json::json!({ "command": "a-different-one" });
+    fs::write(&state_file, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+
+    let entry = executor.trash().list().remove(0);
+    let report = executor.restore(&host, &entry.id).unwrap();
+    assert!(report.restored.is_empty());
+    assert!(
+        report.skipped[0].reason.contains("already exists"),
+        "{:?}",
+        report.skipped
+    );
+    assert!(report.skipped[0].reason.contains("the copy is kept at"));
+    assert_eq!(
+        read_json(&state_file)["mcpServers"]["search"]["command"],
+        "a-different-one"
+    );
+    assert_eq!(
+        executor.trash().list().len(),
+        1,
+        "the copy stays in the trash"
+    );
+
+    // A plan made before the server vanished: Claude Code says no, nothing is lost.
+    let stale = plan_delete(&host, &sandbox.scan(&host), &id).unwrap();
+    let mut state = read_json(&state_file);
+    state["mcpServers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("search");
+    fs::write(&state_file, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+    match apply(&executor, &host, &stale) {
+        Err(SafetyError::Value(reason)) => assert!(reason.contains("no longer in"), "{reason}"),
+        other => panic!("expected the missing definition to stop the plan, got {other:?}"),
+    }
+    assert_eq!(
+        executor.trash().list().len(),
+        1,
+        "no half-made entry is left"
+    );
+
+    // Read-only refuses a restore as well.
+    executor.set_read_only(true);
+    assert!(matches!(
+        executor.restore(&host, &entry.id),
+        Err(SafetyError::ReadOnly)
+    ));
 }

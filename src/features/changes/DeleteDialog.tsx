@@ -24,12 +24,22 @@ interface Wording {
 
 /** What the dialog says, by the kind of item being deleted. */
 export function deleteWording(entity: Entity): Wording {
+  const planning = "WORKING OUT WHAT WILL BE MOVED. NOTHING IS CHANGED YET.";
   if (entity.kind === "session") {
+    return { title: "Delete session", planning, working: "MOVING TO THE TRASH", confirm: "DELETE SESSION" };
+  }
+  if (entity.kind === "skill") {
+    return { title: "Delete skill", planning, working: "MOVING TO THE TRASH", confirm: "DELETE SKILL" };
+  }
+  if (entity.kind === "memory") {
+    return { title: "Delete memory file", planning, working: "MOVING TO THE TRASH", confirm: "DELETE FILE" };
+  }
+  if (entity.kind === "mcp-server") {
     return {
-      title: "Delete session",
-      planning: "WORKING OUT WHAT WILL BE MOVED. NOTHING IS CHANGED YET.",
-      working: "MOVING TO THE TRASH",
-      confirm: "DELETE SESSION",
+      title: "Remove MCP server",
+      planning: "WORKING OUT HOW CLAUDE CODE REMOVES THIS SERVER. NOTHING IS CHANGED YET.",
+      working: "KEEPING A COPY, THEN ASKING CLAUDE CODE TO REMOVE IT",
+      confirm: "REMOVE SERVER",
     };
   }
   return {
@@ -40,7 +50,7 @@ export function deleteWording(entity: Entity): Wording {
   };
 }
 
-/** The files a plan copies or moves, for the "files involved" list. */
+/** The files a plan copies, moves or keeps a value from, for the "files involved" list. */
 function filesInvolved(plan: ChangePlan): { action: string; path: string }[] {
   return plan.ops.flatMap((op) => {
     if (op.op === "backup") {
@@ -49,7 +59,22 @@ function filesInvolved(plan: ChangePlan): { action: string; path: string }[] {
     if (op.op === "trash") {
       return [{ action: "MOVE", path: op.path }];
     }
+    if (op.op === "keep-value") {
+      return [{ action: "KEEP", path: `${op.name}, from ${op.path}` }];
+    }
     return [];
+  });
+}
+
+/** The commands a plan asks the tool to run, written the way you would type them. */
+function commandsInvolved(plan: ChangePlan): { line: string; cwd: string | null }[] {
+  return plan.ops.flatMap((op) => {
+    if (op.op !== "run-tool") {
+      return [];
+    }
+    const program = op.program.split(/[\\/]/).pop()?.replace(/\.(exe|cmd|bat)$/i, "") ?? op.program;
+    const args = op.args.map((arg) => (/\s/.test(arg) ? `"${arg}"` : arg));
+    return [{ line: [program, ...args].join(" "), cwd: op.cwd }];
   });
 }
 
@@ -96,6 +121,7 @@ export function DeleteDialog({ entity, onClose, onDone }: DeleteDialogProps) {
   const confirmWord = plan?.confirmWord ?? null;
   const ready = phase.step === "ready" && (confirmWord === null || typed === confirmWord);
   const files = plan ? filesInvolved(plan) : [];
+  const commands = plan ? commandsInvolved(plan) : [];
 
   return (
     <Dialog title={wording.title} onClose={onClose}>
@@ -147,6 +173,22 @@ export function DeleteDialog({ entity, onClose, onDone }: DeleteDialogProps) {
                   <li key={`${file.action}|${file.path}`} className="flex gap-2">
                     <Tag tone="dim">{file.action}</Tag>
                     <span className="min-w-0 break-all">{file.path}</span>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+
+          {commands.length > 0 && (
+            <details className="mt-2 text-sm">
+              <summary className="cursor-pointer text-xs tracking-widest text-dim">
+                COMMAND CLAUDE CODE RUNS ({commands.length})
+              </summary>
+              <ul className="mt-2 space-y-1 border border-line p-2 text-xs">
+                {commands.map((command) => (
+                  <li key={command.line} className="break-all">
+                    {command.line}
+                    {command.cwd && <span className="block text-dim">IN {command.cwd}</span>}
                   </li>
                 ))}
               </ul>

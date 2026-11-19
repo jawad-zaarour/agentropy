@@ -6,7 +6,7 @@ use crate::model::{
     Template, WatchPath,
 };
 use crate::providers::claude::ClaudeProvider;
-use crate::safety::{Change, ChangePlan, PlanError};
+use crate::safety::{Change, ChangePlan, OwnedPaths, PlanError};
 
 /// One tool family (for example "Claude": the Claude Code CLI and the Claude
 /// desktop app).
@@ -40,9 +40,10 @@ pub trait Provider: Send + Sync {
         entities: &[Entity],
     ) -> Result<ChangePlan, PlanError>;
 
-    /// The folders that belong to the tool. The executor refuses to copy or
-    /// move anything outside them, whatever a plan says.
-    fn owned_roots(&self, host: &Host) -> Vec<String>;
+    /// What belongs to the tool: its data folders, and the tool's own files
+    /// inside the projects found by the scan. The executor refuses to copy,
+    /// move or read anything else, whatever a plan says.
+    fn owned_paths(&self, host: &Host, entities: &[Entity]) -> OwnedPaths;
 
     /// Paths to watch, and the item kinds each one invalidates.
     fn watch(&self, host: &Host) -> Vec<WatchPath>;

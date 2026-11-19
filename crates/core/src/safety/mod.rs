@@ -7,11 +7,14 @@
 //! What the executor can do in this version:
 //!
 //! - keep a restorable copy of files in agentropy's own [`Trash`];
+//! - keep one value from inside a JSON file (a server definition), with the
+//!   tool's command that puts it back;
 //! - move files into that trash, which is how agentropy deletes;
 //! - ask a tool to make a change with the tool's own command.
 //!
 //! It starts read-only and refuses everything until editing is switched on,
-//! and it never copies or moves anything outside the tool's own folders.
+//! and it never touches anything outside what the provider owns
+//! ([`OwnedPaths`]).
 //! Rewriting tool files (`Write`, `CreateDir`) is defined but not carried
 //! out yet; that arrives with the editing features in v0.2.
 
@@ -49,6 +52,33 @@ pub enum Change {
     },
 }
 
+/// In a [`ToolCommand`], an argument that is exactly this is replaced by the
+/// kept value when the command runs.
+pub const VALUE_ARG: &str = "{value}";
+
+/// A command of the tool itself, and the folder to run it in.
+#[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ToolCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    /// The folder to run in, when the command depends on it.
+    pub cwd: Option<String>,
+}
+
+/// What a provider's plans may touch. The executor refuses everything else,
+/// whatever a plan says.
+#[derive(Clone, Debug, Default)]
+pub struct OwnedPaths {
+    /// Folders: anything inside may be copied or moved to the trash.
+    pub roots: Vec<String>,
+    /// Single files that may be copied or moved to the trash.
+    pub files: Vec<String>,
+    /// JSON files a value may be kept from. They are read, never moved.
+    pub documents: Vec<String>,
+}
+
 /// One operation in a plan.
 #[derive(Serialize, Deserialize, TS, Clone, Debug)]
 #[serde(tag = "op", rename_all = "kebab-case")]
@@ -63,6 +93,21 @@ pub enum FileOp {
     RunTool {
         program: String,
         args: Vec<String>,
+        /// The folder to run in, when the command depends on it.
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    /// Keep one value from inside a JSON file in agentropy's trash: a server
+    /// definition, say, that the tool is about to remove. `undo` is the tool's
+    /// command that puts it back. The value never appears in the plan itself,
+    /// because it can hold secrets.
+    KeepValue {
+        path: String,
+        /// JSON pointer to the value inside the file.
+        pointer: String,
+        /// What the value is called, for the trash list.
+        name: String,
+        undo: Option<ToolCommand>,
     },
     /// Replace a file's content. `before_hash` is the content the plan was
     /// computed from; the executor refuses if the file has changed since.

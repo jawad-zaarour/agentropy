@@ -9,6 +9,7 @@ import { ConfirmDialog } from "../features/changes/ConfirmDialog";
 import { DeleteDialog } from "../features/changes/DeleteDialog";
 import { DetailPane } from "../features/inventory/DetailPane";
 import { EntityTable } from "../features/inventory/EntityTable";
+import { makeGrouper } from "../features/inventory/grouping";
 import { MapView } from "../features/map/MapView";
 import { Overview } from "../features/overview/Overview";
 import { TrashView } from "../features/trash/TrashView";
@@ -56,7 +57,22 @@ const DELETABLE: Partial<Record<Kind, { action: string; explain: string }>> = {
     action: "DELETE SESSION…",
     explain: "Moves this conversation to agentropy's trash. You can restore it for 30 days.",
   },
+  skill: {
+    action: "DELETE SKILL…",
+    explain: "Moves this skill to agentropy's trash. You can restore it for 30 days.",
+  },
+  memory: {
+    action: "DELETE FILE…",
+    explain: "Moves this memory file to agentropy's trash. You can restore it for 30 days.",
+  },
+  "mcp-server": {
+    action: "REMOVE SERVER…",
+    explain: "Asks Claude Code to remove this server. Its definition is kept in the trash for 30 days.",
+  },
 };
+
+/** How a kind is named in a sentence about one item. */
+const ONE: Partial<Record<Kind, string>> = { session: "SESSION", skill: "SKILL", memory: "MEMORY FILE" };
 
 const MAP_HINTS: KeyHint[] = [
   ["F5", "RESCAN"],
@@ -216,13 +232,30 @@ export default function App() {
     setSelectedId(null);
     const [result] = await Promise.all([rescan(), refreshTrash()]);
     const stillListed = result?.entities.some((item) => item.id === entity.id) ?? false;
-    if (entity.kind === "session") {
+    const one = ONE[entity.kind];
+    if (one) {
       setNotice(
         stillListed
-          ? { tone: "warn", text: `SESSION "${entity.name}" IS STILL LISTED AFTER THE DELETE. RESCAN WITH F5.`, trash: true }
+          ? { tone: "warn", text: `${one} "${entity.name}" IS STILL LISTED AFTER THE DELETE. RESCAN WITH F5.`, trash: true }
           : {
               tone: "ok",
-              text: `MOVED SESSION "${entity.name}" TO THE TRASH (${formatBytes(receipt.keptBytes)}). IT STAYS THERE FOR 30 DAYS.`,
+              text: `MOVED ${one} "${entity.name}" TO THE TRASH (${formatBytes(receipt.keptBytes)}). IT STAYS THERE FOR 30 DAYS.`,
+              trash: true,
+            },
+      );
+      return;
+    }
+    if (entity.kind === "mcp-server") {
+      setNotice(
+        stillListed
+          ? {
+              tone: "warn",
+              text: `CLAUDE CODE RAN, BUT THE SERVER "${entity.name}" IS STILL LISTED. IT SAID: ${receipt.toolOutput.trim() || "NOTHING"}`,
+              trash: true,
+            }
+          : {
+              tone: "ok",
+              text: `CLAUDE CODE REMOVED THE SERVER "${entity.name}". ITS DEFINITION IS IN THE TRASH FOR 30 DAYS.`,
               trash: true,
             },
       );
@@ -286,6 +319,11 @@ export default function App() {
     }
     return names;
   }, [inventory]);
+
+  // Lists of things that belong to projects are grouped by project. The
+  // project and plugin lists are flat: they are the groups.
+  const grouper = useMemo(() => (inventory ? makeGrouper(inventory) : undefined), [inventory]);
+  const groupsHere = view.type === "kind" && view.kind !== "project" && view.kind !== "plugin";
 
   const kindEntities = useMemo(
     () => (view.type === "kind" ? (inventory?.entities ?? []).filter((entity) => entity.kind === view.kind) : []),
@@ -401,6 +439,7 @@ export default function App() {
                   projectNames={projectNames}
                   rowActions={rowActions}
                   onDeleteKey={canDeleteHere ? requestDelete : undefined}
+                  grouper={groupsHere ? grouper : undefined}
                 />
               </Panel>
               <DetailPane
@@ -442,8 +481,9 @@ export default function App() {
         >
           <p>agentropy is read-only. With editing on, it can:</p>
           <ul className="list-disc pl-6">
-            <li>delete what Claude Code keeps about a project, after keeping a copy in its trash;</li>
-            <li>restore or remove those copies.</li>
+            <li>move a session, a skill or a memory file to its trash;</li>
+            <li>ask Claude Code to remove a project's records or an MCP server, after keeping a copy in its trash;</li>
+            <li>restore or remove what is in the trash.</li>
           </ul>
           <p>Every action still shows what it will do and asks first. Editing switches off again when you close agentropy.</p>
         </ConfirmDialog>

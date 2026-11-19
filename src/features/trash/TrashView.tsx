@@ -42,7 +42,11 @@ export function TrashView({ entries, onRestore, onDeleteForever }: TrashViewProp
                   </p>
                   <ul className="mt-1 text-xs break-all text-dim">
                     {entry.items.map((item) => (
-                      <li key={item.stored}>{item.original}</li>
+                      <li key={item.stored}>
+                        {item.original}
+                        {/* A kept definition goes back through the tool, not by copying a file. */}
+                        {item.undo && <span className="block">RESTORE ASKS CLAUDE CODE TO ADD IT AGAIN.</span>}
+                      </li>
                     ))}
                   </ul>
                 </div>

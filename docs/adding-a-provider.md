@@ -25,7 +25,7 @@ pub trait Provider: Send + Sync {
     fn scan(&self, host: &Host, request: &ScanRequest) -> Scan;
     fn read(&self, host: &Host, entity: &Entity, page: Page) -> Result<Body, ReadError>;
     fn plan(&self, host: &Host, change: &Change, entities: &[Entity]) -> Result<ChangePlan, PlanError>;
-    fn owned_roots(&self, host: &Host) -> Vec<String>;   // the tool's own folders; nothing outside is ever changed
+    fn owned_paths(&self, host: &Host, entities: &[Entity]) -> OwnedPaths;   // what belongs to the tool; nothing else is ever touched
     fn watch(&self, host: &Host) -> Vec<WatchPath>;
     fn running(&self, host: &Host) -> Vec<RunningInstance> { Vec::new() }
     fn templates(&self) -> Vec<Template> { Vec::new() }
@@ -38,10 +38,12 @@ A tool family can have several **surfaces** (Claude: the CLI and the desktop app
 
 | Rule | Why |
 |---|---|
-| Reach the machine only through `Host`: `host.home`, `host.env(..)`, `host.read_text(..)`, `host.read_json(..)`, `host.project_dir(..)`, `host.process(..)`, `host.run(..)`. | Tests swap in a fixture folder, a forced operating system, and stand-ins for processes and programs. |
+| Reach the machine only through `Host`: `host.home`, `host.env(..)`, `host.read_text(..)`, `host.read_json(..)`, `host.project_dir(..)`, `host.process(..)`, `host.run(..)`, `host.run_in(..)`. | Tests swap in a fixture folder, a forced operating system, and stand-ins for processes and programs. |
 | `scan` and `read` must not call `host.run`. Only `plan` may, and only to ask a tool what it *would* do. | Looking must never change or start anything. |
-| To change something, return a `ChangePlan`. Prefer the tool's own command: `Backup` what it will remove, then `RunTool`. Where the tool has no command and documents its files as safe to remove, use `Trash` to move them into agentropy's trash. Refuse (`PlanError::Blocked`) when the tool is using the data. | The executor makes the copies first and is the only thing that acts. |
-| Return only your tool's own data folders from `owned_roots`. Never a project folder. | The executor rejects any copy or move outside them, whatever a plan says. |
+| To change something, return a `ChangePlan`. Prefer the tool's own command: `Backup` what it will remove, then `RunTool` (with `cwd` when the command acts on "the project you are in"). Where the tool has no command and documents its files as safe to remove, use `Trash` to move them into agentropy's trash. Refuse (`PlanError::Blocked`) when the tool is using the data. | The executor makes the copies first and is the only thing that acts. |
+| When the tool's command removes a value from inside a file (one server from a settings file), add `KeepValue` with the file, the JSON pointer and the tool's command that puts the value back (`undo`). Use `VALUE_ARG` where the value goes. Never put the value itself in the plan. | The plan is shown in the UI and the value can hold secrets. The executor reads it and stores it in the trash; restoring runs `undo`. |
+| From `owned_paths`, return only what is the tool's: its data folders (`roots`), and per project that the scan found, the tool's own folder and files there (`roots`, `files`). List under `documents` the files a value may be kept from. Never a whole project folder. | The executor rejects any copy, move or read outside them, whatever a plan says. |
+| Refuse what the user cannot really remove, with a reason they can act on (`PlanError::Unsupported`): what a plugin provides, what is synced and would come back, what another tool also reads. | A delete that silently returns, or breaks another tool, costs more trust than a clear no. |
 | Never build a path from data without checking it. An id read from a file is used as a folder name only if it is a plain name. | A crafted id such as `..` must not turn into a parent folder. |
 | Keep every path in `layout.rs`. | A vendor moving a folder becomes a one-file change. |
 | Never fail the scan. Push a `Diagnostic` and continue. | Formats change between releases. |

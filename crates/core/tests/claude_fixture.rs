@@ -617,7 +617,7 @@ fn scanning_and_reading_never_run_a_program() {
     // item's content, must work from files alone.
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&calls);
-    let host = host().with_commands(move |_, _| {
+    let host = host().with_commands(move |_, _, _| {
         counter.fetch_add(1, Ordering::SeqCst);
         Err(std::io::Error::other("no program should run during a scan"))
     });

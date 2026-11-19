@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::TRASH_DAYS;
+use super::{TRASH_DAYS, ToolCommand};
 use crate::fsutil::{
     children, copy_tree, dir_stats, fnv1a, move_tree, name_of, path_string, remove_tree,
 };
@@ -42,12 +42,13 @@ impl From<std::io::Error> for TrashError {
     }
 }
 
-/// One file or folder kept in a trash entry.
+/// One file or folder kept in a trash entry, or one value that lived inside
+/// a file (see [`TrashWriter::keep_value`]).
 #[derive(Serialize, Deserialize, TS, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct TrashItem {
-    /// Where it lived.
+    /// Where it lived. For a value: what it is called.
     pub original: String,
     /// Where the copy is, relative to the entry folder.
     pub stored: String,
@@ -55,6 +56,34 @@ pub struct TrashItem {
     pub bytes: u64,
     #[ts(type = "number")]
     pub files: u64,
+    /// Set for a kept value: the tool's command that puts it back. Such an
+    /// item is restored by running this command, not by copying a file.
+    #[serde(default)]
+    pub undo: Option<ToolCommand>,
+}
+
+/// Runs a tool's command to put a kept value back. Given the command and the
+/// value; returns what went wrong, if anything.
+pub type UndoRunner<'a> = dyn FnMut(&ToolCommand, &str) -> Result<(), String> + 'a;
+
+/// A file name made from a value's name: letters, digits, `.`, `-` and `_` only.
+fn plain_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "value".to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
 }
 
 /// Everything kept by one change.
@@ -170,16 +199,43 @@ impl Trash {
         entries
     }
 
-    /// Put an entry's items back where they came from. An item is skipped,
-    /// never overwritten, if something already exists at its path. The entry
-    /// is removed only when everything was restored.
+    /// Put an entry's files back where they came from. Kept values need the
+    /// tool's command, so they are skipped here: use [`restore_with`](Self::restore_with).
     pub fn restore(&self, id: &str) -> Result<RestoreReport, TrashError> {
+        self.restore_with(id, &mut |_, _| {
+            Err("this copy is put back with the tool's own command".to_string())
+        })
+    }
+
+    /// Put an entry's items back where they came from. A file or folder is
+    /// skipped, never overwritten, if something already exists at its path.
+    /// A kept value is handed to `undo`, which runs the tool's command for
+    /// it. The entry is removed only when everything was restored.
+    pub fn restore_with(
+        &self,
+        id: &str,
+        undo: &mut UndoRunner<'_>,
+    ) -> Result<RestoreReport, TrashError> {
         let entry = self.read_manifest(id)?;
         let mut report = RestoreReport {
             restored: Vec::new(),
             skipped: Vec::new(),
         };
         for item in &entry.items {
+            if let Some(command) = &item.undo {
+                let stored = self.dir.join(id).join(&item.stored);
+                let outcome = fs::read_to_string(&stored)
+                    .map_err(|error| error.to_string())
+                    .and_then(|value| undo(command, &value));
+                match outcome {
+                    Ok(()) => report.restored.push(item.original.clone()),
+                    Err(reason) => report.skipped.push(SkippedItem {
+                        path: item.original.clone(),
+                        reason: format!("{reason} (the copy is kept at {})", path_string(&stored)),
+                    }),
+                }
+                continue;
+            }
             let original = PathBuf::from(&item.original);
             if original.exists() {
                 report.skipped.push(SkippedItem {
@@ -291,6 +347,41 @@ impl TrashWriter<'_> {
             stored,
             bytes: copied.bytes,
             files: copied.files,
+            undo: None,
+        });
+        Ok(())
+    }
+
+    /// Keep a value that lives inside a file, such as one server's definition
+    /// in a settings file. `label` says what it is; `undo` is the tool's
+    /// command that puts it back. The value is written as it is, secrets
+    /// included: it stays in agentropy's own data folder on this machine.
+    pub fn keep_value(
+        &mut self,
+        label: &str,
+        name: &str,
+        value: &str,
+        undo: Option<ToolCommand>,
+    ) -> Result<(), TrashError> {
+        let stored = format!(
+            "items/{}/{}.json",
+            self.entry.items.len(),
+            plain_file_name(name)
+        );
+        let target = self.trash.dir.join(&self.entry.id).join(&stored);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&target, value)?;
+        let bytes = value.len() as u64;
+        self.entry.bytes += bytes;
+        self.entry.files += 1;
+        self.entry.items.push(TrashItem {
+            original: label.to_string(),
+            stored,
+            bytes,
+            files: 1,
+            undo,
         });
         Ok(())
     }
@@ -309,6 +400,7 @@ impl TrashWriter<'_> {
             stored,
             bytes: stats.bytes,
             files: stats.files,
+            undo: None,
         });
         Ok(())
     }

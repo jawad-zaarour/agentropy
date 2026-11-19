@@ -184,6 +184,7 @@ Entries merge across levels.
 - **Entry schema [D]:** `type` (`stdio` when absent, `http` / `streamable-http`, `sse`, `ws`, `sdk`), `command`, `args`, `env`, `url`, `headers`, `headersHelper`, `oauth{clientId, callbackPort, authServerMetadataUrl, scopes}`, `timeout`, `alwaysLoad`. `${VAR}` and `${VAR:-default}` expand in `command`, `args`, `env`, `url`, `headers`.
 - **Secrets:** `env` and `headers` values often hold tokens. Mask them by default.
 - **Not a documented location [O]:** a `~/.claude/.mcp.json` can exist; it would only load when Claude Code is launched inside `~/.claude`.
+- **Removing and re-adding [D][O]:** `claude mcp remove <name> -s user|local|project` and `claude mcp add-json -s <scope> <name> <json>` (Claude Code 2.1.328). Observed: `local` and `project` act on the project of the folder the command is started in, and only from exactly that folder; from a subfolder or anywhere else the answer is `No MCP server named "<name>" in <scope> scope` with exit code 1. `add-json` answers `MCP server <name> already exists in <scope> config` (exit code 1) when the name is taken. Removing the last server leaves `.mcp.json` in place with an empty `mcpServers`. `add-json` can read the JSON from stdin (`-`), but refuses that when it is started from inside a Claude Code session, so agentropy passes the JSON as an argument. There is no dry run for either command.
 
 ### 1.7 Plugins
 

@@ -167,11 +167,15 @@ async fn apply_plan(
             .registry
             .get(&pending.provider)
             .ok_or("The provider for this item is not available.")?;
-        // The executor confines the change to the tool's own folders.
-        let owned_roots = provider.owned_roots(&shared.host);
+        // The executor confines the change to what belongs to the tool.
+        let entities = locked(&shared.last_scan)
+            .as_ref()
+            .map(|inventory| inventory.entities.clone())
+            .unwrap_or_default();
+        let owned = provider.owned_paths(&shared.host, &entities);
         shared
             .executor
-            .apply(&shared.host, &pending.provider, &pending.plan, &owned_roots)
+            .apply(&shared.host, &pending.provider, &pending.plan, &owned)
             .map_err(|error| error.to_string())
     })
     .await
@@ -188,7 +192,8 @@ async fn list_trash(state: State<'_>) -> Result<Vec<TrashEntry>, String> {
     .await
 }
 
-/// Put a trash entry back where it came from. Never overwrites.
+/// Put a trash entry back where it came from. Never overwrites. A kept
+/// server definition is put back by the tool's own command.
 #[tauri::command]
 async fn restore_trash(state: State<'_>, id: String) -> Result<RestoreReport, String> {
     let shared = state.inner().clone();
@@ -198,8 +203,7 @@ async fn restore_trash(state: State<'_>, id: String) -> Result<RestoreReport, St
         }
         shared
             .executor
-            .trash()
-            .restore(&id)
+            .restore(&shared.host, &id)
             .map_err(|error| error.to_string())
     })
     .await

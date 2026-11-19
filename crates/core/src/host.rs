@@ -102,7 +102,7 @@ impl CommandOutput {
     }
 }
 
-type Runner = dyn Fn(&str, &[String]) -> io::Result<CommandOutput> + Send + Sync;
+type Runner = dyn Fn(&str, &[String], Option<&Path>) -> io::Result<CommandOutput> + Send + Sync;
 
 /// Fixtures only: stands in for real programs.
 #[derive(Clone)]
@@ -204,10 +204,14 @@ impl Host {
         self
     }
 
-    /// Fixtures only: answer `run` calls with this function instead of real programs.
+    /// Fixtures only: answer `run` calls with this function instead of real
+    /// programs. It is given the program, its arguments and the folder to run in.
     pub fn with_commands(
         mut self,
-        handler: impl Fn(&str, &[String]) -> io::Result<CommandOutput> + Send + Sync + 'static,
+        handler: impl Fn(&str, &[String], Option<&Path>) -> io::Result<CommandOutput>
+        + Send
+        + Sync
+        + 'static,
     ) -> Host {
         self.commands = Some(CommandHandler(Arc::new(handler)));
         self
@@ -302,9 +306,20 @@ impl Host {
     /// Run a program and wait for it. It gets no input and, on Windows, no
     /// console window.
     pub fn run(&self, program: &str, args: &[&str]) -> io::Result<CommandOutput> {
+        self.run_in(program, args, None)
+    }
+
+    /// Run a program in a given folder. Some tool commands act on "the
+    /// project you are in", which is the folder they are started from.
+    pub fn run_in(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+    ) -> io::Result<CommandOutput> {
         if let Some(handler) = &self.commands {
             let owned: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-            return (handler.0)(program, &owned);
+            return (handler.0)(program, &owned, cwd);
         }
         if self.fixture {
             return Err(io::Error::new(
@@ -314,6 +329,9 @@ impl Host {
         }
         let mut command = Command::new(program);
         command.args(args).stdin(Stdio::null());
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

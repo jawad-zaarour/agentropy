@@ -4,6 +4,7 @@
 
 import type { Body, Entity, Inventory, Kind, PendingPlan, Receipt, RestoreReport, Scope, Status, TrashEntry } from "./api";
 import type { Edge } from "./bindings/Edge";
+import type { ToolCommand } from "./bindings/ToolCommand";
 
 const HOME = "C:\\Users\\sample";
 const NOW = Date.UTC(2026, 10, 19, 12, 0);
@@ -226,7 +227,17 @@ interface Hidden {
 }
 const hidden = new Map<string, Hidden>();
 let trash: TrashEntry[] = [];
-let pending: { planId: string; hide: Hidden; summary: string; original: string; bytes: number; files: number; output: string } | null = null;
+let pending: {
+  planId: string;
+  hide: Hidden;
+  summary: string;
+  original: string;
+  bytes: number;
+  files: number;
+  output: string;
+  /** Set when the kept copy is a value that the tool puts back. */
+  undo?: ToolCommand;
+} | null = null;
 let planSerial = 0;
 
 function isHidden(item: Entity): boolean {
@@ -340,13 +351,125 @@ function samplePlanDeleteSession(session: Entity): PendingPlan {
   };
 }
 
+const VERSION_CONTROL = "If the project is under version control, the removal shows up there as a change.";
+
+function samplePlanDeleteSkill(skill: Entity): PendingPlan {
+  if (skill.scope === "plugin") {
+    throw new Error(
+      `This skill comes with the plugin ${String(skill.attrs.plugin)}, so it cannot be removed on its own. To stop using it, disable or uninstall the plugin in Claude Code (/plugin).`,
+    );
+  }
+  const folder = String(skill.attrs.folder);
+  const summary = `Delete skill ${skill.name}`;
+  planSerial += 1;
+  pending = { planId: `plan-${planSerial}`, hide: { entityId: skill.id }, summary, original: folder, bytes: skill.sizeBytes, files: 3, output: "" };
+  return {
+    planId: pending.planId,
+    plan: {
+      summary,
+      steps: [
+        `Move the skill (3 file(s), ${Math.ceil(skill.sizeBytes / 1024)} KB) to agentropy's trash for 30 days.`,
+        "Claude Code stops offering this skill. Nothing else is changed.",
+      ],
+      ops: [{ op: "trash", path: folder }],
+      warnings: [
+        ...(skill.scope === "project" ? [`This skill is in your project folder (${folder}), not in Claude Code's own data. ${VERSION_CONTROL}`] : []),
+        ...(skill.name === "code-review" ? ["32 session(s) on this machine used this skill. Their transcripts are not changed."] : []),
+      ],
+      toolPreview: null,
+      reversible: true,
+      confirmWord: null,
+    },
+  };
+}
+
+function samplePlanDeleteMemory(memory: Entity): PendingPlan {
+  const path = memory.source.path;
+  const summary = `Delete memory file ${memory.name}`;
+  planSerial += 1;
+  pending = { planId: `plan-${planSerial}`, hide: { entityId: memory.id }, summary, original: path, bytes: memory.sizeBytes, files: 1, output: "" };
+  const warnings =
+    memory.attrs.auto === true
+      ? ["MEMORY.md is the index of this project's auto memory. The notes beside it stay, but Claude Code will not load them until an index exists again."]
+      : memory.scope === "project"
+        ? [`This file is in your project folder (${path}), not in Claude Code's own data. ${VERSION_CONTROL}`]
+        : ["This is your personal CLAUDE.md. Its instructions apply in every project."];
+  return {
+    planId: pending.planId,
+    plan: {
+      summary,
+      steps: [
+        `Move ${memory.name} (${Math.ceil(memory.sizeBytes / 1024)} KB) to agentropy's trash for 30 days.`,
+        "Claude Code no longer loads it when a session starts. Nothing else is changed.",
+      ],
+      ops: [{ op: "trash", path }],
+      warnings: [...warnings, "Sessions that are already open keep the instructions they loaded when they started."],
+      toolPreview: null,
+      reversible: true,
+      confirmWord: null,
+    },
+  };
+}
+
+function samplePlanRemoveServer(server: Entity): PendingPlan {
+  const name = server.name;
+  const scope = server.scope === "user" ? "user" : server.scope === "project" ? "project" : "local";
+  const cwd = scope === "user" ? null : "C:\\work\\billing-api";
+  const file = scope === "project" ? "C:\\work\\billing-api\\.mcp.json" : server.source.path;
+  const program = `${HOME}\\.local\\bin\\claude.exe`;
+  const summary = `Remove MCP server ${name}`;
+  const undo: ToolCommand = { program, args: ["mcp", "add-json", "-s", scope, name, "{value}"], cwd };
+  planSerial += 1;
+  pending = {
+    planId: `plan-${planSerial}`,
+    hide: { entityId: server.id },
+    summary,
+    original: `MCP server ${name} (in ${file})`,
+    bytes: 148,
+    files: 1,
+    output: `Removed MCP server ${name} from ${scope} config`,
+    undo,
+  };
+  return {
+    planId: pending.planId,
+    plan: {
+      summary,
+      steps: [
+        "Keep a copy of this server's definition in agentropy's trash for 30 days. The copy includes its secrets (environment values, headers) and stays on this machine.",
+        `Ask Claude Code to remove the server: claude mcp remove ${name} -s ${scope}${cwd ? `, run in ${cwd}` : ""}.`,
+        ...(scope === "project" ? [`This changes ${file} in your project folder.`] : []),
+      ],
+      ops: [
+        { op: "keep-value", path: file, pointer: `/mcpServers/${name}`, name: `MCP server ${name}`, undo },
+        { op: "run-tool", program, args: ["mcp", "remove", name, "-s", scope], cwd },
+      ],
+      warnings: [
+        ...(scope === "project" ? [`.mcp.json is shared with everyone who works on this project. ${VERSION_CONTROL}`] : []),
+        "Claude Code sessions that are already open keep the server until they are restarted.",
+      ],
+      toolPreview: null,
+      reversible: true,
+      confirmWord: null,
+    },
+  };
+}
+
 export function samplePlanDelete(id: string): PendingPlan {
   const project = buildEntities().find((item) => item.id === id);
   if (project?.kind === "session") {
     return samplePlanDeleteSession(project);
   }
+  if (project?.kind === "skill") {
+    return samplePlanDeleteSkill(project);
+  }
+  if (project?.kind === "memory") {
+    return samplePlanDeleteMemory(project);
+  }
+  if (project?.kind === "mcp-server") {
+    return samplePlanRemoveServer(project);
+  }
   if (!project || project.kind !== "project" || !project.project) {
-    throw new Error("Only projects and sessions can be deleted in this version. Other kinds arrive in v0.2.");
+    throw new Error("This kind of item cannot be deleted in this version yet.");
   }
   if (project.name === "storefront") {
     throw new Error("A Claude Code session is open in this project (process 4242). Close it, rescan, and try again.");
@@ -374,7 +497,7 @@ export function samplePlanDelete(id: string): PendingPlan {
       ],
       ops: [
         { op: "backup", path: `${HOME}\\.claude\\projects\\C--work-${project.name}` },
-        { op: "run-tool", program: "claude", args: ["purge", path, "--yes"] },
+        { op: "run-tool", program: "claude", args: ["purge", path, "--yes"], cwd: null },
       ],
       warnings: [
         ...(shared
@@ -405,7 +528,7 @@ export function sampleApplyPlan(planId: string): Receipt {
   if (!pending || pending.planId !== planId) {
     throw new Error("This plan is out of date. Start the action again.");
   }
-  const { hide, summary, original, bytes, files, output } = pending;
+  const { hide, summary, original, bytes, files, output, undo } = pending;
   pending = null;
   const createdMs = Date.now();
   const id = `${createdMs}-sample${planSerial}`;
@@ -419,7 +542,7 @@ export function sampleApplyPlan(planId: string): Receipt {
       expiresMs: createdMs + 30 * DAY,
       bytes,
       files,
-      items: [{ original, stored: "items/0/kept", bytes, files }],
+      items: [{ original, stored: "items/0/kept", bytes, files, undo: undo ?? null }],
       completed: true,
     },
     ...trash,

@@ -152,6 +152,7 @@ pub(super) fn plan(
     ops.push(FileOp::RunTool {
         program,
         args: vec!["purge".to_string(), path.clone(), "--yes".to_string()],
+        cwd: None,
     });
 
     let mut steps = Vec::new();

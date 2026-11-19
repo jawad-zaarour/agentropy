@@ -28,7 +28,7 @@ export function PromptHeader({ command, editing, onToggleEditing, children }: Pr
         aria-pressed={editing}
         title={
           editing
-            ? "agentropy can delete project records after you confirm each action. Click to switch editing off."
+            ? "agentropy can delete things after you confirm each action. Click to switch editing off."
             : "agentropy cannot change anything. Click to switch editing on."
         }
         className={`shrink-0 px-1 text-xs font-semibold hover:bg-raised ${editing ? "text-danger" : "text-accent"}`}

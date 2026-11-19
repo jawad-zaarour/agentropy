@@ -1,7 +1,9 @@
 //! The Claude provider: the Claude Code CLI and the Claude desktop app.
 
+mod discard;
 mod forget;
 mod layout;
+mod mcp;
 mod purge;
 mod running;
 mod scan;
@@ -17,7 +19,7 @@ use crate::model::{
     RunningInstance, Scan, ScanRequest, Support, SurfaceDetection, SurfaceInfo, WatchPath,
 };
 use crate::provider::Provider;
-use crate::safety::{Change, ChangePlan, PlanError};
+use crate::safety::{Change, ChangePlan, OwnedPaths, PlanError};
 
 use layout::Layout;
 pub use layout::{CLI, DESKTOP, PROVIDER};
@@ -112,6 +114,14 @@ impl Provider for ClaudeProvider {
                     Kind::Project => Support::Yes,
                     // Moves the session's files into the trash.
                     Kind::Session => Support::Yes,
+                    // Moves the skill folder or the memory file into the trash.
+                    Kind::Skill | Kind::Memory => Support::Experimental {
+                        note: "Your own skills and memory files. Not what a plugin provides, what is synced from your account, or AGENTS.md.".to_string(),
+                    },
+                    // Removed by `claude mcp remove`, after keeping the definition.
+                    Kind::McpServer => Support::Experimental {
+                        note: "Servers set up in Claude Code. Not what a plugin provides or what belongs to the desktop app.".to_string(),
+                    },
                     _ => read_only(),
                 },
             })
@@ -184,17 +194,40 @@ impl Provider for ClaudeProvider {
         match entity.kind {
             Kind::Project => purge::plan(host, entity, entities),
             Kind::Session => forget::plan(host, entity),
-            _ => Err(PlanError::Unsupported(
-                "Only projects and sessions can be deleted in this version. Other kinds arrive in v0.2."
-                    .to_string(),
-            )),
+            Kind::Skill => discard::plan_skill(host, entity, entities),
+            Kind::Memory => discard::plan_memory(host, entity),
+            Kind::McpServer => mcp::plan_remove(host, entity, entities),
+            Kind::Command | Kind::Agent | Kind::Hook | Kind::Plugin | Kind::Setting => {
+                Err(PlanError::Unsupported(
+                    "This kind of item cannot be deleted in this version yet.".to_string(),
+                ))
+            }
         }
     }
 
-    fn owned_roots(&self, host: &Host) -> Vec<String> {
-        // Changes are confined to Claude Code's own data folder. Project
-        // folders and `~/.claude.json` are never among them.
-        vec![path_string(&Layout::resolve(host).config_dir)]
+    fn owned_paths(&self, host: &Host, entities: &[Entity]) -> OwnedPaths {
+        // Claude Code's own data folder, and inside each project that still
+        // exists only what is Claude Code's: the `.claude` folder and its two
+        // memory files. Nothing else in a project is ever moved.
+        // `~/.claude.json` and `.mcp.json` are only read (to keep a server's
+        // definition); Claude Code itself is the one that changes them.
+        let layout = Layout::resolve(host);
+        let mut owned = OwnedPaths {
+            roots: vec![path_string(&layout.config_dir)],
+            files: Vec::new(),
+            documents: vec![path_string(&layout.state_file)],
+        };
+        for project in entities.iter().filter(|e| e.kind == Kind::Project) {
+            let Some(dir) = host.project_dir(&project.source.path) else {
+                continue;
+            };
+            owned.roots.push(path_string(&dir.join(".claude")));
+            for name in ["CLAUDE.md", "CLAUDE.local.md"] {
+                owned.files.push(path_string(&dir.join(name)));
+            }
+            owned.documents.push(path_string(&dir.join(".mcp.json")));
+        }
+        owned
     }
 
     fn running(&self, host: &Host) -> Vec<RunningInstance> {

@@ -13,12 +13,13 @@ A desktop control panel for the AI coding assistants on your machine: see everyt
 - **Finds your tools.** Detects Claude Code and the Claude desktop app, including the Windows Store build whose data folder the vendor docs do not mention.
 - **Lists everything**, by kind and by scope (user, project, local, plugin):
   projects, sessions, memory files (`CLAUDE.md`, rules, auto memory), skills, commands, subagents, hooks, MCP servers, plugins and settings files.
+- **Groups each list by project.** Sessions, memory, skills, hooks and MCP servers are listed under the project they belong to, with what applies in every project first and what plugins provide last. A group can be closed, and the grouping can be switched off to sort across everything.
 - **Gets projects right.** Claude Code's transcript folder names cannot be decoded back into paths (`C:\a\b-c` and `C:\a\b\c` share one folder), so agentropy reads the real path from inside each transcript and merges the three places Claude Code records projects.
 - **Draws a map.** See how it all hangs together: this machine, its projects, each project's sessions, memory and skills, and what each session used. See below.
 - **Shows disk usage** per tool and folder, largest first, including data the vendors' own cleanup commands ignore.
 - **Shows content safely.** Markdown is shown as written. JSON is re-serialised with secrets masked. Credential files are never opened.
 - **Reports what it did not understand**, instead of failing: unknown transcript record types, corrupt lines, plugins whose folder is missing.
-- **Deletes sessions and project records, safely.** See below.
+- **Deletes safely:** sessions, a project's records, your skills and memory files, and MCP servers. See below.
 
 ![Skills list with detail, AMBER theme](docs/screenshots/skills-amber.png)
 
@@ -39,7 +40,7 @@ What a session used is read from marks Claude Code leaves in its transcripts. Th
 
 ## Deleting
 
-Right-click a row, press `Del`, or use the button in the detail pane. Two kinds of item can be deleted so far. **In both cases your project folder and the files in it are never touched.**
+Right-click a row, press `Del`, or use the button in the detail pane. Five kinds of item can be deleted so far.
 
 **A session.** The conversation and everything that belongs to it (subagent transcripts, saved tool output, checkpoint snapshots) are moved to agentropy's trash.
 
@@ -49,12 +50,19 @@ Right-click a row, press `Del`, or use the button in the detail pane. Two kinds 
 
 ![Project delete dialog](docs/screenshots/delete-green.png)
 
-What both have in common:
+**A skill or a memory file.** The skill's folder, or the memory file (`CLAUDE.md`, a rule, an auto-memory note), is moved to the trash. Claude Code has no command for these; they are plain files.
+
+**An MCP server.** Claude Code removes it with its own `claude mcp remove`. Before that, agentropy keeps the server's definition in the trash, because a definition often holds a token that exists nowhere else. Restoring asks Claude Code to add it again (`claude mcp add-json`).
+
+![Removing an MCP server](docs/screenshots/mcp-remove-green.png)
+
+What they have in common:
 
 - **You see the plan first.** The dialog lists what will happen and which files are involved. Opening it changes nothing.
 - **Nothing is destroyed straight away.** Copies stay in agentropy's trash for 30 days, where you can restore them (never overwriting anything) or remove them for good.
 - **It refuses when unsafe.** A session that is open in Claude Code, or that was written to in the last two minutes, cannot be deleted. Neither can a project with an open session.
-- **It stays inside Claude Code's own data folder.** A plan that reaches anywhere else is rejected.
+- **It says no, with the reason, to what is not yours to remove:** a skill or server that a plugin provides, a skill synced from your claude.ai account (it would come back), a server of the Claude desktop app, a link to a folder elsewhere, and `AGENTS.md`, which other tools read too.
+- **It stays inside what belongs to Claude Code.** That is its own data folder, and inside a project only the `.claude` folder, `CLAUDE.md` and `CLAUDE.local.md`. A plan that reaches anywhere else is rejected. Your code is never touched.
 - **Editing is off at every start.** Click `[READ-ONLY]` in the top bar to switch it on.
 
 Things to know:
@@ -62,13 +70,17 @@ Things to know:
 - A deleted session cannot be resumed or rewound until you restore it. The prompts you typed in it stay in Claude Code's prompt recall.
 - A project's list entry, prompt history and project-only MCP servers are not kept in the trash.
 - Claude Code stores transcripts under a folder name that two different projects can share (`C:a-c` and `C:ac`), and its purge removes the whole folder. agentropy names the other project and asks you to type a confirmation.
-- Deleting a project's records needs the `claude` command-line tool. Deleting a session does not.
-- Other kinds of item (skills, MCP servers, plugins) cannot be deleted yet.
+- A project's own skills and `CLAUDE.md` live in the project folder. If the project is in git, deleting one shows up there as a change. The dialog says so.
+- A removed MCP server stays connected in Claude Code sessions that are already open, until they are restarted.
+- An MCP server set up only for a project whose folder is gone cannot be removed on its own: Claude Code only removes it from inside that folder. Deleting the project's records removes it.
+- The kept copy of an MCP server includes its secrets. It stays in agentropy's data folder on this machine and is removed after 30 days.
+- Deleting a project's records or an MCP server needs the `claude` command-line tool. The other deletes do not.
+- Commands, subagents, hooks, plugins and settings cannot be deleted yet.
 
 ## What it will not do
 
 - **It changes nothing unless you switch editing on**, and then only after you confirm each action. Scanning and viewing never write and never run a program.
-- **It does not edit Claude Code's files.** It moves a session's files into its trash, and it asks Claude Code to remove a project's records. It never rewrites a file.
+- **It does not edit Claude Code's files.** It moves files into its trash (a session, a skill, a memory file), and it asks Claude Code to remove a project's records or an MCP server. It never rewrites a file.
 - **It does not talk to the network.** The app has no HTTP, shell or file-system plugins; the UI can call a fixed set of commands and passes ids, never paths. Fonts are bundled.
 - **It does not read credentials.** `.credentials.json`, OAuth token caches, key files and IDE lock files are on a deny list in the core.
 - **It cannot show Claude desktop chat history.** That is kept with your account, not in local files.
@@ -140,9 +152,9 @@ Background reading:
 
 | Release | Theme | Contents |
 |---|---|---|
-| M0 (done) | Scaffold | Provider interface, Claude scan, terminal UI, tests, CI; deleting sessions and a project's records, with a trash; the map |
+| M0 (done) | Scaffold | Provider interface, Claude scan, terminal UI, tests, CI; deleting sessions, project records, skills, memory files and MCP servers, with a trash; the map; lists grouped by project |
 | v0.1 | See | Session reader and search, activity stats, live refresh, Antigravity/Gemini configuration (read-only), installers |
-| v0.2 | Manage | Create, edit and delete for the other item kinds, with preview, backup and undo |
+| v0.2 | Manage | Create and edit, and delete for the remaining kinds (commands, subagents, hooks, plugins), with preview, backup and undo |
 | v0.3 | Understand | More on the map (memory imports, overrides), "why does this apply here" view, health checks, disk cleanup planner |
 | v0.4 | More tools | Antigravity sessions, Codex |
 | v0.5 | Live and cross-tool | Running instances, copy a skill or MCP server between tools |
