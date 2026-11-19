@@ -1,10 +1,11 @@
 import type { Inventory, Kind } from "../lib/api";
 import { formatCount, KIND_LABEL, KIND_ORDER } from "../lib/format";
 
-export type View = { type: "overview" } | { type: "kind"; kind: Kind };
+export type View = { type: "overview" } | { type: "kind"; kind: Kind } | { type: "trash" };
 
 interface SidebarProps {
   inventory: Inventory | null;
+  trashCount: number;
   view: View;
   onView: (view: View) => void;
 }
@@ -43,8 +44,29 @@ function MenuButton({ label, selected, count, onClick }: MenuButtonProps) {
   );
 }
 
+function Heading({ children }: { children: string }) {
+  return (
+    <h2 className="mt-3 px-3 pb-1 text-xs tracking-widest text-dim">
+      <span aria-hidden="true">── </span>
+      {children}
+      <span aria-hidden="true"> ──</span>
+    </h2>
+  );
+}
+
+function viewValue(view: View): string {
+  return view.type === "kind" ? view.kind : view.type;
+}
+
+function viewFromValue(value: string): View {
+  if (value === "overview" || value === "trash") {
+    return { type: value };
+  }
+  return { type: "kind", kind: value as Kind };
+}
+
 /** Section navigation, styled as a terminal menu. */
-export function Sidebar({ inventory, view, onView }: SidebarProps) {
+export function Sidebar({ inventory, trashCount, view, onView }: SidebarProps) {
   return (
     <>
       {/* Wide windows: the menu. */}
@@ -53,9 +75,7 @@ export function Sidebar({ inventory, view, onView }: SidebarProps) {
         className="crt-chrome hidden w-52 shrink-0 flex-col overflow-y-auto border-r border-line py-2 text-sm md:flex lg:w-60"
       >
         <MenuButton label="OVERVIEW" selected={view.type === "overview"} onClick={() => onView({ type: "overview" })} />
-        <h2 className="mt-3 px-3 pb-1 text-xs tracking-widest text-dim">
-          <span aria-hidden="true">── </span>INVENTORY<span aria-hidden="true"> ──</span>
-        </h2>
+        <Heading>INVENTORY</Heading>
         <ul>
           {KIND_ORDER.map((kind) => (
             <li key={kind}>
@@ -68,6 +88,13 @@ export function Sidebar({ inventory, view, onView }: SidebarProps) {
             </li>
           ))}
         </ul>
+        <Heading>KEPT COPIES</Heading>
+        <MenuButton
+          label="TRASH"
+          count={trashCount}
+          selected={view.type === "trash"}
+          onClick={() => onView({ type: "trash" })}
+        />
       </nav>
 
       {/* Narrow windows: the same choices in one native control. */}
@@ -76,11 +103,8 @@ export function Sidebar({ inventory, view, onView }: SidebarProps) {
           <span className="text-dim">SECTION </span>
           <select
             className="border border-line bg-bg px-1 py-0.5 text-fg"
-            value={view.type === "overview" ? "overview" : view.kind}
-            onChange={(event) => {
-              const value = event.target.value;
-              onView(value === "overview" ? { type: "overview" } : { type: "kind", kind: value as Kind });
-            }}
+            value={viewValue(view)}
+            onChange={(event) => onView(viewFromValue(event.target.value))}
           >
             <option value="overview">OVERVIEW</option>
             {KIND_ORDER.map((kind) => (
@@ -88,6 +112,7 @@ export function Sidebar({ inventory, view, onView }: SidebarProps) {
                 {KIND_LABEL[kind]} ({countOf(inventory, kind)})
               </option>
             ))}
+            <option value="trash">TRASH ({trashCount})</option>
           </select>
         </label>
       </nav>

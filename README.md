@@ -6,7 +6,7 @@ A desktop control panel for the AI coding assistants on your machine: see everyt
 
 *Screenshots show built-in sample data, not a real machine.*
 
-> **Status: early scaffold (milestone M0).** agentropy is **read-only** and supports **Claude Code** and the **Claude desktop app**. Editing, more tools and installers are on the [roadmap](#roadmap). There are no published releases yet; for now you [build from source](#build-from-source).
+> **Status: early (milestone M0).** agentropy supports **Claude Code** and the **Claude desktop app**. It is **read-only until you switch editing on**, and the one change it can make so far is deleting Claude Code's records of a project. More editing, more tools and installers are on the [roadmap](#roadmap). There are no published releases yet; for now you [build from source](#build-from-source).
 
 ## What it does today
 
@@ -17,13 +17,30 @@ A desktop control panel for the AI coding assistants on your machine: see everyt
 - **Shows disk usage** per tool and folder, largest first, including data the vendors' own cleanup commands ignore.
 - **Shows content safely.** Markdown is shown as written. JSON is re-serialised with secrets masked. Credential files are never opened.
 - **Reports what it did not understand**, instead of failing: unknown transcript record types, corrupt lines, plugins whose folder is missing.
+- **Deletes a project's Claude Code records, safely.** See below.
 
 ![Skills list with detail, AMBER theme](docs/screenshots/skills-amber.png)
 
+## Deleting a project's records
+
+Right-click a project (or press `Del`, or use the button in the detail pane) to remove what Claude Code keeps about it: its sessions, notes, prompt history and its entry in the project list. **Your project folder and the files in it are never touched.**
+
+![Delete dialog](docs/screenshots/delete-green.png)
+
+- **Claude Code does the removal.** agentropy runs Claude Code's own `claude purge`, so the tool edits its own files with its own locks.
+- **You see the plan first.** The dialog lists what will happen, including what Claude Code itself says it will remove. Opening it changes nothing.
+- **A copy is kept.** Sessions and notes go to agentropy's trash for 30 days, where you can restore them or remove them for good. The project-list entry and prompt history are not kept.
+- **It refuses when unsafe.** A project with an open Claude Code session cannot be deleted.
+- **It warns about shared folders.** Claude Code stores transcripts under a folder name that two different projects can share (`C:\a\b-c` and `C:\a\b\c`). Its purge removes the whole folder, so agentropy names the other project and asks you to type a confirmation.
+- **Editing is off at every start.** Click `[READ-ONLY]` in the top bar to switch it on.
+
+Deleting needs the `claude` command-line tool. Other kinds of item (skills, sessions, MCP servers) cannot be deleted yet.
+
 ## What it will not do
 
-- **It does not write.** In this version the one component allowed to change files refuses every request. Nothing on your machine is modified.
-- **It does not talk to the network.** The app has no HTTP, shell or file-system plugins; the UI can call two commands (`scan`, `read_entity`) and nothing else. Fonts are bundled.
+- **It changes nothing unless you switch editing on**, and then only after you confirm each action. Scanning and viewing never write and never run a program.
+- **It does not edit Claude Code's files itself.** The only change it can make goes through `claude purge`.
+- **It does not talk to the network.** The app has no HTTP, shell or file-system plugins; the UI can call a fixed set of commands and passes ids, never paths. Fonts are bundled.
 - **It does not read credentials.** `.credentials.json`, OAuth token caches, key files and IDE lock files are on a deny list in the core.
 - **It cannot show Claude desktop chat history.** That is kept with your account, not in local files.
 
@@ -39,7 +56,7 @@ npm run tauri dev      # run the app
 npm run tauri build    # build an installer into target/release/bundle/
 ```
 
-On Windows, version 0.1.0 builds to a 2.6 MB setup `.exe` and a 3.6 MB `.msi`. Both are unsigned, so Windows will warn before running them.
+On Windows, version 0.1.0 builds to a 2.7 MB setup `.exe` and a 3.7 MB `.msi`. Both are unsigned, so Windows will warn before running them.
 
 To try the UI without the desktop shell, `npm run dev` opens it in a browser with sample data.
 
@@ -66,7 +83,7 @@ agentropy is styled as an engineering terminal from the early days of computing,
 
 - Three themes: **GREEN** phosphor, **AMBER**, and **PAPER** (a light mode for bright rooms and screen sharing).
 - Body text meets WCAG AAA and all other text AA, in every theme; a test checks each colour pair.
-- Everything works from the keyboard, with a visible focus ring on every control: `F5` rescan, `/` filter, `↑` `↓` move, `Esc` clear.
+- Everything works from the keyboard, with a visible focus ring on every control: `F5` rescan, `/` filter, `↑` `↓` move, `Esc` clear, `Del` delete, `Shift+F10` row menu.
 - Scanlines and glow are confined to the frame and can be switched off. Content is never blurred, and nothing blinks if your system asks for reduced motion.
 - Kind, scope and status are always written out (`[SKILL]`, `[PROJECT]`, `[BROKEN]`); colour only reinforces them.
 
@@ -83,7 +100,7 @@ src-tauri/           thin desktop shell (Tauri 2)
 docs/                study, storage layouts, design brief, provider guide
 ```
 
-Each tool family is one **provider**: a self-contained module that detects the tool, reads its data, and describes (never performs) changes. Providers reach the machine through a `Host`, so they are tested against fixture folders on every operating system without the real tool installed. To add a tool, see [docs/adding-a-provider.md](docs/adding-a-provider.md).
+Each tool family is one **provider**: a self-contained module that detects the tool, reads its data, and describes (never performs) changes. A single executor in the core carries changes out, and it starts read-only. Providers reach the machine through a `Host`, so they are tested against fixture folders on every operating system without the real tool installed. To add a tool, see [docs/adding-a-provider.md](docs/adding-a-provider.md).
 
 Background reading:
 
@@ -94,9 +111,9 @@ Background reading:
 
 | Release | Theme | Contents |
 |---|---|---|
-| M0 (done) | Scaffold | Provider interface, read-only Claude scan, terminal UI, tests, CI |
+| M0 (done) | Scaffold | Provider interface, Claude scan, terminal UI, tests, CI; deleting a project's records, with a trash |
 | v0.1 | See | Session reader and search, activity stats, live refresh, Antigravity/Gemini configuration (read-only), installers |
-| v0.2 | Manage | The safe-write engine (preview, backup, undo, trash), then create, edit and delete |
+| v0.2 | Manage | Create, edit and delete for the other item kinds, with preview, backup and undo |
 | v0.3 | Understand | Relationship graph, "why does this apply here" view, health checks, disk cleanup planner |
 | v0.4 | More tools | Antigravity sessions, Codex |
 | v0.5 | Live and cross-tool | Running instances, copy a skill or MCP server between tools |

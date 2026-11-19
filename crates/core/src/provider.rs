@@ -11,8 +11,8 @@ use crate::safety::{Change, ChangePlan, PlanError};
 /// One tool family (for example "Claude": the Claude Code CLI and the Claude
 /// desktop app).
 ///
-/// Providers never write to disk. To change something they return a
-/// [`ChangePlan`]; the core's executor is the only writer.
+/// Providers never change anything themselves. To change something they
+/// return a [`ChangePlan`]; the core's executor is the only one that acts.
 pub trait Provider: Send + Sync {
     /// Id, display name and the surfaces this provider covers.
     fn info(&self) -> ProviderInfo;
@@ -30,8 +30,15 @@ pub trait Provider: Send + Sync {
     /// Heavy content on demand: a file's text, one page of a transcript.
     fn read(&self, host: &Host, entity: &Entity, page: Page) -> Result<Body, ReadError>;
 
-    /// Turn a requested change into a list of file operations. A dry run by design.
-    fn plan(&self, host: &Host, change: &Change) -> Result<ChangePlan, PlanError>;
+    /// Turn a requested change into a list of operations. A dry run by
+    /// design: it may ask the tool what it *would* do, but changes nothing.
+    /// `entities` is the current inventory, so ids in `change` can be resolved.
+    fn plan(
+        &self,
+        host: &Host,
+        change: &Change,
+        entities: &[Entity],
+    ) -> Result<ChangePlan, PlanError>;
 
     /// Paths to watch, and the item kinds each one invalidates.
     fn watch(&self, host: &Host) -> Vec<WatchPath>;

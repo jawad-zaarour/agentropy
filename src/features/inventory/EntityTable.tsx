@@ -1,5 +1,6 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { type KeyboardEvent, type RefObject, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, type RefObject, useCallback, useMemo, useRef, useState } from "react";
+import { ContextMenu, type MenuItem } from "../../components/ui/ContextMenu";
 import { ScopeTag, StatusTag } from "../../components/ui/Tag";
 import type { Entity } from "../../lib/api";
 import { formatBytes, formatCount, formatTime } from "../../lib/format";
@@ -28,6 +29,10 @@ interface EntityTableProps {
   filterRef: RefObject<HTMLInputElement | null>;
   /** Project key -> display name. */
   projectNames: Map<string, string>;
+  /** Actions offered for a row: on right-click, the Menu key or Shift+F10. */
+  rowActions?: (entity: Entity) => MenuItem[];
+  /** Called when Delete is pressed on the selected row. */
+  onDeleteKey?: (entity: Entity) => void;
 }
 
 function matches(entity: Entity, needle: string, projectName: string): boolean {
@@ -44,7 +49,7 @@ function compare(a: Entity, b: Entity, sort: Sort): number {
       order = a.sizeBytes - b.sizeBytes;
       break;
     case "modified":
-      order = (a.modifiedMs ?? 0) - (b.modifiedMs ?? 0);
+      order = (lastChange(a) ?? 0) - (lastChange(b) ?? 0);
       break;
     default:
       order = a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true });
@@ -56,6 +61,16 @@ function compare(a: Entity, b: Entity, sort: Sort): number {
 }
 
 const rowDomId = (entityId: string) => `row-${entityId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+
+/** When the item last changed. A project has no file of its own, so its last session counts. */
+function lastChange(entity: Entity): number | null {
+  if (entity.modifiedMs !== null) {
+    return entity.modifiedMs;
+  }
+  const lastActivity = entity.attrs.lastActivity;
+  const parsed = typeof lastActivity === "string" ? Date.parse(lastActivity) : Number.NaN;
+  return Number.isNaN(parsed) ? null : parsed;
+}
 
 /**
  * The item list. Only the rows on screen are in the page, so thousands of
@@ -70,9 +85,25 @@ export function EntityTable({
   onFilter,
   filterRef,
   projectNames,
+  rowActions,
+  onDeleteKey,
 }: EntityTableProps) {
   const [sort, setSort] = useState<Sort>({ key: "name", descending: false });
+  const [menu, setMenu] = useState<{ x: number; y: number; entity: Entity } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const gridRef = useRef<HTMLDivElement>(null);
+
+  const closeMenu = useCallback(() => {
+    setMenu(null);
+    gridRef.current?.focus();
+  }, []);
+
+  function openMenu(entity: Entity, x: number, y: number) {
+    if (rowActions && rowActions(entity).length > 0) {
+      onSelect(entity.id);
+      setMenu({ x, y, entity });
+    }
+  }
 
   const rows = useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -90,6 +121,7 @@ export function EntityTable({
   });
 
   const selectedIndex = rows.findIndex((row) => row.id === selectedId);
+  const showsProjects = entities.length > 0 && entities.every((entity) => entity.kind === "project");
 
   function moveTo(index: number) {
     if (rows.length === 0) {
@@ -113,6 +145,22 @@ export function EntityTable({
     if (event.key in targets) {
       event.preventDefault();
       moveTo(targets[event.key]);
+      return;
+    }
+    const selected = selectedIndex >= 0 ? rows[selectedIndex] : null;
+    if (!selected) {
+      return;
+    }
+    if (event.key === "Delete" && onDeleteKey) {
+      event.preventDefault();
+      onDeleteKey(selected);
+    } else if (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) {
+      // The keyboard way to open the row menu: place it at the selected row.
+      event.preventDefault();
+      const box = document.getElementById(rowDomId(selected.id))?.getBoundingClientRect();
+      if (box) {
+        openMenu(selected, box.left + 24, box.bottom);
+      }
     }
   }
 
@@ -162,6 +210,7 @@ export function EntityTable({
       </div>
 
       <div
+        ref={gridRef}
         role="grid"
         aria-label={label}
         aria-rowcount={rows.length + 1}
@@ -174,7 +223,7 @@ export function EntityTable({
           <SortHeader column="name" text="NAME" />
           <div role="columnheader">SCOPE</div>
           <div role="columnheader" className={WIDE_ONLY}>
-            PROJECT
+            {showsProjects ? "PATH" : "PROJECT"}
           </div>
           <SortHeader column="size" text="SIZE" className="text-right" />
           <SortHeader column="modified" text="MODIFIED" className={WIDE_ONLY} />
@@ -191,6 +240,7 @@ export function EntityTable({
               {virtualizer.getVirtualItems().map((item) => {
                 const entity = rows[item.index];
                 const selected = entity.id === selectedId;
+                const isProject = entity.kind === "project";
                 return (
                   <div
                     key={entity.id}
@@ -199,26 +249,34 @@ export function EntityTable({
                     aria-rowindex={item.index + 2}
                     aria-selected={selected}
                     onClick={() => onSelect(entity.id)}
+                    onContextMenu={(event) => {
+                      if (rowActions) {
+                        event.preventDefault();
+                        openMenu(entity, event.clientX, event.clientY);
+                      }
+                    }}
                     className={`${GRID} absolute top-0 left-0 w-full cursor-pointer ${selected ? "bg-raised font-semibold" : "hover:bg-raised"}`}
                     style={{ height: ROW_HEIGHT, transform: `translateY(${item.start}px)` }}
                   >
-                    <div role="gridcell" className="truncate" title={entity.name}>
+                    <div role="gridcell" className="truncate" title={isProject ? entity.source.path : entity.name}>
                       <span aria-hidden="true" className="inline-block w-3 text-accent">
                         {selected ? ">" : ""}
                       </span>
                       {entity.name}
+                      {/* Two projects can share a name; when there is no path column, show the path here. */}
+                      {isProject && <span className="pl-3 text-xs font-normal text-dim @4xl:hidden">{entity.source.path}</span>}
                     </div>
                     <div role="gridcell">
                       <ScopeTag scope={entity.scope} />
                     </div>
-                    <div role="gridcell" className={`${WIDE_ONLY} truncate text-dim`}>
-                      {projectNames.get(entity.project ?? "") ?? "—"}
+                    <div role="gridcell" className={`${WIDE_ONLY} truncate text-dim`} title={isProject ? entity.source.path : undefined}>
+                      {isProject ? entity.source.path : (projectNames.get(entity.project ?? "") ?? "—")}
                     </div>
                     <div role="gridcell" className="text-right whitespace-nowrap">
                       {formatBytes(entity.sizeBytes)}
                     </div>
                     <div role="gridcell" className={`${WIDE_ONLY} whitespace-nowrap text-dim`}>
-                      {formatTime(entity.modifiedMs)}
+                      {formatTime(lastChange(entity))}
                     </div>
                     <div role="gridcell">
                       <StatusTag status={entity.status} />
@@ -230,6 +288,16 @@ export function EntityTable({
           )}
         </div>
       </div>
+
+      {menu && rowActions && (
+        <ContextMenu
+          label={`Actions for ${menu.entity.name}`}
+          x={menu.x}
+          y={menu.y}
+          items={rowActions(menu.entity)}
+          onClose={closeMenu}
+        />
+      )}
     </div>
   );
 }

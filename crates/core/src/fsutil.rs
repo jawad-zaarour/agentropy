@@ -2,6 +2,7 @@
 //! while walking, so a link cycle cannot hang a scan.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -44,6 +45,50 @@ fn walk(dir: &Path, stats: &mut DirStats) {
             stats.bytes += meta.len();
             stats.files += 1;
         }
+    }
+}
+
+/// Copy a file or a folder tree. Symlinks are neither followed nor copied, so
+/// the result matches what [`dir_stats`] counts.
+pub fn copy_tree(source: &Path, target: &Path) -> io::Result<DirStats> {
+    let mut stats = DirStats::default();
+    if fs::metadata(source)?.is_file() {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        stats.bytes = fs::copy(source, target)?;
+        stats.files = 1;
+    } else {
+        copy_dir(source, target, &mut stats)?;
+    }
+    Ok(stats)
+}
+
+fn copy_dir(source: &Path, target: &Path, stats: &mut DirStats) -> io::Result<()> {
+    fs::create_dir_all(target)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let destination = target.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir(&entry.path(), &destination, stats)?;
+        } else {
+            stats.bytes += fs::copy(entry.path(), &destination)?;
+            stats.files += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Remove a file or a whole folder.
+pub fn remove_tree(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
     }
 }
 

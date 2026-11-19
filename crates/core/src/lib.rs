@@ -6,7 +6,8 @@
 //! Design rules:
 //! - One tool family is one [`Provider`]. Providers only read. They describe a
 //!   change as a [`safety::ChangePlan`]; the [`safety::Executor`] is the only
-//!   writer, and in this milestone it refuses every write.
+//!   thing that acts. It starts read-only, keeps a copy before anything is
+//!   removed, and leaves the removal to the tool's own command.
 //! - Providers reach the machine through a [`Host`], so tests can point them at
 //!   a fixture folder on any operating system.
 //! - A scan never fails as a whole: problems become [`Diagnostic`]s.
@@ -22,7 +23,7 @@ pub mod provider;
 pub mod providers;
 pub mod safety;
 
-pub use host::{Host, HostError, Os, ReadError};
+pub use host::{CommandOutput, Host, HostError, Os, ProcessState, ReadError};
 pub use inventory::{Inventory, KindCount, ProviderReport, scan_all};
 pub use model::*;
 pub use provider::{Provider, Registry};

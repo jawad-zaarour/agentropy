@@ -24,7 +24,7 @@ pub trait Provider: Send + Sync {
     fn capabilities(&self) -> Capabilities;         // per kind: read / create / edit / delete
     fn scan(&self, host: &Host, request: &ScanRequest) -> Scan;
     fn read(&self, host: &Host, entity: &Entity, page: Page) -> Result<Body, ReadError>;
-    fn plan(&self, host: &Host, change: &Change) -> Result<ChangePlan, PlanError>;
+    fn plan(&self, host: &Host, change: &Change, entities: &[Entity]) -> Result<ChangePlan, PlanError>;
     fn watch(&self, host: &Host) -> Vec<WatchPath>;
     fn running(&self, host: &Host) -> Vec<RunningInstance> { Vec::new() }
     fn templates(&self) -> Vec<Template> { Vec::new() }
@@ -37,7 +37,9 @@ A tool family can have several **surfaces** (Claude: the CLI and the desktop app
 
 | Rule | Why |
 |---|---|
-| Reach the machine only through `Host`: `host.home`, `host.env(..)`, `host.read_text(..)`, `host.read_json(..)`, `host.project_dir(..)`. | Tests swap in a fixture folder and a forced operating system. |
+| Reach the machine only through `Host`: `host.home`, `host.env(..)`, `host.read_text(..)`, `host.read_json(..)`, `host.project_dir(..)`, `host.process(..)`, `host.run(..)`. | Tests swap in a fixture folder, a forced operating system, and stand-ins for processes and programs. |
+| `scan` and `read` must not call `host.run`. Only `plan` may, and only to ask a tool what it *would* do. | Looking must never change or start anything. |
+| To change something, return a `ChangePlan`: `Backup` operations for what will be removed, then `RunTool` with the tool's own command. Refuse (`PlanError::Blocked`) when the tool is using the data. | The executor makes the copies first and is the only thing that acts. |
 | Keep every path in `layout.rs`. | A vendor moving a folder becomes a one-file change. |
 | Never fail the scan. Push a `Diagnostic` and continue. | Formats change between releases. |
 | Parse tolerantly: ignore unknown keys, treat wrong-typed fields as absent, count what you skipped. | Same reason. |

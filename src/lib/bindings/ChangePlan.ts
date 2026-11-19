@@ -5,4 +5,28 @@ import type { FileOp } from "./FileOp";
  * A provider's description of how to carry out a [`Change`]. Showing this to
  * the user *is* the dry run.
  */
-export type ChangePlan = { summary: string, ops: Array<FileOp>, warnings: Array<string>, reversible: boolean, };
+export type ChangePlan = { 
+/**
+ * One line: what this plan does.
+ */
+summary: string, 
+/**
+ * What will happen, in order, in plain language.
+ */
+steps: Array<string>, ops: Array<FileOp>, 
+/**
+ * Things the user should know before agreeing.
+ */
+warnings: Array<string>, 
+/**
+ * What the tool itself says it will do (its dry-run output), verbatim.
+ */
+toolPreview: string | null, 
+/**
+ * True when the important data can be brought back from the trash.
+ */
+reversible: boolean, 
+/**
+ * When set, the user must type this word to confirm.
+ */
+confirmWord: string | null, };

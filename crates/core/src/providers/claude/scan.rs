@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::layout::{CLI, DESKTOP, Layout, PROVIDER};
+use super::running::live_sessions;
 use super::sessions::parse_transcript;
 use crate::frontmatter;
 use crate::fsutil::{
@@ -19,8 +20,8 @@ use crate::fsutil::{
 use crate::host::{Host, Os};
 use crate::mask::{mask_args, sanitize_url};
 use crate::model::{
-    Diagnostic, DiskEntry, Edge, Entity, Kind, Level, Relation, Scan, ScanRequest, Scope, Source,
-    Status,
+    Diagnostic, DiskEntry, Edge, Entity, Kind, Level, Relation, RunningInstance, Scan, ScanRequest,
+    Scope, Source, Status,
 };
 use crate::paths::{claude_encode, display_path, file_name, project_key};
 
@@ -97,11 +98,14 @@ pub(super) struct Scanner<'a> {
     /// Surfaces that read Claude Code's configuration.
     consumers: Vec<String>,
     enabled_plugins: HashMap<String, bool>,
+    /// Sessions that are open right now (a heuristic, see `running.rs`).
+    live: Vec<RunningInstance>,
 }
 
 impl<'a> Scanner<'a> {
     pub(super) fn new(host: &'a Host) -> Scanner<'a> {
         let layout = Layout::resolve(host);
+        let live = live_sessions(host, &layout);
         // The desktop app's Code tab shares settings, memory, skills, hooks,
         // plugins and MCP servers with the CLI.
         let mut consumers = vec![CLI.to_string()];
@@ -115,6 +119,7 @@ impl<'a> Scanner<'a> {
             projects: BTreeMap::new(),
             consumers,
             enabled_plugins: HashMap::new(),
+            live,
         }
     }
 
@@ -342,6 +347,13 @@ impl<'a> Scanner<'a> {
                     "transcriptBytes": acc.transcript_bytes,
                     "lastActivity": acc.last_activity,
                     "autoMemory": acc.auto_memory,
+                    "openSessions": Some(
+                        self.live
+                            .iter()
+                            .filter(|session| session.project.as_deref() == Some(key.as_str()))
+                            .count(),
+                    )
+                    .filter(|open| *open > 0),
                 }),
             });
         }
@@ -470,6 +482,13 @@ impl<'a> Scanner<'a> {
                     &mut attrs,
                     json!({ "sidecarBytes": sidecar_stats.bytes, "subagents": subagents }),
                 );
+                if self
+                    .live
+                    .iter()
+                    .any(|live| live.session_id.as_deref() == Some(session_id.as_str()))
+                {
+                    merge_objects(&mut attrs, json!({ "openNow": true }));
+                }
 
                 entity.size_bytes = transcript_bytes + sidecar_stats.bytes;
                 entity.attrs = attrs;

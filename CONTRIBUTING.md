@@ -27,8 +27,10 @@ npm test
 ## Rules of the codebase
 
 - **The core has no UI code.** Everything under `crates/core` must build and test without Tauri.
-- **Providers never write.** A provider describes a change as a `ChangePlan`; only `safety::Executor` may touch files, and today it refuses.
-- **Providers never guess the machine.** No `std::env` and no home-folder lookups inside a provider: go through `Host`, so the code can be tested against a fixture.
+- **Providers never change anything.** A provider describes a change as a `ChangePlan`; only `safety::Executor` acts, it starts read-only, and it keeps a copy before anything is removed.
+- **Prefer the tool's own command for changes.** If the tool can make the change itself (`claude purge`, `claude plugin disable`), plan a `RunTool` operation instead of editing its files.
+- **Scanning and reading run no programs.** Only `plan` may ask a tool what it would do.
+- **Providers never guess the machine.** No `std::env`, no home-folder lookups and no `std::process` inside a provider: go through `Host`, so the code can be tested against a fixture.
 - **A scan never fails as a whole.** Turn problems into `Diagnostic`s and keep going. Vendors change formats without notice.
 - **Secrets never leave the core.** Anything shown to the user passes through `mask`. Add credential file names to the deny list in `host.rs`.
 - **Every parser gets a fixture.** Add a fake home folder under `crates/core/tests/fixtures/` that reproduces the case, and assert on it.

@@ -10,6 +10,10 @@ All notable changes to agentropy are recorded here. The format follows [Keep a C
 - The provider interface (`Provider`, `Host`, `Registry`) and the tool-neutral data model, with TypeScript types generated from Rust.
 - Claude provider, read-only: detection of Claude Code and the Claude desktop app; projects, sessions (metadata), memory, skills, commands, subagents, hooks, MCP servers, plugins and settings; disk usage per folder.
 - Secret masking and a credential deny list in the core.
-- The safety module's types, with an executor that refuses every write.
+- Deleting Claude Code's records of a project: from the row menu (right-click, `Shift+F10`), the `Del` key or the detail pane. The removal is done by Claude Code's own `claude purge`; agentropy shows the plan first, keeps a verified copy in its trash for 30 days, refuses when a session is open in the project, and asks for a typed confirmation when the transcript folder is shared with another project.
+- A trash view to restore kept copies or remove them for good.
+- An editing switch in the top bar. agentropy is read-only at every start.
+- Open sessions are detected and shown on projects and sessions.
+- The projects list shows each project's path, so projects with the same name can be told apart.
 - Terminal-style UI with GREEN, AMBER and PAPER themes, full keyboard operation and reduced-motion support.
 - Fixture-based tests for the core, a contrast test for the themes, and CI on Windows, macOS and Linux.

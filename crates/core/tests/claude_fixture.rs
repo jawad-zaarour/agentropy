@@ -539,18 +539,24 @@ fn an_empty_home_gives_an_empty_inventory() {
 }
 
 #[test]
-fn nothing_can_be_changed_in_this_milestone() {
-    use agentropy_core::safety::{Change, PlanError};
-    let change = Change::Delete {
-        entity_ids: vec!["skill:whatever".into()],
-    };
-    assert!(matches!(
-        ClaudeProvider.plan(&host(), &change),
-        Err(PlanError::ReadOnly)
-    ));
-    for capability in ClaudeProvider.capabilities().kinds {
-        for support in [capability.create, capability.edit, capability.delete] {
-            assert!(matches!(support, agentropy_core::Support::No { .. }));
-        }
+fn scanning_and_reading_never_run_a_program() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Only planning a change may ask the tool anything. A scan, and loading an
+    // item's content, must work from files alone.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let host = host().with_commands(move |_, _| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Err(std::io::Error::other("no program should run during a scan"))
+    });
+    let inventory = scan_all(&Registry::builtin(), &host, &ScanRequest::default());
+    for entity in &inventory.entities {
+        let _ = ClaudeProvider.read(&host, entity, Page::first());
     }
+    let _ = ClaudeProvider.detect(&host);
+    let _ = ClaudeProvider.watch(&host);
+    assert!(inventory.entities.len() > 20);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

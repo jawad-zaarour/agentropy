@@ -10,6 +10,8 @@ interface DetailPaneProps {
   entity: Entity | null;
   projectName: string | null;
   className?: string;
+  /** Buttons for what can be done with this item, shown under its name. */
+  actions?: React.ReactNode;
 }
 
 function Fact({ label, children }: { label: string; children: React.ReactNode }) {
@@ -22,7 +24,7 @@ function Fact({ label, children }: { label: string; children: React.ReactNode })
 }
 
 /** Everything known about the selected item, then its content. */
-export function DetailPane({ entity, projectName, className = "" }: DetailPaneProps) {
+export function DetailPane({ entity, projectName, className = "", actions }: DetailPaneProps) {
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const entityId = entity?.id ?? null;
 
@@ -72,6 +74,7 @@ export function DetailPane({ entity, projectName, className = "" }: DetailPanePr
           {entity.sensitive && <Tag tone="accent">SENSITIVE</Tag>}
         </p>
         {entity.description && <p className="mt-2 font-sans text-sm text-dim">{entity.description}</p>}
+        {actions && <div className="mt-3 flex flex-wrap items-center gap-3">{actions}</div>}
       </div>
 
       <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 border-b border-line p-3 text-sm">

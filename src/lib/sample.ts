@@ -2,7 +2,7 @@
 // It is loaded only in development and only outside the desktop window; the
 // real app always reads from the Rust core. Nothing here is real.
 
-import type { Body, Entity, Inventory, Kind, Scope, Status } from "./api";
+import type { Body, Entity, Inventory, Kind, PendingPlan, Receipt, RestoreReport, Scope, Status, TrashEntry } from "./api";
 
 const HOME = "C:\\Users\\sample";
 const NOW = Date.UTC(2026, 10, 19, 12, 0);
@@ -150,8 +150,15 @@ function buildEntities(): Entity[] {
   return items;
 }
 
+// Session-only state, so the delete and restore flows can be tried in a browser.
+let editing = false;
+const deletedProjects = new Set<string>();
+let trash: TrashEntry[] = [];
+let pending: { planId: string; projectKey: string; name: string } | null = null;
+let planSerial = 0;
+
 export function sampleInventory(): Inventory {
-  const entities = buildEntities();
+  const entities = buildEntities().filter((item) => !(item.project && deletedProjects.has(item.project)));
   const kinds: Kind[] = ["project", "session", "memory", "skill", "command", "agent", "hook", "mcp-server", "plugin", "setting"];
   return {
     providers: [
@@ -199,8 +206,108 @@ export function sampleInventory(): Inventory {
     counts: kinds.map((kind) => ({ kind, count: entities.filter((item) => item.kind === kind).length })),
     scannedAtMs: NOW,
     durationMs: 1284,
-    readOnly: true,
+    readOnly: !editing,
   };
+}
+
+export function sampleSetEditing(enabled: boolean): boolean {
+  editing = enabled;
+  return enabled;
+}
+
+export function samplePlanDelete(id: string): PendingPlan {
+  const project = buildEntities().find((item) => item.id === id);
+  if (!project || project.kind !== "project" || !project.project) {
+    throw new Error("Only projects can be deleted in this version. Other kinds arrive in v0.2.");
+  }
+  if (project.name === "storefront") {
+    throw new Error("A Claude Code session is open in this project (process 4242). Close it, rescan, and try again.");
+  }
+  const path = project.source.path;
+  const shared = project.name === "billing-api";
+  planSerial += 1;
+  pending = { planId: `plan-${planSerial}`, projectKey: project.project, name: project.name };
+  return {
+    planId: pending.planId,
+    plan: {
+      summary: `Delete Claude Code's records of ${project.name}`,
+      steps: [
+        `Keep a copy of ${String(project.attrs.sessions)} session(s) and their notes (37.0 MB) in agentropy's trash for 30 days.`,
+        "Ask Claude Code to remove its records of this project: sessions, notes, prompt history and the entry in its project list.",
+        `Your project folder (${path}) and the files in it are not touched.`,
+      ],
+      ops: [
+        { op: "backup", path: `${HOME}\\.claude\\projects\\C--work-${project.name}` },
+        { op: "run-tool", program: "claude", args: ["purge", path, "--yes"] },
+      ],
+      warnings: [
+        ...(shared
+          ? [
+              "This transcript folder is shared with another project: C:\\work\\billing\\api. Claude Code removes the whole folder, so 2 session(s) of that project are removed too. They are included in the trash copy.",
+              "MCP servers set up only for this project are removed and are not kept in the trash: postgres, legacy-db.",
+            ]
+          : []),
+        "The prompt history and the project-list entry cannot be restored from the trash.",
+      ],
+      toolPreview: [
+        `Purge plan for ${path}:`,
+        "",
+        `  dir:    ${HOME}\\.claude\\projects\\C--work-${project.name}`,
+        "           project transcripts (.jsonl) and memory/",
+        `  config: projects["${path.replace(/\\/g, "/")}"]`,
+        "           project entry in ~/.claude.json (trust, history, MCP servers)",
+        "",
+        "Dry run: 2 item(s) would be deleted.",
+      ].join("\n"),
+      reversible: true,
+      confirmWord: shared ? project.name : null,
+    },
+  };
+}
+
+export function sampleApplyPlan(planId: string): Receipt {
+  if (!pending || pending.planId !== planId) {
+    throw new Error("This plan is out of date. Start the action again.");
+  }
+  const { projectKey, name } = pending;
+  pending = null;
+  deletedProjects.add(projectKey);
+  const createdMs = Date.now();
+  const id = `${createdMs}-sample${trash.length}`;
+  trash = [
+    {
+      id,
+      summary: `Delete Claude Code's records of ${name}`,
+      provider: "claude",
+      createdMs,
+      expiresMs: createdMs + 30 * DAY,
+      bytes: 38_797_312,
+      files: 14,
+      items: [{ original: `${HOME}\\.claude\\projects\\C--work-${name}`, stored: `items/0/C--work-${name}`, bytes: 38_797_312, files: 14 }],
+      completed: true,
+    },
+    ...trash,
+  ];
+  return { trashId: id, keptBytes: 38_797_312, keptFiles: 14, toolOutput: `Purged 2 items for C:\\work\\${name}.` };
+}
+
+export function sampleListTrash(): TrashEntry[] {
+  return trash;
+}
+
+export function sampleRestoreTrash(id: string): RestoreReport {
+  const entry = trash.find((item) => item.id === id);
+  if (!entry) {
+    throw new Error("this trash entry does not exist any more");
+  }
+  trash = trash.filter((item) => item.id !== id);
+  const name = entry.summary.split(" ").pop() ?? "";
+  deletedProjects.delete(`c:/work/${name}`);
+  return { restored: entry.items.map((item) => item.original), skipped: [] };
+}
+
+export function sampleDeleteTrash(id: string): void {
+  trash = trash.filter((item) => item.id !== id);
 }
 
 export function sampleBody(id: string): Body {

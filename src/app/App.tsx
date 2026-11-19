@@ -1,19 +1,54 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { MenuItem } from "../components/ui/ContextMenu";
+import { ActionButton } from "../components/ui/Dialog";
 import { Panel } from "../components/ui/Panel";
 import { PromptHeader } from "../components/ui/PromptHeader";
-import { type ScanState, StatusLine } from "../components/ui/StatusLine";
+import { BASE_HINTS, type KeyHint, type ScanState, StatusLine } from "../components/ui/StatusLine";
 import { ThemeSwitch } from "../components/ui/ThemeSwitch";
+import { ConfirmDialog } from "../features/changes/ConfirmDialog";
+import { DeleteDialog } from "../features/changes/DeleteDialog";
 import { DetailPane } from "../features/inventory/DetailPane";
 import { EntityTable } from "../features/inventory/EntityTable";
 import { Overview } from "../features/overview/Overview";
-import { errorText, type Inventory, scan } from "../lib/api";
-import { KIND_LABEL } from "../lib/format";
+import { TrashView } from "../features/trash/TrashView";
+import {
+  deleteTrash,
+  type Entity,
+  errorText,
+  type Inventory,
+  listTrash,
+  type Receipt,
+  restoreTrash,
+  scan,
+  setEditing as setCoreEditing,
+  type TrashEntry,
+} from "../lib/api";
+import { formatBytes, KIND_LABEL } from "../lib/format";
 import { applyCrt, applyTheme, loadCrt, loadTheme, saveCrt, saveTheme, type ThemeName } from "../theme/tokens";
 import { Sidebar, type View } from "./Sidebar";
 
 function isTyping(target: EventTarget | null): boolean {
   return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement;
 }
+
+/** A short message about the last action, shown above the content. */
+interface Notice {
+  tone: "ok" | "warn" | "error";
+  text: string;
+  /** Offer a jump to the trash. */
+  trash?: boolean;
+}
+
+type Prompt =
+  | { type: "enable-editing"; then?: Entity }
+  | { type: "delete"; entity: Entity }
+  | { type: "delete-forever"; entry: TrashEntry };
+
+const NOTICE_MARK: Record<Notice["tone"], { mark: string; colour: string }> = {
+  ok: { mark: "[OK]", colour: "text-fg" },
+  warn: { mark: "[WARN]", colour: "text-accent" },
+  error: { mark: "[ERR]", colour: "text-danger" },
+};
 
 export default function App() {
   const [inventory, setInventory] = useState<Inventory | null>(null);
@@ -23,34 +58,54 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemeName>(loadTheme);
   const [crt, setCrt] = useState<boolean>(loadCrt);
+  const [editing, setEditing] = useState(false);
+  const [trash, setTrash] = useState<TrashEntry[]>([]);
+  const [prompt, setPrompt] = useState<Prompt | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
   const filterRef = useRef<HTMLInputElement>(null);
-  const scanInFlight = useRef(false);
+  const scanInFlight = useRef<Promise<Inventory | null> | null>(null);
 
-  const rescan = useCallback(async () => {
+  /** Scan, or join the scan already running. Resolves to the new inventory. */
+  const rescan = useCallback((): Promise<Inventory | null> => {
     if (scanInFlight.current) {
-      return;
+      return scanInFlight.current;
     }
-    scanInFlight.current = true;
     setScanState({ phase: "scanning" });
-    try {
-      const result = await scan();
-      setInventory(result);
-      setScanState({
-        phase: "done",
-        items: result.entities.length,
-        bytes: result.disk.reduce((sum, entry) => sum + entry.bytes, 0),
-        ms: result.durationMs,
+    const running = scan()
+      .then((result) => {
+        setInventory(result);
+        setEditing(!result.readOnly);
+        setScanState({
+          phase: "done",
+          items: result.entities.length,
+          bytes: result.disk.reduce((sum, entry) => sum + entry.bytes, 0),
+          ms: result.durationMs,
+        });
+        return result;
+      })
+      .catch((error: unknown) => {
+        setScanState({ phase: "error", message: errorText(error) });
+        return null;
+      })
+      .finally(() => {
+        scanInFlight.current = null;
       });
-    } catch (error) {
-      setScanState({ phase: "error", message: errorText(error) });
-    } finally {
-      scanInFlight.current = false;
+    scanInFlight.current = running;
+    return running;
+  }, []);
+
+  const refreshTrash = useCallback(async () => {
+    try {
+      setTrash(await listTrash());
+    } catch {
+      // The trash list is a convenience; a failure here must not block the app.
     }
   }, []);
 
   useEffect(() => {
     void rescan();
-  }, [rescan]);
+    void refreshTrash();
+  }, [rescan, refreshTrash]);
 
   useEffect(() => {
     applyTheme(theme);
@@ -70,10 +125,15 @@ export default function App() {
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
+      // An open dialog owns the keyboard.
+      if (document.querySelector("dialog[open]")) {
+        return;
+      }
       if (event.key === "F5") {
         // The webview would otherwise reload the page.
         event.preventDefault();
         void rescan();
+        void refreshTrash();
       } else if (event.key === "/" && !isTyping(event.target) && filterRef.current) {
         event.preventDefault();
         filterRef.current.focus();
@@ -88,7 +148,81 @@ export default function App() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [rescan, filter]);
+  }, [rescan, refreshTrash, filter]);
+
+  // ---- editing switch -------------------------------------------------------
+
+  async function switchEditing(enabled: boolean) {
+    setEditing(await setCoreEditing(enabled));
+  }
+
+  function toggleEditing() {
+    if (editing) {
+      void switchEditing(false);
+      setNotice({ tone: "ok", text: "EDITING IS OFF. AGENTROPY CANNOT CHANGE ANYTHING." });
+    } else {
+      setPrompt({ type: "enable-editing" });
+    }
+  }
+
+  // ---- delete a project's records -----------------------------------------------
+
+  function requestDelete(entity: Entity) {
+    setPrompt(editing ? { type: "delete", entity } : { type: "enable-editing", then: entity });
+  }
+
+  async function afterDelete(entity: Entity, receipt: Receipt) {
+    setPrompt(null);
+    setSelectedId(null);
+    const [result] = await Promise.all([rescan(), refreshTrash()]);
+    const kept =
+      receipt.trashId === null
+        ? "THERE WAS NOTHING TO KEEP A COPY OF."
+        : `A COPY (${formatBytes(receipt.keptBytes)}) IS IN THE TRASH FOR 30 DAYS.`;
+    if (result?.entities.some((item) => item.id === entity.id)) {
+      // Claude Code can write the entry back from a session that is still open.
+      setNotice({
+        tone: "warn",
+        text: `CLAUDE CODE REMOVED ITS RECORDS OF "${entity.name}", BUT IT IS STILL LISTED. A RUNNING CLAUDE CODE SESSION MAY HAVE WRITTEN IT BACK. ${kept}`,
+        trash: receipt.trashId !== null,
+      });
+    } else {
+      setNotice({
+        tone: "ok",
+        text: `REMOVED CLAUDE CODE'S RECORDS OF "${entity.name}". ${kept}`,
+        trash: receipt.trashId !== null,
+      });
+    }
+  }
+
+  // ---- trash ---------------------------------------------------------------------
+
+  async function restore(entry: TrashEntry) {
+    if (!editing) {
+      setPrompt({ type: "enable-editing" });
+      return;
+    }
+    try {
+      const report = await restoreTrash(entry.id);
+      await Promise.all([rescan(), refreshTrash()]);
+      if (report.skipped.length === 0) {
+        setNotice({ tone: "ok", text: `RESTORED ${report.restored.length} ITEM(S). THEY ARE BACK WHERE THEY WERE.` });
+      } else {
+        setNotice({
+          tone: "warn",
+          text: `RESTORED ${report.restored.length} ITEM(S). ${report.skipped.length} STAYED IN THE TRASH: ${report.skipped[0].reason.toUpperCase()} (${report.skipped[0].path}).`,
+        });
+      }
+    } catch (error) {
+      setNotice({ tone: "error", text: errorText(error) });
+    }
+  }
+
+  function requestDeleteForever(entry: TrashEntry) {
+    setPrompt(editing ? { type: "delete-forever", entry } : { type: "enable-editing" });
+  }
+
+  // ---- derived state ----------------------------------------------------------------
 
   const projectNames = useMemo(() => {
     const names = new Map<string, string>();
@@ -105,12 +239,33 @@ export default function App() {
     [inventory, view],
   );
   const selected = kindEntities.find((entity) => entity.id === selectedId) ?? null;
+  const viewingProjects = view.type === "kind" && view.kind === "project";
+
+  const rowActions = useCallback(
+    (entity: Entity): MenuItem[] =>
+      entity.kind === "project"
+        ? [
+            {
+              label: "DELETE RECORDS…",
+              hint: editing ? "DEL" : "ASKS TO SWITCH EDITING ON",
+              tone: "danger",
+              onSelect: () => requestDelete(entity),
+            },
+          ]
+        : [],
+    // `requestDelete` only reads `editing`, which is listed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [editing],
+  );
 
   const tools = inventory?.providers.map((report) => report.info.id).join(",") || "all";
   const command =
     view.type === "overview"
       ? `AGENTROPY.SCAN --tool=${tools} --view=overview`
-      : `AGENTROPY.LIST --tool=${tools} --kind=${view.kind}${filter.trim() ? ` --filter="${filter.trim()}"` : ""}`;
+      : view.type === "trash"
+        ? "AGENTROPY.TRASH --list"
+        : `AGENTROPY.LIST --tool=${tools} --kind=${view.kind}${filter.trim() ? ` --filter="${filter.trim()}"` : ""}`;
+  const hints: KeyHint[] = viewingProjects ? [...BASE_HINTS, ["DEL", "DELETE"]] : BASE_HINTS;
 
   return (
     <div className="flex h-full flex-col bg-bg text-fg">
@@ -120,13 +275,29 @@ export default function App() {
       >
         Skip to content
       </a>
-      <PromptHeader command={command} readOnly={inventory?.readOnly ?? true}>
+      <PromptHeader command={command} editing={editing} onToggleEditing={toggleEditing}>
         <ThemeSwitch theme={theme} onTheme={setTheme} crt={crt} onCrt={setCrt} />
       </PromptHeader>
 
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-        <Sidebar inventory={inventory} view={view} onView={openView} />
+        <Sidebar inventory={inventory} trashCount={trash.length} view={view} onView={openView} />
         <main id="main" tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
+          {notice && (
+            <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-line px-3 py-1.5 text-sm">
+              <p role="status" className="min-w-0 flex-1">
+                <span className={NOTICE_MARK[notice.tone].colour}>{NOTICE_MARK[notice.tone].mark}</span> {notice.text}
+              </p>
+              {notice.trash && view.type !== "trash" && (
+                <button type="button" className="shrink-0 px-1 hover:bg-raised" onClick={() => openView({ type: "trash" })}>
+                  [OPEN TRASH]
+                </button>
+              )}
+              <button type="button" className="shrink-0 px-1 hover:bg-raised" onClick={() => setNotice(null)}>
+                [DISMISS]
+              </button>
+            </div>
+          )}
+
           {inventory === null ? (
             <div className="p-3">
               <Panel title="Scan">
@@ -145,6 +316,8 @@ export default function App() {
             </div>
           ) : view.type === "overview" ? (
             <Overview inventory={inventory} onOpenKind={(kind) => openView({ type: "kind", kind })} />
+          ) : view.type === "trash" ? (
+            <TrashView entries={trash} onRestore={(entry) => void restore(entry)} onDeleteForever={requestDeleteForever} />
           ) : (
             <div className="flex min-h-0 flex-1 flex-col gap-3 p-3 xl:flex-row">
               <Panel title={KIND_LABEL[view.kind]} className="min-h-0 flex-[3]">
@@ -157,19 +330,77 @@ export default function App() {
                   onFilter={setFilter}
                   filterRef={filterRef}
                   projectNames={projectNames}
+                  rowActions={rowActions}
+                  onDeleteKey={viewingProjects ? requestDelete : undefined}
                 />
               </Panel>
               <DetailPane
                 entity={selected}
                 projectName={selected?.project ? (projectNames.get(selected.project) ?? null) : null}
                 className="min-h-0 flex-[2] xl:max-w-[34rem]"
+                actions={
+                  selected?.kind === "project" ? (
+                    <>
+                      <ActionButton tone="danger" onClick={() => requestDelete(selected)}>
+                        DELETE RECORDS…
+                      </ActionButton>
+                      <span className="font-sans text-xs text-dim">
+                        Removes what Claude Code keeps about this project. Your project folder is not touched.
+                      </span>
+                    </>
+                  ) : undefined
+                }
               />
             </div>
           )}
         </main>
       </div>
 
-      <StatusLine state={scanState} />
+      <StatusLine state={scanState} hints={hints} />
+
+      {prompt?.type === "enable-editing" && (
+        <ConfirmDialog
+          title="Switch editing on"
+          confirmLabel="SWITCH EDITING ON"
+          onClose={() => setPrompt(null)}
+          onConfirm={async () => {
+            await switchEditing(true);
+            setPrompt(prompt.then ? { type: "delete", entity: prompt.then } : null);
+          }}
+        >
+          <p>agentropy is read-only. With editing on, it can:</p>
+          <ul className="list-disc pl-6">
+            <li>delete what Claude Code keeps about a project, after keeping a copy in its trash;</li>
+            <li>restore or remove those copies.</li>
+          </ul>
+          <p>Every action still shows what it will do and asks first. Editing switches off again when you close agentropy.</p>
+        </ConfirmDialog>
+      )}
+
+      {prompt?.type === "delete" && (
+        <DeleteDialog entity={prompt.entity} onClose={() => setPrompt(null)} onDone={(entity, receipt) => void afterDelete(entity, receipt)} />
+      )}
+
+      {prompt?.type === "delete-forever" && (
+        <ConfirmDialog
+          title="Delete for good"
+          confirmLabel="DELETE FOR GOOD"
+          tone="danger"
+          confirmWord="DELETE"
+          onClose={() => setPrompt(null)}
+          onConfirm={async () => {
+            await deleteTrash(prompt.entry.id);
+            await refreshTrash();
+            setPrompt(null);
+            setNotice({ tone: "ok", text: "THE COPY WAS REMOVED FROM THE TRASH FOR GOOD." });
+          }}
+        >
+          <p>
+            This removes the kept copy of <strong>{prompt.entry.summary.replace(/^Delete /, "")}</strong> (
+            {formatBytes(prompt.entry.bytes)}). It cannot be brought back afterwards.
+          </p>
+        </ConfirmDialog>
+      )}
     </div>
   );
 }

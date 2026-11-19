@@ -32,6 +32,9 @@ pub struct Layout {
     pub desktop_dirs: Vec<PathBuf>,
     /// Other folders worth counting in disk usage: (surface, label, path).
     pub extra_disk_roots: Vec<(&'static str, &'static str, PathBuf)>,
+    /// Where the `claude` command-line tool is usually installed. The PATH is
+    /// searched as well.
+    pub cli_candidates: Vec<PathBuf>,
 }
 
 impl Layout {
@@ -136,6 +139,17 @@ impl Layout {
             (DESKTOP, "logs", desktop_logs),
         ];
 
+        // The native installer puts the tool in ~/.local/bin on every system.
+        let local_bin = host.home.join(".local").join("bin");
+        let cli_candidates = match host.os {
+            Os::Windows => vec![local_bin.join("claude.exe")],
+            Os::MacOs | Os::Linux => vec![
+                local_bin.join("claude"),
+                PathBuf::from("/usr/local/bin/claude"),
+                PathBuf::from("/opt/homebrew/bin/claude"),
+            ],
+        };
+
         Layout {
             config_dir,
             state_file,
@@ -143,6 +157,7 @@ impl Layout {
             managed_dir,
             desktop_dirs,
             extra_disk_roots,
+            cli_candidates,
         }
     }
 }

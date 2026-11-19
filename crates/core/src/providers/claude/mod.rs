@@ -1,6 +1,8 @@
 //! The Claude provider: the Claude Code CLI and the Claude desktop app.
 
 mod layout;
+mod purge;
+mod running;
 mod scan;
 mod sessions;
 
@@ -10,8 +12,8 @@ use crate::fsutil::path_string;
 use crate::host::{Host, ReadError};
 use crate::mask::mask_json;
 use crate::model::{
-    Body, Capabilities, Detection, Entity, Kind, KindCapability, Page, ProviderInfo, Scan,
-    ScanRequest, Support, SurfaceDetection, SurfaceInfo, WatchPath,
+    Body, Capabilities, Detection, Entity, Kind, KindCapability, Page, ProviderInfo,
+    RunningInstance, Scan, ScanRequest, Support, SurfaceDetection, SurfaceInfo, WatchPath,
 };
 use crate::provider::Provider;
 use crate::safety::{Change, ChangePlan, PlanError};
@@ -89,7 +91,7 @@ impl Provider for ClaudeProvider {
 
     fn capabilities(&self) -> Capabilities {
         let read_only = || Support::No {
-            reason: "agentropy is read-only in this version; editing arrives in v0.2.".to_string(),
+            reason: "Not available in this version; it arrives in v0.2.".to_string(),
         };
         let kinds = Kind::ALL
             .iter()
@@ -103,7 +105,12 @@ impl Provider for ClaudeProvider {
                 },
                 create: read_only(),
                 edit: read_only(),
-                delete: read_only(),
+                delete: match kind {
+                    // Removes Claude Code's records of the project through its
+                    // own `claude purge`, after keeping a copy in the trash.
+                    Kind::Project => Support::Yes,
+                    _ => read_only(),
+                },
             })
             .collect();
         Capabilities { kinds }
@@ -147,8 +154,17 @@ impl Provider for ClaudeProvider {
         }
     }
 
-    fn plan(&self, _host: &Host, _change: &Change) -> Result<ChangePlan, PlanError> {
-        Err(PlanError::ReadOnly)
+    fn plan(
+        &self,
+        host: &Host,
+        change: &Change,
+        entities: &[Entity],
+    ) -> Result<ChangePlan, PlanError> {
+        purge::plan(host, change, entities)
+    }
+
+    fn running(&self, host: &Host) -> Vec<RunningInstance> {
+        running::live_sessions(host, &Layout::resolve(host))
     }
 
     fn watch(&self, host: &Host) -> Vec<WatchPath> {
