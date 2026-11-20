@@ -8,11 +8,12 @@ import { ScopePicker } from "./ScopePicker";
 interface AgentModalProps {
   entities: Entity[];
   initialProject?: string | null;
+  onOpenCatalog?: () => void;
   onClose: () => void;
   onSubmit: (title: string, subject: string, change: Change) => void;
 }
 
-export function AgentModal({ entities, initialProject = null, onClose, onSubmit }: AgentModalProps) {
+export function AgentModal({ entities, initialProject = null, onOpenCatalog, onClose, onSubmit }: AgentModalProps) {
   const projects = useMemo(() => extractProjects(entities), [entities]);
   const [scope, setScope] = useState<Scope>(initialProject ? "project" : "user");
   const [project, setProject] = useState<string>(initialProject ?? projects[0]?.key ?? "");
@@ -66,6 +67,20 @@ export function AgentModal({ entities, initialProject = null, onClose, onSubmit 
   return (
     <Dialog title="New Subagent" onClose={onClose}>
       <div className="space-y-3 text-xs">
+        {onOpenCatalog && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border border-line bg-raised px-3 py-2">
+            <span className="font-sans text-xs text-dim">
+              Want to search community subagents on the web or GitHub?
+            </span>
+            <button
+              type="button"
+              onClick={onOpenCatalog}
+              className="border border-fg bg-bg px-2 py-0.5 text-xs font-semibold text-fg hover:bg-fg hover:text-bg"
+            >
+              SEARCH &amp; INSTALL AGENTS…
+            </button>
+          </div>
+        )}
         <ScopePicker
           scope={scope}
           onScope={setScope}

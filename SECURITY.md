@@ -17,6 +17,7 @@ agentropy reads files that can hold sensitive material: conversation transcripts
 - **All mutations run through `safety::Executor` with Trash backups:**
   - *Creating, editing, and copying* skills, subagents, rules/`CLAUDE.md`, and Markdown items use `CreateDir`, `CopyTree`, and atomic `Write` after backing up any replaced file to Trash for 30 days. Direct Markdown edits verify `before_hash` so concurrent external edits are never clobbered.
   - *Adding, editing, and copying MCP servers* preserves existing secret `env` and `headers` values inside the Rust core (`SecretFieldOp::Keep`) without ever exposing secrets to the UI, and `ChangePlan::redacted()` masks any secret-bearing arguments or JSON before returning a plan preview to the UI.
+  - *Adding, copying, and removing Hooks* merges or removes only the targeted `/hooks/<Event>` handler inside `settings.json` / `settings.local.json`, checks `before_hash`, and backs up the previous settings file to 30-day Trash.
   - *Deleting a session, skill, subagent, or memory/rule file* moves its files into agentropy's 30-day trash.
   - *Deleting a project's records or removing an MCP server* keeps a verified copy/definition in Trash first, then invokes Claude Code's own `claude purge` or `claude mcp remove`.
 - **Every plan previews what will happen** (and direct Markdown saves create a 30-day Trash backup + `before_hash` check).
@@ -24,13 +25,13 @@ agentropy reads files that can hold sensitive material: conversation transcripts
 - **Refusals.** A session that is registered as open, or whose transcript was written to in the last two minutes, cannot be deleted. A project with an open session cannot be deleted. When a project's transcript folder is shared with another project, the user must type the project name. Plugin, managed, built-in, synced, symlinked, and `AGENTS.md` files are refused for edits/deletes.
 - **A failed move or copy is rolled back.** If any step in `TrashWriter` / `CopyTree` fails, the writer aborts and restores moved files.
 - **Copies expire after 30 days.**
-- **The UI cannot choose arbitrary paths.** Plans are derived in `agentropy-core` from scanned entity IDs and validated slugs/project keys, and each `PendingPlan` can be applied at most once.
+- **The UI cannot choose arbitrary paths.** Plans are derived in `agentropy-core` from scanned entity IDs and validated slugs/project keys, each `PendingPlan` can be applied at most once, and `reveal_in_explorer` / `open_disk_folder` only open paths belonging to entities or disk entries recorded in `last_scan`.
 - **Restoring never overwrites.** An item whose original path is occupied stays in the trash.
 
 **Always**
 
-- **No network.** The desktop shell registers no HTTP, shell or file-system plugins.
-- **A strict content security policy** limits the UI to its own bundled scripts, styles and fonts.
+- **Locked-down network & browser boundary.** The desktop shell registers no HTTP, shell or file-system Tauri plugins, and scanning/viewing make zero network calls. Only when the user explicitly searches or previews remote items in the Search & Install modal does `Host::http_get` perform unauthenticated HTTPS `GET` requests strictly allowlisted to `https://skills.sh/api/search`, `https://www.aitmpl.com/api/v1/catalog/`, `https://www.aitmpl.com/component-content/`, `https://api.github.com/`, and `https://raw.githubusercontent.com/` (8s timeout, bounded response size, no credentials sent, and previewed before any disk plan is created). Clicking `[OPEN ↗]` validates the URL against allowlisted `https://` catalog origins and launches the OS browser directly without invoking a command shell. Companion skill files (`references/`, `scripts/`, etc.) are validated against path traversal (`..`), hidden `.git`/`.env` paths, and credential deny lists before planning.
+- **A strict content security policy** limits the UI WebView to its own bundled scripts, styles and fonts (`connect-src` has no external origins).
 
 These properties are covered by tests in `crates/core` (see `tests/claude_fixture.rs`, `tests/claude_delete.rs`, `tests/claude_v2.rs`, `src/mask.rs`, `src/host.rs`).
 

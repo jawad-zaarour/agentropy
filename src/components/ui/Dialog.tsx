@@ -32,6 +32,7 @@ function returnFocus() {
 interface DialogProps {
   title: string;
   onClose: () => void;
+  wide?: boolean;
   children: ReactNode;
 }
 
@@ -39,7 +40,7 @@ interface DialogProps {
  * A modal dialog built on the native `<dialog>` element, which gives focus
  * trapping and Escape to close. Focus returns to where it was before.
  */
-export function Dialog({ title, onClose, children }: DialogProps) {
+export function Dialog({ title, onClose, wide = false, children }: DialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
 
@@ -65,9 +66,9 @@ export function Dialog({ title, onClose, children }: DialogProps) {
       }}
       // `open:flex`, not `flex`: a closed dialog must stay hidden, or its
       // buttons could take focus before it opens.
-      className="m-auto max-h-[calc(100vh-2rem)] w-[min(46rem,calc(100vw-2rem))] flex-col border border-line bg-bg p-0 text-fg backdrop:bg-black/70 open:flex"
+      className={`m-auto max-h-[calc(100vh-2rem)] ${wide ? "w-[min(68rem,calc(100vw-2rem))]" : "w-[min(46rem,calc(100vw-2rem))]"} flex-col border border-line bg-bg p-0 text-fg backdrop:bg-black/70 open:flex`}
     >
-      <header className="flex shrink-0 items-center gap-2 border-b border-line px-2 py-0.5 text-dim">
+      <header className="flex shrink-0 items-center gap-2 border-b border-line px-2 py-1 text-dim">
         <span aria-hidden="true">┌─</span>
         <h2 id={titleId} className="shrink-0 text-xs font-semibold tracking-widest text-fg uppercase">
           {title}
@@ -75,7 +76,15 @@ export function Dialog({ title, onClose, children }: DialogProps) {
         <span aria-hidden="true" className="min-w-0 flex-1 overflow-hidden whitespace-nowrap">
           {RULE}
         </span>
-        <span aria-hidden="true">─┐</span>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close dialog"
+          title="Close (Esc)"
+          className="shrink-0 border border-line bg-raised px-2 py-0.5 text-xs font-semibold text-fg hover:bg-fg hover:text-bg"
+        >
+          ✕ CLOSE
+        </button>
       </header>
       <div className="min-h-0 flex-1 overflow-auto p-4">{children}</div>
     </dialog>

@@ -11,3 +11,4 @@ serde_json.workspace = true
 thiserror.workspace = true
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 ts-rs = "12"
+ureq = "3"

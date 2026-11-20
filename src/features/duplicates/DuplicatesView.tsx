@@ -7,6 +7,7 @@ import {
   diffSkills,
   type DuplicateSkillGroup,
   errorText,
+  revealInExplorer,
   type SkillDiff,
 } from "../../lib/api";
 import { formatBytes, formatCount } from "../../lib/format";
@@ -205,6 +206,15 @@ export function DuplicatesView({ groups, loading, onRefresh, onPromote }: Duplic
                             {member.sourcePath}
                           </span>
                           <span className="text-dim">{formatBytes(member.sizeBytes)}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              revealInExplorer(member.entityId).catch((err: unknown) => setDiffError(errorText(err)));
+                            }}
+                            className="border border-line bg-bg px-1.5 py-0 text-[11px] text-fg hover:bg-fg hover:text-bg"
+                          >
+                            OPEN IN EXPLORER
+                          </button>
                         </li>
                       );
                     })}
@@ -251,7 +261,16 @@ export function DuplicatesView({ groups, loading, onRefresh, onPromote }: Duplic
                           <span className="text-fg">
                             {m.scope === "user" ? "GLOBAL" : (m.projectName ?? "Project")}
                           </span>
-                          <span className="truncate">{m.sourcePath}</span>
+                          <span className="min-w-0 flex-1 truncate">{m.sourcePath}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              revealInExplorer(m.entityId).catch((err: unknown) => setDiffError(errorText(err)));
+                            }}
+                            className="border border-line bg-raised px-1.5 py-0 text-[11px] text-fg hover:bg-fg hover:text-bg"
+                          >
+                            OPEN IN EXPLORER
+                          </button>
                         </li>
                       ))}
                     </ul>

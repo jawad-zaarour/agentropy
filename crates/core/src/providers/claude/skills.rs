@@ -6,25 +6,81 @@ use super::layout::Layout;
 use super::markdown::{is_symlink, resolve_claude_root, validate_slug};
 use crate::fsutil::{dir_content_hash, dir_stats, path_string};
 use crate::host::Host;
-use crate::model::{Entity, Kind, Scope};
+use crate::model::{Entity, Kind, Scope, SkillExtraFile};
 use crate::safety::{ChangePlan, FileOp, PlanError, TRASH_DAYS};
+
+pub(super) struct SkillCreateRequest<'a> {
+    pub scope: Scope,
+    pub project: Option<&'a str>,
+    pub slug: &'a str,
+    pub content: &'a str,
+    pub extra_files: &'a [SkillExtraFile],
+    pub overwrite: bool,
+}
+
+fn validate_companion_rel_path(raw: &str) -> Result<PathBuf, PlanError> {
+    let trimmed = raw.trim().replace('\\', "/");
+    if trimmed.is_empty() || trimmed.len() > 180 {
+        return Err(PlanError::Blocked(format!(
+            "Invalid companion file path '{raw}'."
+        )));
+    }
+    if trimmed.starts_with('/') || trimmed.contains(':') || trimmed.eq_ignore_ascii_case("skill.md")
+    {
+        return Err(PlanError::Blocked(format!(
+            "Companion file path '{raw}' is not allowed."
+        )));
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments.len() > 6 {
+        return Err(PlanError::Blocked(format!(
+            "Companion file path '{raw}' is nested too deeply."
+        )));
+    }
+    let mut rel = PathBuf::new();
+    for seg in &segments {
+        if seg.is_empty()
+            || *seg == "."
+            || *seg == ".."
+            || seg.starts_with(".git")
+            || seg.starts_with(".env")
+            || seg.chars().any(|c| c.is_control())
+        {
+            return Err(PlanError::Blocked(format!(
+                "Unsafe segment '{seg}' in companion file path '{raw}'."
+            )));
+        }
+        rel.push(seg);
+    }
+    Ok(rel)
+}
 
 pub(super) fn plan_create(
     host: &Host,
     entities: &[Entity],
-    scope: Scope,
-    project: Option<&str>,
-    slug: &str,
-    content: &str,
-    overwrite: bool,
+    req: SkillCreateRequest<'_>,
 ) -> Result<ChangePlan, PlanError> {
-    let slug = validate_slug(slug, "Skill")?;
-    let (claude_dir, _) = resolve_claude_root(host, scope, project, entities)?;
+    let slug = validate_slug(req.slug, "Skill")?;
+    let (claude_dir, _) = resolve_claude_root(host, req.scope, req.project, entities)?;
     let skill_dir = claude_dir.join("skills").join(&slug);
     let skill_file = skill_dir.join("SKILL.md");
 
+    let mut validated_extras: Vec<(PathBuf, &str, &str)> =
+        Vec::with_capacity(req.extra_files.len());
+    for extra in req.extra_files {
+        let rel = validate_companion_rel_path(&extra.relative_path)?;
+        let full = skill_dir.join(&rel);
+        if host.is_denied(&full) {
+            return Err(PlanError::Blocked(format!(
+                "Refusing to install credential-like companion file '{}'.",
+                extra.relative_path
+            )));
+        }
+        validated_extras.push((full, &extra.relative_path, &extra.content));
+    }
+
     let exists = skill_file.exists() || skill_dir.exists();
-    if exists && !overwrite {
+    if exists && !req.overwrite {
         return Err(PlanError::Blocked(format!(
             "Skill '{slug}' already exists at {}. Choose another name or enable overwrite.",
             path_string(&skill_dir)
@@ -36,16 +92,13 @@ pub(super) fn plan_create(
     let mut warnings = Vec::new();
 
     if exists {
-        let target_str = path_string(&skill_file);
-        if skill_file.is_file() {
-            ops.push(FileOp::Backup {
-                path: target_str.clone(),
-            });
-            steps.push(format!(
-                "Back up existing {} to agentropy's trash for {TRASH_DAYS} days.",
-                target_str
-            ));
-        }
+        let dir_str = path_string(&skill_dir);
+        ops.push(FileOp::Backup {
+            path: dir_str.clone(),
+        });
+        steps.push(format!(
+            "Back up existing skill folder {dir_str} to agentropy's trash for {TRASH_DAYS} days."
+        ));
     } else {
         ops.push(FileOp::CreateDir {
             path: path_string(&skill_dir),
@@ -57,11 +110,38 @@ pub(super) fn plan_create(
     ops.push(FileOp::Write {
         path: file_str.clone(),
         before_hash: None,
-        after: content.to_string(),
+        after: req.content.to_string(),
     });
     steps.push(format!("Write skill instructions to {file_str}."));
 
-    if scope == Scope::Project {
+    if !validated_extras.is_empty() {
+        for (full_path, _, text) in &validated_extras {
+            ops.push(FileOp::Write {
+                path: path_string(full_path),
+                before_hash: None,
+                after: (*text).to_string(),
+            });
+        }
+        let sample_names: Vec<&str> = validated_extras
+            .iter()
+            .take(4)
+            .map(|(_, rel, _)| *rel)
+            .collect();
+        let suffix = if validated_extras.len() > 4 {
+            format!(", +{} more", validated_extras.len() - 4)
+        } else {
+            String::new()
+        };
+        steps.push(format!(
+            "Write {} companion file(s) ({}{}) inside {}.",
+            validated_extras.len(),
+            sample_names.join(", "),
+            suffix,
+            path_string(&skill_dir)
+        ));
+    }
+
+    if req.scope == Scope::Project {
         warnings.push(
             "This skill lives inside the project's .claude/skills/ folder. Commit it to share with your team."
                 .to_string(),

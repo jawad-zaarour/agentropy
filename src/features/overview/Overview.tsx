@@ -2,7 +2,7 @@ import { useState } from "react";
 import { ActionButton } from "../../components/ui/Dialog";
 import { Panel } from "../../components/ui/Panel";
 import { LevelTag } from "../../components/ui/Tag";
-import type { Inventory, Kind } from "../../lib/api";
+import { type Inventory, type Kind, openDiskFolder } from "../../lib/api";
 import { formatBytes, formatCount, KIND_LABEL, KIND_ORDER, padCount, surfaceLabel } from "../../lib/format";
 
 const BAR_WIDTH = 24;
@@ -13,9 +13,11 @@ interface OverviewProps {
   duplicateCount: number;
   onOpenKind: (kind: Kind) => void;
   onOpenDuplicates: () => void;
+  onOpenCatalog: () => void;
   onCreateSkill: () => void;
   onCreateMcp: () => void;
   onCreateAgent: () => void;
+  onCreateHook: () => void;
   onCreateRule: () => void;
 }
 
@@ -52,9 +54,11 @@ export function Overview({
   duplicateCount,
   onOpenKind,
   onOpenDuplicates,
+  onOpenCatalog,
   onCreateSkill,
   onCreateMcp,
   onCreateAgent,
+  onCreateHook,
   onCreateRule,
 }: OverviewProps) {
   const [showAllDisk, setShowAllDisk] = useState(false);
@@ -73,9 +77,11 @@ export function Overview({
     <div className="grid min-h-0 flex-1 auto-rows-min gap-3 overflow-auto p-3 xl:grid-cols-2">
       <Panel title="Quick Actions" className="xl:col-span-2">
         <div className="flex flex-wrap items-center gap-2 p-3">
+          <ActionButton onClick={onOpenCatalog}>SEARCH &amp; INSTALL (WEB / GITHUB)</ActionButton>
           <ActionButton onClick={onCreateSkill}>+ NEW SKILL</ActionButton>
-          <ActionButton onClick={onCreateMcp}>+ NEW MCP SERVER</ActionButton>
           <ActionButton onClick={onCreateAgent}>+ NEW AGENT</ActionButton>
+          <ActionButton onClick={onCreateHook}>+ NEW HOOK</ActionButton>
+          <ActionButton onClick={onCreateMcp}>+ NEW MCP SERVER</ActionButton>
           <ActionButton onClick={onCreateRule}>+ ADD PROJECT RULE / CLAUDE.MD</ActionButton>
           <ActionButton onClick={onOpenDuplicates}>
             {duplicateCount > 0 ? `REVIEW ${duplicateCount} DUPLICATE SKILL(S)` : "CHECK DUPLICATE SKILLS"}
@@ -170,6 +176,9 @@ export function Overview({
               <th scope="col" className="hidden px-3 py-1 font-normal lg:table-cell">
                 <span className="sr-only">Share of the largest folder</span>
               </th>
+              <th scope="col" className="px-3 py-1 text-right font-normal">
+                EXPLORER
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -186,6 +195,18 @@ export function Overview({
                 <td className="hidden px-3 py-0.5 lg:table-cell">
                   <Bar share={largest > 0 ? entry.bytes / largest : 0} />
                 </td>
+                <td className="px-3 py-0.5 text-right whitespace-nowrap">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void openDiskFolder(entry.path).catch(() => {});
+                    }}
+                    title={`Open ${entry.path} in Explorer`}
+                    className="border border-line px-1.5 py-0 text-[11px] text-dim hover:bg-bg hover:text-fg"
+                  >
+                    OPEN
+                  </button>
+                </td>
               </tr>
             ))}
           </tbody>
@@ -198,6 +219,7 @@ export function Overview({
                 <td className="px-3 py-1 text-right whitespace-nowrap">{formatBytes(total.bytes)}</td>
                 <td className="hidden sm:table-cell" />
                 <td className="hidden lg:table-cell" />
+                <td />
               </tr>
             ))}
           </tfoot>

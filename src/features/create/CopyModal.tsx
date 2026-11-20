@@ -27,6 +27,7 @@ export function CopyModal({ entity, entities, onClose, onSubmit }: CopyModalProp
   const [overwrite, setOverwrite] = useState(false);
 
   const isMcp = entity.kind === "mcp-server";
+  const isHook = entity.kind === "hook";
   const canSubmit = scope === "user" || project !== "";
 
   function handleSubmit() {
@@ -38,7 +39,7 @@ export function CopyModal({ entity, entities, onClose, onSubmit }: CopyModalProp
       entityId: entity.id,
       targetScope: scope,
       targetProject: scope === "user" ? null : project,
-      newName: newName.trim() ? newName.trim() : null,
+      newName: !isHook && newName.trim() ? newName.trim() : null,
       overwrite,
     });
   }
@@ -58,7 +59,7 @@ export function CopyModal({ entity, entities, onClose, onSubmit }: CopyModalProp
           project={project}
           onProject={setProject}
           projects={projects}
-          allowProjectLocal={isMcp}
+          allowProjectLocal={isMcp || isHook}
           labels={
             isMcp
               ? {
@@ -66,25 +67,37 @@ export function CopyModal({ entity, entities, onClose, onSubmit }: CopyModalProp
                   project: "TARGET PROJECT (SHARED .mcp.json)",
                   projectLocal: "TARGET PROJECT (LOCAL PRIVATE)",
                 }
-              : undefined
+              : isHook
+                ? {
+                    user: "ALL PROJECTS (~/.claude/settings.json)",
+                    project: "PROJECT SHARED (.claude/settings.json)",
+                    projectLocal: "PROJECT LOCAL (.claude/settings.local.json)",
+                  }
+                : undefined
           }
         />
 
-        <label className="block">
-          <span className="mb-1 block text-dim">NEW NAME AT DESTINATION (OPTIONAL — LEAVE BLANK TO KEEP "{entity.name}")</span>
-          <input
-            value={newName}
-            onChange={(e) => setNewName(e.target.value)}
-            placeholder={entity.name}
-            spellCheck={false}
-            className="w-full border border-line bg-raised px-2 py-1 text-sm text-fg"
-          />
-        </label>
+        {!isHook && (
+          <>
+            <label className="block">
+              <span className="mb-1 block text-dim">
+                NEW NAME AT DESTINATION (OPTIONAL — LEAVE BLANK TO KEEP "{entity.name}")
+              </span>
+              <input
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder={entity.name}
+                spellCheck={false}
+                className="w-full border border-line bg-raised px-2 py-1 text-sm text-fg"
+              />
+            </label>
 
-        <label className="flex cursor-pointer items-center gap-2">
-          <input type="checkbox" checked={overwrite} onChange={(e) => setOverwrite(e.target.checked)} />
-          <span>Overwrite if an item with that name already exists at destination (backs up to Trash)</span>
-        </label>
+            <label className="flex cursor-pointer items-center gap-2">
+              <input type="checkbox" checked={overwrite} onChange={(e) => setOverwrite(e.target.checked)} />
+              <span>Overwrite if an item with that name already exists at destination (backs up to Trash)</span>
+            </label>
+          </>
+        )}
 
         <div className="flex justify-end gap-3 pt-2">
           <ActionButton onClick={onClose}>CANCEL</ActionButton>

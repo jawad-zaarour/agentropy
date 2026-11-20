@@ -14,8 +14,8 @@ use agentropy_core::safety::{
     Change, Executor, McpServerInput, PlanError, RuleTarget, SafetyError, SecretFieldOp, Trash,
 };
 use agentropy_core::{
-    CommandOutput, DuplicateKind, Entity, Host, Inventory, Kind, McpTransport, Os, Page, Provider,
-    Registry, ScanRequest, Scope, scan_all,
+    CommandOutput, DuplicateKind, Entity, HookHandlerType, HookInput, Host, Inventory, Kind,
+    McpTransport, Os, Page, Provider, Registry, ScanRequest, Scope, SkillExtraFile, scan_all,
 };
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -260,7 +260,7 @@ fn create_edit_and_conflict_check_for_skills() {
     let inventory = sandbox.scan(&host);
     let app_key = project_key_of(&inventory, "app");
 
-    // Create a global skill
+    // Create a global skill WITH companion reference files (`references/rest-api.md`)
     let plan = ClaudeProvider
         .plan(
             &host,
@@ -269,6 +269,10 @@ fn create_edit_and_conflict_check_for_skills() {
                 project: None,
                 slug: "my-global-skill".into(),
                 content: "---\nname: my-global-skill\ndescription: Global helper\n---\n# Steps\n1. Check\n".into(),
+                extra_files: vec![SkillExtraFile {
+                    relative_path: "references/rest-api.md".into(),
+                    content: "# REST API Reference\nUse ProblemDetail.".into(),
+                }],
                 overwrite: false,
             },
             &inventory.entities,
@@ -276,6 +280,30 @@ fn create_edit_and_conflict_check_for_skills() {
         .unwrap();
     let owned = ClaudeProvider.owned_paths(&host, &inventory.entities);
     executor.apply(&host, "claude", &plan, &owned).unwrap();
+    assert!(
+        sandbox
+            .root
+            .join("home/.claude/skills/my-global-skill/references/rest-api.md")
+            .is_file()
+    );
+
+    // Unsafe traversal companion path (`../outside.md`) must be refused at plan time!
+    let bad = ClaudeProvider.plan(
+        &host,
+        &Change::CreateSkill {
+            scope: Scope::User,
+            project: None,
+            slug: "bad-skill".into(),
+            content: "# Bad\n".into(),
+            extra_files: vec![SkillExtraFile {
+                relative_path: "../outside.md".into(),
+                content: "nope".into(),
+            }],
+            overwrite: false,
+        },
+        &inventory.entities,
+    );
+    assert!(matches!(bad, Err(PlanError::Blocked(_))));
 
     // Create a project-specific skill
     let plan = ClaudeProvider
@@ -287,6 +315,7 @@ fn create_edit_and_conflict_check_for_skills() {
                 slug: "app-deploy".into(),
                 content: "---\nname: app-deploy\ndescription: Deploy app\n---\nRun deploy.\n"
                     .into(),
+                extra_files: vec![],
                 overwrite: false,
             },
             &inventory.entities,
@@ -596,6 +625,7 @@ fn duplicate_skills_detection_diff_and_promote_to_global() {
                 project: Some(app_key),
                 slug: "alpha".into(),
                 content: "---\nname: alpha\ndescription: Custom alpha\n---\nDifferent!\n".into(),
+                extra_files: vec![],
                 overwrite: false,
             },
             &inventory.entities,
@@ -728,4 +758,95 @@ fn executor_refuses_writes_and_copies_outside_owned_paths() {
         executor.apply(&host, "claude", &rogue_write, &owned),
         Err(SafetyError::OutsideOwnedFolders(_))
     ));
+}
+
+#[test]
+fn create_copy_and_delete_hooks_preserving_other_settings() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let executor = sandbox.executor();
+    let inventory = sandbox.scan(&host);
+    let beta_key = project_key_of(&inventory, "beta-app");
+    let owned = ClaudeProvider.owned_paths(&host, &inventory.entities);
+
+    // Add a PreToolUse Bash hook to user ~/.claude/settings.json
+    let create_plan = ClaudeProvider
+        .plan(
+            &host,
+            &Change::CreateHook {
+                input: HookInput {
+                    scope: Scope::User,
+                    project: None,
+                    event: "PreToolUse".into(),
+                    matcher: "Edit|Write".into(),
+                    handler_type: HookHandlerType::Command,
+                    action: "npx prettier --check .".into(),
+                    timeout: Some(25),
+                },
+            },
+            &inventory.entities,
+        )
+        .unwrap();
+    let receipt = executor
+        .apply(&host, "claude", &create_plan, &owned)
+        .unwrap();
+    assert!(receipt.trash_id.is_some());
+
+    let after_create = sandbox.scan(&host);
+    let hook = find_entity(&after_create, Kind::Hook, "PreToolUse [Edit|Write]");
+    assert_eq!(hook.scope, Scope::User);
+
+    // Copy hook to beta-app project settings
+    let copy_plan = ClaudeProvider
+        .plan(
+            &host,
+            &Change::CopyItem {
+                entity_id: hook.id.clone(),
+                target_scope: Scope::Project,
+                target_project: Some(beta_key),
+                new_name: None,
+                overwrite: false,
+            },
+            &after_create.entities,
+        )
+        .unwrap();
+    executor.apply(&host, "claude", &copy_plan, &owned).unwrap();
+    assert!(
+        sandbox
+            .root
+            .join("projects")
+            .join("beta-app")
+            .join(".claude")
+            .join("settings.json")
+            .is_file()
+    );
+
+    // Delete user hook and ensure other settings keys in settings.json stay intact
+    let del_plan = ClaudeProvider
+        .plan(
+            &host,
+            &Change::Delete {
+                entity_ids: vec![hook.id.clone()],
+            },
+            &after_create.entities,
+        )
+        .unwrap();
+    executor.apply(&host, "claude", &del_plan, &owned).unwrap();
+
+    let after_del = sandbox.scan(&host);
+    assert!(!after_del.entities.iter().any(|e| e.kind == Kind::Hook
+        && e.scope == Scope::User
+        && e.name == "PreToolUse [Edit|Write]"));
+    let user_settings: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(
+            sandbox
+                .root
+                .join("home")
+                .join(".claude")
+                .join("settings.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(user_settings.get("enabledPlugins").is_some());
 }

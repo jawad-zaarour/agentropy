@@ -8,11 +8,12 @@ import { ScopePicker } from "./ScopePicker";
 interface SkillModalProps {
   entities: Entity[];
   initialProject?: string | null;
+  onOpenCatalog?: () => void;
   onClose: () => void;
   onSubmit: (title: string, subject: string, change: Change) => void;
 }
 
-export function SkillModal({ entities, initialProject = null, onClose, onSubmit }: SkillModalProps) {
+export function SkillModal({ entities, initialProject = null, onOpenCatalog, onClose, onSubmit }: SkillModalProps) {
   const projects = useMemo(() => extractProjects(entities), [entities]);
   const [scope, setScope] = useState<Scope>(initialProject ? "project" : "user");
   const [project, setProject] = useState<string>(initialProject ?? projects[0]?.key ?? "");
@@ -56,6 +57,7 @@ export function SkillModal({ entities, initialProject = null, onClose, onSubmit 
       project: scope === "user" ? null : project,
       slug,
       content: markdown,
+      extraFiles: [],
       overwrite,
     });
   }
@@ -63,6 +65,20 @@ export function SkillModal({ entities, initialProject = null, onClose, onSubmit 
   return (
     <Dialog title="New Skill" onClose={onClose}>
       <div className="space-y-3 text-xs">
+        {onOpenCatalog && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border border-line bg-raised px-3 py-2">
+            <span className="font-sans text-xs text-dim">
+              Want to search community skills on the web or GitHub?
+            </span>
+            <button
+              type="button"
+              onClick={onOpenCatalog}
+              className="border border-fg bg-bg px-2 py-0.5 text-xs font-semibold text-fg hover:bg-fg hover:text-bg"
+            >
+              SEARCH &amp; INSTALL SKILLS…
+            </button>
+          </div>
+        )}
         <ScopePicker scope={scope} onScope={setScope} project={project} onProject={setProject} projects={projects} />
 
         <div className="grid gap-3 sm:grid-cols-2">

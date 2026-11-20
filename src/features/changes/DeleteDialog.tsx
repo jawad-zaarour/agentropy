@@ -30,6 +30,14 @@ export function deleteWording(entity: Entity): Wording {
   if (entity.kind === "memory") {
     return { title: "Delete memory file", planning, working: "MOVING TO THE TRASH", confirm: "DELETE FILE" };
   }
+  if (entity.kind === "hook") {
+    return {
+      title: "Remove hook",
+      planning: "WORKING OUT WHAT SETTINGS WILL CHANGE. NOTHING IS CHANGED YET.",
+      working: "BACKING UP SETTINGS TO TRASH, THEN REMOVING HOOK",
+      confirm: "REMOVE HOOK",
+    };
+  }
   if (entity.kind === "mcp-server") {
     return {
       title: "Remove MCP server",

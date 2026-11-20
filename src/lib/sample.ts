@@ -4,6 +4,11 @@
 
 import type {
   Body,
+  CatalogCompanionFile,
+  CatalogDetail,
+  CatalogItem,
+  CatalogKind,
+  CatalogSearchResult,
   Change,
   DuplicateSkillGroup,
   Entity,
@@ -15,6 +20,7 @@ import type {
   RestoreReport,
   Scope,
   SkillDiff,
+  SkillExtraFile,
   Status,
   TrashEntry,
 } from "./api";
@@ -483,6 +489,27 @@ export function samplePlanDelete(id: string): PendingPlan {
   if (project?.kind === "mcp-server") {
     return samplePlanRemoveServer(project);
   }
+  if (project?.kind === "hook") {
+    const path = project.source.path;
+    const summary = `Remove hook ${project.name}`;
+    planSerial += 1;
+    pending = { planId: `plan-${planSerial}`, hide: { entityId: project.id }, summary, original: path, bytes: 256, files: 1, output: "" };
+    return {
+      planId: pending.planId,
+      plan: {
+        summary,
+        steps: [
+          `Back up ${path} to agentropy's trash for 30 days.`,
+          `Remove hook ${project.name} while preserving all other settings.`,
+        ],
+        ops: [{ op: "backup", path }, { op: "write", path, before_hash: "sample-hash", after: "{}" }],
+        warnings: [],
+        toolPreview: null,
+        reversible: true,
+        confirmWord: null,
+      },
+    };
+  }
   if (!project || project.kind !== "project" || !project.project) {
     throw new Error("This kind of item cannot be deleted in this version yet.");
   }
@@ -677,4 +704,150 @@ export function sampleGetMcpEditDraft(id: string): McpEditDraft {
     envKeys: [{ key: "API_TOKEN", maskedPreview: "••••••" }],
     headerKeys: [],
   };
+}
+
+const SAMPLE_CATALOG: CatalogItem[] = [
+  {
+    id: "skillssh:github/awesome-copilot:java-springboot",
+    kind: "skill",
+    name: "java-springboot",
+    slug: "java-springboot",
+    description: "Spring Boot 3.x and Java 21 best practices, REST controllers, JPA, and testing.",
+    author: "github/awesome-copilot",
+    category: "awesome-copilot",
+    installs: 22185,
+    tags: ["skills.sh"],
+    source: "web-registry",
+    sourceUrl: "https://github.com/github/awesome-copilot/blob/HEAD/skills/java-springboot/SKILL.md",
+    downloadUrl: "https://raw.githubusercontent.com/github/awesome-copilot/HEAD/skills/java-springboot/SKILL.md",
+    content: null,
+    hookPreset: null,
+  },
+  {
+    id: "gh:rrezartprebreza/spring-boot-skills:skills/spring-boot/SKILL.md",
+    kind: "skill",
+    name: "spring-boot-skills",
+    slug: "spring-boot",
+    description: "Production-grade Claude Code skills for Java & Spring Boot developers.",
+    author: "rrezartprebreza/spring-boot-skills",
+    category: "spring-boot",
+    installs: 362,
+    tags: ["github"],
+    source: "github",
+    sourceUrl: "https://github.com/rrezartprebreza/spring-boot-skills",
+    downloadUrl: "https://raw.githubusercontent.com/rrezartprebreza/spring-boot-skills/HEAD/SKILL.md",
+    content: null,
+    hookPreset: null,
+  },
+  {
+    id: "aitmpl:agents:programming-languages/java-architect.md",
+    kind: "agent",
+    name: "java-architect",
+    slug: "java-architect",
+    description: "Enterprise Java 21+, Spring Boot 3, clean architecture, and JVM performance specialist.",
+    author: "davila7/claude-code-templates",
+    category: "programming-languages",
+    installs: 652,
+    tags: ["aitmpl"],
+    source: "web-registry",
+    sourceUrl: "https://github.com/davila7/claude-code-templates/blob/main/cli-tool/components/agents/programming-languages/java-architect.md",
+    downloadUrl: "https://raw.githubusercontent.com/davila7/claude-code-templates/main/cli-tool/components/agents/programming-languages/java-architect.md",
+    content: null,
+    hookPreset: null,
+  },
+  {
+    id: "aitmpl:hooks:automation/build-on-change.json",
+    kind: "hook",
+    name: "build-on-change",
+    slug: "build-on-change",
+    description: "Automatically runs Maven, Gradle, Cargo, or npm build checks when source files change.",
+    author: "davila7/claude-code-templates",
+    category: "automation",
+    installs: 907,
+    tags: ["aitmpl"],
+    source: "web-registry",
+    sourceUrl: "https://github.com/davila7/claude-code-templates/blob/main/cli-tool/components/hooks/automation/build-on-change.json",
+    downloadUrl: "https://raw.githubusercontent.com/davila7/claude-code-templates/main/cli-tool/components/hooks/automation/build-on-change.json",
+    content: null,
+    hookPreset: null,
+  },
+];
+
+export function sampleSearchCatalog(
+  kind: CatalogKind,
+  query: string,
+  includeGithub: boolean,
+): CatalogSearchResult {
+  const q = query.trim().toLowerCase();
+  if (!q) {
+    return { items: [], onlineError: null };
+  }
+  const items = SAMPLE_CATALOG.filter((item) => {
+    if (item.kind !== kind) return false;
+    if (!includeGithub && item.source === "github") return false;
+    return (
+      item.name.toLowerCase().includes(q) ||
+      item.slug.toLowerCase().includes(q) ||
+      item.description.toLowerCase().includes(q) ||
+      item.author.toLowerCase().includes(q)
+    );
+  });
+  return { items, onlineError: null };
+}
+
+export function sampleFetchCatalogDetail(item: CatalogItem): CatalogDetail {
+  if (item.kind === "hook") {
+    return {
+      content: JSON.stringify(
+        { hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "mvn compile -q" }] }] } },
+        null,
+        2,
+      ),
+      description: item.description,
+      sourceUrl: item.sourceUrl,
+      hookPreset: {
+        scope: "user",
+        project: null,
+        event: "PostToolUse",
+        matcher: "Edit|Write",
+        handlerType: "command",
+        action: "mvn compile -q",
+        timeout: 30,
+      },
+      companionFiles: [],
+    };
+  }
+  const companionFiles: CatalogCompanionFile[] =
+    item.kind === "skill"
+      ? [
+          {
+            relativePath: "references/rest-api.md",
+            downloadUrl: "https://raw.githubusercontent.com/github/awesome-copilot/HEAD/skills/java-springboot/references/rest-api.md",
+            sizeBytes: 9174,
+          },
+          {
+            relativePath: "references/data.md",
+            downloadUrl: "https://raw.githubusercontent.com/github/awesome-copilot/HEAD/skills/java-springboot/references/data.md",
+            sizeBytes: 6013,
+          },
+        ]
+      : [];
+  return {
+    content: `---\nname: ${item.slug}\ndescription: "${item.description}"\n---\n\n# ${item.name}\n\nLoaded in browser sample mode from ${item.author}.\n`,
+    description: item.description,
+    sourceUrl: item.sourceUrl,
+    hookPreset: null,
+    companionFiles,
+  };
+}
+
+export function sampleFetchCompanionPreview(downloadUrl: string): string {
+  return `# Companion Reference\n\nPreviewed from \`${downloadUrl}\`.\n`;
+}
+
+export function sampleFetchSkillCompanions(files: CatalogCompanionFile[]): SkillExtraFile[] {
+  return files.map((f) => ({
+    relativePath: f.relativePath,
+    content: `# ${f.relativePath}\n\nSample companion content.\n`,
+  }));
 }

@@ -415,3 +415,103 @@ pub struct McpEditDraft {
     pub env_keys: Vec<McpSecretKey>,
     pub header_keys: Vec<McpSecretKey>,
 }
+
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum HookHandlerType {
+    Command,
+    Http,
+    Prompt,
+    Agent,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HookInput {
+    pub scope: Scope,
+    pub project: Option<String>,
+    pub event: String,
+    pub matcher: String,
+    pub handler_type: HookHandlerType,
+    pub action: String,
+    #[ts(type = "number | null")]
+    pub timeout: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum CatalogKind {
+    Skill,
+    Agent,
+    Hook,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum CatalogSource {
+    WebRegistry,
+    Github,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CatalogItem {
+    pub id: String,
+    pub kind: CatalogKind,
+    pub name: String,
+    pub slug: String,
+    pub description: String,
+    pub author: String,
+    pub category: String,
+    #[ts(type = "number | null")]
+    pub installs: Option<u64>,
+    pub tags: Vec<String>,
+    pub source: CatalogSource,
+    pub source_url: Option<String>,
+    pub download_url: Option<String>,
+    pub content: Option<String>,
+    pub hook_preset: Option<HookInput>,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SkillExtraFile {
+    /// Validated relative POSIX path inside the skill folder (e.g. `references/rest-api.md`).
+    pub relative_path: String,
+    pub content: String,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CatalogCompanionFile {
+    pub relative_path: String,
+    pub download_url: String,
+    #[ts(type = "number | null")]
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CatalogDetail {
+    pub content: Option<String>,
+    pub description: Option<String>,
+    pub source_url: Option<String>,
+    pub hook_preset: Option<HookInput>,
+    pub companion_files: Vec<CatalogCompanionFile>,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CatalogSearchResult {
+    pub items: Vec<CatalogItem>,
+    pub online_error: Option<String>,
+}

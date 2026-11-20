@@ -13,10 +13,12 @@ A desktop control panel for the AI coding assistants on your machine: inspect ev
 - **Finds your tools.** Detects Claude Code and the Claude desktop app, including the Windows Store build whose data folder the vendor docs do not mention.
 - **Lists everything**, by kind and by scope (user, project, local, plugin):
   projects, sessions, memory & rules (`CLAUDE.md`, `CLAUDE.local.md`, `.claude/rules/*.md`, auto memory), skills, commands, subagents, hooks, MCP servers, plugins and settings files.
-- **Creates, edits, and copies configurations** for either **all projects (Global)** or a **specific project**:
-  - **Skills** (`~/.claude/skills/` or `<project>/.claude/skills/`): create new skills, edit `SKILL.md`, and copy skills between projects or promote them to global.
+- **Creates, searches/installs, edits, and copies configurations** for either **all projects (Global)** or a **specific project**:
+  - **Web & GitHub Search & Install (`[SEARCH & INSTALL]`):** search real community **Skills**, **Subagents**, and **Hooks** across open web registries (`skills.sh` & `aitmpl.com` Catalog v1), optionally expand to live **GitHub Repository Search** (`api.github.com` or any `owner/repo`), click `SOURCE ... [OPEN ↗]` to open the repository/folder in your browser, preview `SKILL.md` plus any companion files (`references/`, `scripts/`, `templates/`), and install the full skill directory to Global or any Project.
+  - **Skills** (`~/.claude/skills/` or `<project>/.claude/skills/`): create new skills, search & install from the web/GitHub, edit `SKILL.md`, and copy skills between projects or promote them to global.
+  - **Subagents** (`~/.claude/agents/` or `<project>/.claude/agents/`): create, search & install from the web/GitHub, edit, copy, and delete subagents with 30-day Trash restore.
+  - **Hooks** (`~/.claude/settings.json`, `<project>/.claude/settings.json`, or `<project>/.claude/settings.local.json`): create custom lifecycle hooks (`PreToolUse`, `PostToolUse`, `Stop`, `SessionStart`, etc.), search & install community hooks from the web/GitHub, copy hooks across scopes, or remove hooks while preserving all other settings keys and backing up to Trash.
   - **MCP servers** (`~/.claude.json`, `<project>/.mcp.json`, or project-local): add, edit, and copy stdio/HTTP/SSE servers while keeping existing secret env vars and headers safely on disk without exposing them to the UI.
-  - **Subagents** (`~/.claude/agents/` or `<project>/.claude/agents/`): create, edit, copy, and delete subagents with 30-day Trash restore.
   - **Best-practices rules & `CLAUDE.md`**: guided creation of modular `.claude/rules/*.md` files (with `paths:` glob frontmatter and starter templates), `CLAUDE.md`, and `CLAUDE.local.md`, including a 200-line guidance indicator.
 - **Markdown Preview & Editor mode.** Switch any editable Markdown item (`skill`, `memory`/rule, `agent`, `command`) between structured **Preview** (YAML frontmatter table + rendered Markdown with code copy buttons), **Editor** (with `Ctrl+S` direct save, automatic 30-day Trash backup, and `before_hash` conflict detection), and **Raw** view.
 - **Duplicate Skills finder.** Detect exact duplicate skill folders across projects and same-name differing variants (with line-by-line diffs), then promote exact duplicates to Global (`~/.claude/skills/`) and move redundant project copies to Trash in one reversible plan.
@@ -26,7 +28,7 @@ A desktop control panel for the AI coding assistants on your machine: inspect ev
 - **Command Palette (`Ctrl+K`).** Jump to any view, project, or creation workflow from the keyboard.
 - **Shows disk usage** per tool and folder, largest first, including data the vendors' own cleanup commands ignore.
 - **Shows content safely.** JSON is re-serialised with secrets masked. Credential files are never opened.
-- **Deletes safely:** sessions, project records, skills, subagents, memory/rule files, and MCP servers.
+- **Deletes safely:** sessions, project records, skills, subagents, hooks, memory/rule files, and MCP servers.
 
 ![Skills list with Markdown preview, DARK theme](docs/screenshots/skills-dark.png)
 
@@ -46,13 +48,14 @@ What a session used is read from marks Claude Code leaves in its transcripts. Th
 
 ## Managing, editing, and deleting
 
-Click `[+ NEW SKILL]`, `[+ NEW MCP SERVER]`, `[+ NEW AGENT]`, or `[+ ADD RULE / CLAUDE.MD]` from Overview, list headers, or the `Ctrl+K` Command Palette. Right-click any row (or press `Shift+F10` / `Del`) to edit, copy to another project/global, show in map, or delete.
+Click `[SEARCH & INSTALL (WEB / GITHUB)]`, `[+ NEW SKILL]`, `[+ NEW AGENT]`, `[+ NEW HOOK]`, `[+ NEW MCP SERVER]`, or `[+ ADD RULE / CLAUDE.MD]` from Overview, list headers, or the `Ctrl+K` Command Palette. Right-click any row (or press `Shift+F10` / `Del`)—or use the Detail pane—to **open the file/folder in Explorer**, edit, copy to another project/global, show in map, or delete.
 
-Six kinds of items can be deleted safely to Trash:
+Seven kinds of items can be deleted safely to Trash:
 
 - **A session.** The conversation and everything that belongs to it (subagent transcripts, saved tool output, checkpoint snapshots) are moved to agentropy's trash.
 - **A project's records.** Runs `claude purge` after backing up sessions and notes into Trash.
 - **A skill, subagent, or memory/rule file.** Moves the skill folder or `.md` file to Trash.
+- **A hook.** Backs up `settings.json` / `settings.local.json` to Trash for 30 days and removes only that hook entry while keeping all other settings intact.
 - **An MCP server.** Keeps its full definition in Trash (including secrets and the `claude mcp add-json` restore command), then removes it via `claude mcp remove`.
 
 Safety guarantees across all edits, copies, promotions, and deletes:
@@ -67,7 +70,7 @@ Safety guarantees across all edits, copies, promotions, and deletes:
 ## What it will not do
 
 - **It changes nothing unless you switch editing on.** Scanning and viewing never write and never run a program.
-- **It does not talk to the network.** The app has no HTTP, shell or file-system plugins; the UI can call a fixed set of commands and passes ids or typed change payloads, never arbitrary paths. Fonts are bundled.
+- **It has zero background telemetry or WebView network access.** Scanning and viewing are 100% offline. The WebView CSP stays locked down with no HTTP, shell, or file-system plugins; only when you explicitly search or preview remote items in the Search & Install modal does the Rust core perform read-only HTTPS GET requests strictly allowlisted to `skills.sh`, `www.aitmpl.com`, `api.github.com`, and `raw.githubusercontent.com` (with no credentials sent, 8s timeout, and bounded response caps).
 - **It does not read credentials.** `.credentials.json`, OAuth token caches, key files and IDE lock files are on a deny list in the core.
 - **It cannot show Claude desktop chat history.** That is kept with your account, not in local files.
 

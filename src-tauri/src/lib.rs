@@ -8,6 +8,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use agentropy_core::catalog::{
+    fetch_catalog_detail as core_fetch_catalog_detail,
+    fetch_companion_preview as core_fetch_companion_preview,
+    fetch_skill_companions as core_fetch_skill_companions, search_catalog as core_search_catalog,
+};
 use agentropy_core::providers::claude::{
     PROVIDER as CLAUDE_PROVIDER, analyze_duplicate_skills, diff_skills as core_diff_skills,
     get_mcp_edit_draft as core_mcp_draft,
@@ -16,8 +21,9 @@ use agentropy_core::safety::{
     Change, ChangePlan, Executor, PendingPlan, Receipt, RestoreReport, Trash, TrashEntry,
 };
 use agentropy_core::{
-    Body, DuplicateSkillGroup, Entity, Host, Inventory, McpEditDraft, Page, Registry, ScanRequest,
-    SkillDiff, scan_all,
+    Body, CatalogCompanionFile, CatalogDetail, CatalogItem, CatalogKind, CatalogSearchResult,
+    DuplicateSkillGroup, Entity, Host, Inventory, McpEditDraft, Page, Registry, ScanRequest,
+    SkillDiff, SkillExtraFile, scan_all,
 };
 
 const EDITING_OFF: &str = "Editing is off. Switch it on in the top bar first.";
@@ -149,7 +155,10 @@ fn provider_for_change<'a>(change: &Change, entities: &'a [Entity]) -> Result<&'
         } => Some(entity_id.as_str()),
         Change::UpsertMcp { input } => input.source_entity_id.as_deref(),
         Change::Delete { entity_ids } => entity_ids.first().map(String::as_str),
-        Change::CreateSkill { .. } | Change::CreateAgent { .. } | Change::CreateRule { .. } => None,
+        Change::CreateSkill { .. }
+        | Change::CreateAgent { .. }
+        | Change::CreateRule { .. }
+        | Change::CreateHook { .. } => None,
     };
     if let Some(id) = target_id {
         let entity = entities
@@ -282,6 +291,189 @@ async fn get_mcp_edit_draft(state: State<'_>, id: String) -> Result<McpEditDraft
     .await
 }
 
+/// Search open web registries (`skills.sh`, `aitmpl.com`) and optionally live
+/// GitHub repositories (`include_github`) for skills, subagents, and hooks.
+#[tauri::command]
+async fn search_catalog(
+    state: State<'_>,
+    kind: CatalogKind,
+    query: String,
+    include_github: bool,
+) -> Result<CatalogSearchResult, String> {
+    let shared = state.inner().clone();
+    background(move || {
+        Ok(core_search_catalog(
+            &shared.host,
+            kind,
+            &query,
+            include_github,
+        ))
+    })
+    .await
+}
+
+/// Fetch raw Markdown or parsed Hook details for a selected catalog item so the
+/// user can inspect it before installing.
+#[tauri::command]
+async fn fetch_catalog_detail(
+    state: State<'_>,
+    item: CatalogItem,
+) -> Result<CatalogDetail, String> {
+    let shared = state.inner().clone();
+    background(move || core_fetch_catalog_detail(&shared.host, &item)).await
+}
+
+/// Download a single companion file inside a skill folder (`references/*.md`, etc.) for preview.
+#[tauri::command]
+async fn fetch_companion_preview(state: State<'_>, download_url: String) -> Result<String, String> {
+    let shared = state.inner().clone();
+    background(move || core_fetch_companion_preview(&shared.host, &download_url)).await
+}
+
+/// Download all companion files inside a skill folder right before building the install plan.
+#[tauri::command]
+async fn fetch_skill_companions(
+    state: State<'_>,
+    files: Vec<CatalogCompanionFile>,
+) -> Result<Vec<SkillExtraFile>, String> {
+    let shared = state.inner().clone();
+    background(move || core_fetch_skill_companions(&shared.host, &files)).await
+}
+
+/// Safely open an allowlisted `https://` source URL in the user's default system browser
+/// without invoking a command shell.
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    const ALLOWED_BROWSER_PREFIXES: &[&str] = &[
+        "https://github.com/",
+        "https://www.aitmpl.com/",
+        "https://skills.sh/",
+        "https://code.claude.com/",
+    ];
+    let trimmed = url.trim().to_string();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || !ALLOWED_BROWSER_PREFIXES
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix))
+        || trimmed.chars().any(|c| {
+            c.is_ascii_whitespace()
+                || c.is_control()
+                || matches!(c, '"' | '\'' | '`' | '<' | '>' | '|' | '^' | '\\')
+        })
+    {
+        return Err(
+            "Refused to open URL: only safe HTTPS catalog source links are permitted.".into(),
+        );
+    }
+
+    background(move || {
+        #[cfg(target_os = "windows")]
+        let status = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &trimmed])
+            .spawn();
+
+        #[cfg(target_os = "macos")]
+        let status = std::process::Command::new("open").arg(&trimmed).spawn();
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let status = std::process::Command::new("xdg-open").arg(&trimmed).spawn();
+
+        status
+            .map(|_| ())
+            .map_err(|e| format!("Could not launch system browser: {e}"))
+    })
+    .await
+}
+
+fn open_path_in_file_manager(target: &std::path::Path) -> Result<(), String> {
+    if target.is_file() {
+        #[cfg(target_os = "windows")]
+        let status = {
+            let win_path = target.to_string_lossy().replace('/', "\\");
+            std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{win_path}"))
+                .spawn()
+        };
+
+        #[cfg(target_os = "macos")]
+        let status = std::process::Command::new("open")
+            .arg("-R")
+            .arg(target)
+            .spawn();
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let status = std::process::Command::new("xdg-open")
+            .arg(target.parent().unwrap_or(target))
+            .spawn();
+
+        return status
+            .map(|_| ())
+            .map_err(|e| format!("Could not open file manager: {e}"));
+    }
+
+    let dir = if target.is_dir() {
+        Some(target)
+    } else {
+        target.parent().filter(|p| p.is_dir())
+    };
+    let Some(folder) = dir else {
+        return Err("This file or folder does not exist on disk anymore.".into());
+    };
+
+    #[cfg(target_os = "windows")]
+    let status = {
+        let win_path = folder.to_string_lossy().replace('/', "\\");
+        std::process::Command::new("explorer.exe")
+            .arg(&win_path)
+            .spawn()
+    };
+
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(folder).spawn();
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = std::process::Command::new("xdg-open").arg(folder).spawn();
+
+    status
+        .map(|_| ())
+        .map_err(|e| format!("Could not open file manager: {e}"))
+}
+
+/// Reveal a scanned item's file or folder in the OS file manager (Windows Explorer,
+/// macOS Finder, or Linux file manager). Only accepts an entity ID from `last_scan`.
+#[tauri::command]
+async fn reveal_in_explorer(state: State<'_>, id: String) -> Result<(), String> {
+    let shared = state.inner().clone();
+    background(move || {
+        let source_path = locked(&shared.last_scan)
+            .as_ref()
+            .and_then(|inv| inv.entities.iter().find(|e| e.id == id))
+            .map(|e| e.source.path.clone())
+            .ok_or("This item is no longer in the inventory. Rescan and try again.")?;
+        open_path_in_file_manager(std::path::Path::new(&source_path))
+    })
+    .await
+}
+
+/// Open a scanned disk-usage folder in the OS file manager. Only accepts a path
+/// recorded in `last_scan.disk`.
+#[tauri::command]
+async fn open_disk_folder(state: State<'_>, path: String) -> Result<(), String> {
+    let shared = state.inner().clone();
+    background(move || {
+        let allowed = locked(&shared.last_scan)
+            .as_ref()
+            .map(|inv| inv.disk.iter().any(|d| d.path == path))
+            .unwrap_or(false);
+        if !allowed {
+            return Err("This folder is not in the current scan.".into());
+        }
+        open_path_in_file_manager(std::path::Path::new(&path))
+    })
+    .await
+}
+
 /// Carry out the plan the user was shown.
 #[tauri::command]
 async fn apply_plan(
@@ -395,6 +587,13 @@ pub fn run() {
             find_duplicate_skills,
             diff_skills,
             get_mcp_edit_draft,
+            search_catalog,
+            fetch_catalog_detail,
+            fetch_companion_preview,
+            fetch_skill_companions,
+            open_external_url,
+            reveal_in_explorer,
+            open_disk_folder,
             apply_plan,
             list_trash,
             restore_trash,

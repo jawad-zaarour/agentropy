@@ -12,6 +12,7 @@
 //!   a fixture folder on any operating system.
 //! - A scan never fails as a whole: problems become [`Diagnostic`]s.
 
+pub mod catalog;
 mod frontmatter;
 mod fsutil;
 pub mod host;

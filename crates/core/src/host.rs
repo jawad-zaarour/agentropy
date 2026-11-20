@@ -10,7 +10,8 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use crate::paths::project_key;
 
@@ -103,6 +104,29 @@ impl CommandOutput {
 }
 
 type Runner = dyn Fn(&str, &[String], Option<&Path>) -> io::Result<CommandOutput> + Send + Sync;
+type HttpFetcher = dyn Fn(&str) -> Result<String, String> + Send + Sync;
+
+/// Allowed outbound HTTPS prefixes for catalog search and Markdown/hook fetching.
+const ALLOWED_HTTPS_PREFIXES: &[&str] = &[
+    "https://skills.sh/api/search",
+    "https://www.aitmpl.com/api/v1/catalog/",
+    "https://www.aitmpl.com/component-content/",
+    "https://api.github.com/",
+    "https://raw.githubusercontent.com/",
+];
+
+/// Default maximum HTTP response payload for individual catalog items (512 KB).
+const MAX_HTTP_BYTES: u64 = 512 * 1024;
+
+/// Shared pooled HTTPS client so TLS root certificates and keep-alive sockets
+/// are initialised once rather than reallocated on every search.
+static HTTP_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(8)))
+        .max_idle_connections(6)
+        .build()
+        .new_agent()
+});
 
 /// Fixtures only: stands in for real programs.
 #[derive(Clone)]
@@ -111,6 +135,16 @@ struct CommandHandler(Arc<Runner>);
 impl fmt::Debug for CommandHandler {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("CommandHandler")
+    }
+}
+
+/// Fixtures only: stands in for HTTPS catalog fetches.
+#[derive(Clone)]
+struct HttpHandler(Arc<HttpFetcher>);
+
+impl fmt::Debug for HttpHandler {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("HttpHandler")
     }
 }
 
@@ -127,6 +161,8 @@ pub struct Host {
     processes: HashMap<u32, String>,
     /// Fixtures only: what stands in for real programs.
     commands: Option<CommandHandler>,
+    /// Fixtures only: what stands in for HTTPS catalog fetches.
+    http: Option<HttpHandler>,
     /// Fixtures only: the clock.
     fixture_now_ms: i64,
     fixture: bool,
@@ -171,6 +207,7 @@ impl Host {
             project_map: HashMap::new(),
             processes: HashMap::new(),
             commands: None,
+            http: None,
             fixture_now_ms: 0,
             fixture: false,
         })
@@ -187,6 +224,7 @@ impl Host {
             project_map: HashMap::new(),
             processes: HashMap::new(),
             commands: None,
+            http: None,
             fixture_now_ms: i64::MAX / 4,
             fixture: true,
         }
@@ -214,6 +252,15 @@ impl Host {
         + 'static,
     ) -> Host {
         self.commands = Some(CommandHandler(Arc::new(handler)));
+        self
+    }
+
+    /// Fixtures only: answer `http_get` calls without touching the network.
+    pub fn with_http(
+        mut self,
+        handler: impl Fn(&str) -> Result<String, String> + Send + Sync + 'static,
+    ) -> Host {
+        self.http = Some(HttpHandler(Arc::new(handler)));
         self
     }
 
@@ -418,6 +465,56 @@ impl Host {
             Err(ReadError::NotFound) => Ok(None),
             Err(other) => Err(other),
         }
+    }
+
+    /// Perform an allowlisted HTTPS GET for catalog discovery and item preview.
+    /// Enforces an 8-second timeout, 512 KB default body limit, and zero credential forwarding.
+    pub fn http_get(&self, url: &str) -> Result<String, String> {
+        self.http_get_with_limit(url, MAX_HTTP_BYTES)
+    }
+
+    /// Perform an allowlisted HTTPS GET with an explicit byte limit (capped at 3 MB).
+    pub fn http_get_with_limit(&self, url: &str, max_bytes: u64) -> Result<String, String> {
+        let cap = max_bytes.min(3 * 1024 * 1024);
+        if !ALLOWED_HTTPS_PREFIXES
+            .iter()
+            .any(|prefix| url.starts_with(prefix))
+        {
+            return Err(format!(
+                "Blocked outbound request: URL is not in the public catalog allowlist ({url})."
+            ));
+        }
+        if let Some(handler) = &self.http {
+            return (handler.0)(url);
+        }
+        if self.fixture {
+            return Err("Fixture host refuses real network requests.".to_string());
+        }
+
+        let accept = if url.starts_with("https://api.github.com/") {
+            "application/vnd.github+json"
+        } else if url.starts_with("https://raw.githubusercontent.com/") {
+            "text/plain, application/json, */*"
+        } else {
+            "application/json"
+        };
+
+        let response = HTTP_AGENT
+            .get(url)
+            .header("User-Agent", "agentropy/0.2")
+            .header("Accept", accept)
+            .call()
+            .map_err(|e| format!("Network request failed: {e}"))?;
+
+        let mut reader = response.into_body().into_reader().take(cap + 1);
+        let mut bytes = Vec::with_capacity(8192);
+        reader
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Failed reading response body: {e}"))?;
+        if bytes.len() as u64 > cap {
+            return Err(format!("Response exceeded size limit ({cap} bytes)."));
+        }
+        String::from_utf8(bytes).map_err(|e| format!("Response was not valid UTF-8: {e}"))
     }
 }
 

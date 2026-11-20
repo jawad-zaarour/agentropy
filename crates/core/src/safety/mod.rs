@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::mask::{MASK, mask_args, mask_json};
-use crate::model::{McpTransport, Scope};
+use crate::model::{HookInput, McpTransport, Scope, SkillExtraFile};
 
 pub use executor::{Executor, Receipt, SafetyError};
 pub use trash::{RestoreReport, SkippedItem, Trash, TrashEntry, TrashError, TrashItem};
@@ -89,6 +89,8 @@ pub enum Change {
         project: Option<String>,
         slug: String,
         content: String,
+        #[serde(default)]
+        extra_files: Vec<SkillExtraFile>,
         overwrite: bool,
     },
     CreateAgent {
@@ -105,6 +107,9 @@ pub enum Change {
         relative_name: String,
         content: String,
         overwrite: bool,
+    },
+    CreateHook {
+        input: HookInput,
     },
     EditMarkdown {
         entity_id: String,

@@ -11,7 +11,9 @@ import { ConfirmDialog } from "../features/changes/ConfirmDialog";
 import { DeleteDialog } from "../features/changes/DeleteDialog";
 import { PlanDialog } from "../features/changes/PlanDialog";
 import { AgentModal } from "../features/create/AgentModal";
+import { CatalogModal } from "../features/create/CatalogModal";
 import { CopyModal } from "../features/create/CopyModal";
+import { HookModal } from "../features/create/HookModal";
 import { McpModal } from "../features/create/McpModal";
 import { RuleModal } from "../features/create/RuleModal";
 import { SkillModal } from "../features/create/SkillModal";
@@ -23,6 +25,7 @@ import { MapView } from "../features/map/MapView";
 import { Overview } from "../features/overview/Overview";
 import { TrashView } from "../features/trash/TrashView";
 import {
+  type CatalogKind,
   type Change,
   deleteTrash,
   type DuplicateSkillGroup,
@@ -35,6 +38,7 @@ import {
   planChange,
   type Receipt,
   restoreTrash,
+  revealInExplorer,
   saveMarkdown,
   scan,
   setEditing as setCoreEditing,
@@ -52,12 +56,17 @@ interface Notice {
   tone: "ok" | "warn" | "error";
   text: string;
   trash?: boolean;
+  revealId?: string;
 }
+
+type CreatorModalType = "create-skill" | "create-agent" | "create-hook";
 
 type ModalState =
   | { type: "create-skill" }
   | { type: "create-agent" }
+  | { type: "create-hook" }
   | { type: "create-rule" }
+  | { type: "catalog"; kind: CatalogKind; returnTo?: CreatorModalType }
   | { type: "upsert-mcp"; entity: Entity | null }
   | { type: "copy"; entity: Entity }
   | null;
@@ -89,18 +98,23 @@ const DELETABLE: Partial<Record<Kind, { action: string; explain: string }>> = {
     action: "DELETE FILE…",
     explain: "Moves this memory/rule file to agentropy's trash. You can restore it for 30 days.",
   },
+  hook: {
+    action: "REMOVE HOOK…",
+    explain: "Removes this hook from settings and backs up the previous settings file to Trash for 30 days.",
+  },
   "mcp-server": {
     action: "REMOVE SERVER…",
     explain: "Asks Claude Code to remove this server. Its definition is kept in the trash for 30 days.",
   },
 };
 
-const COPYABLE = new Set<Kind>(["skill", "mcp-server", "agent", "memory"]);
+const COPYABLE = new Set<Kind>(["skill", "mcp-server", "agent", "hook", "memory"]);
 
 const ONE: Partial<Record<Kind, string>> = {
   session: "SESSION",
   skill: "SKILL",
   agent: "SUBAGENT",
+  hook: "HOOK",
   memory: "MEMORY FILE",
 };
 
@@ -361,14 +375,40 @@ export default function App() {
     });
   }
 
-  async function afterPlanApplied(title: string, subject: string, receipt: Receipt) {
+  const reveal = useCallback(async (entityId: string) => {
+    try {
+      await revealInExplorer(entityId);
+    } catch (err) {
+      setNotice({ tone: "error", text: errorText(err) });
+    }
+  }, []);
+
+  async function afterPlanApplied(title: string, subject: string, change: Change, receipt: Receipt) {
     setPrompt(null);
-    await Promise.all([rescan(), refreshTrash()]);
+    const [result] = await Promise.all([rescan(), refreshTrash()]);
     setReloadToken((t) => t + 1);
+
+    let revealId: string | undefined;
+    const list = result?.entities ?? [];
+    if (change.change === "create-skill") {
+      revealId = list.find(
+        (e) => e.kind === "skill" && e.scope === change.scope && e.name.toLowerCase() === change.slug.toLowerCase(),
+      )?.id;
+    } else if (change.change === "create-agent") {
+      revealId = list.find(
+        (e) => e.kind === "agent" && e.scope === change.scope && e.name.toLowerCase() === change.slug.toLowerCase(),
+      )?.id;
+    } else if (change.change === "create-hook") {
+      revealId = list.find((e) => e.kind === "hook" && e.scope === change.input.scope && e.name === subject)?.id;
+    } else if (change.change === "create-rule") {
+      revealId = list.find((e) => e.kind === "memory" && e.scope === change.scope && e.name.includes(subject))?.id;
+    }
+
     setNotice({
       tone: "ok",
-      text: `${title.toUpperCase()} "${subject}" COMPLETE.${receipt.trashId ? ` BACKUP KEPT IN TRASH (${formatBytes(receipt.keptBytes)}).` : ""}`,
+      text: `${title.toUpperCase()} "${subject}" COMPLETED.${receipt.trashId ? ` BACKUP KEPT IN TRASH (${formatBytes(receipt.keptBytes)}).` : ""}`,
       trash: receipt.trashId !== null,
+      revealId,
     });
   }
 
@@ -434,7 +474,12 @@ export default function App() {
 
   const rowActions = useCallback(
     (entity: Entity): MenuItem[] => {
-      const items: MenuItem[] = [];
+      const items: MenuItem[] = [
+        {
+          label: "OPEN IN EXPLORER",
+          onSelect: () => void reveal(entity.id),
+        },
+      ];
       if (canEditMcp(entity)) {
         items.push({
           label: "EDIT MCP SERVER…",
@@ -465,9 +510,13 @@ export default function App() {
 
   const paletteActions = useMemo<PaletteAction[]>(() => {
     const actions: PaletteAction[] = [
+      { id: "catalog-all", group: "SEARCH", label: "Search & Install Skills (Web + GitHub)", run: () => setModal({ type: "catalog", kind: "skill" }) },
+      { id: "catalog-agents", group: "SEARCH", label: "Search & Install Subagents (Web + GitHub)", run: () => setModal({ type: "catalog", kind: "agent" }) },
+      { id: "catalog-hooks", group: "SEARCH", label: "Search & Install Hooks (Web + GitHub)", run: () => setModal({ type: "catalog", kind: "hook" }) },
       { id: "create-skill", group: "NEW", label: "Create Skill (Global or Project)", run: () => setModal({ type: "create-skill" }) },
-      { id: "create-mcp", group: "NEW", label: "Add MCP Server (Global or Project)", run: () => setModal({ type: "upsert-mcp", entity: null }) },
       { id: "create-agent", group: "NEW", label: "Create Subagent (Global or Project)", run: () => setModal({ type: "create-agent" }) },
+      { id: "create-hook", group: "NEW", label: "Create Hook (Global or Project)", run: () => setModal({ type: "create-hook" }) },
+      { id: "create-mcp", group: "NEW", label: "Add MCP Server (Global or Project)", run: () => setModal({ type: "upsert-mcp", entity: null }) },
       { id: "create-rule", group: "NEW", label: "Add Project Best-Practices Rule / CLAUDE.md", run: () => setModal({ type: "create-rule" }) },
       { id: "view-overview", group: "VIEW", label: "Overview Dashboard", run: () => openView({ type: "overview" }) },
       { id: "view-map", group: "VIEW", label: "Architecture Map", run: () => openView({ type: "map", focus: null }) },
@@ -513,13 +562,20 @@ export default function App() {
   function listAside(kind: Kind) {
     if (kind === "skill") {
       return (
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => openView({ type: "duplicates" })}
             className="border border-line px-2 py-0.5 text-xs text-dim hover:bg-raised hover:text-fg"
           >
             DUPLICATES ({duplicates.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setModal({ type: "catalog", kind: "skill" })}
+            className="border border-line px-2 py-0.5 text-xs text-fg hover:bg-raised"
+          >
+            SEARCH &amp; INSTALL
           </button>
           <button
             type="button"
@@ -544,13 +600,42 @@ export default function App() {
     }
     if (kind === "agent") {
       return (
-        <button
-          type="button"
-          onClick={() => setModal({ type: "create-agent" })}
-          className="border border-fg bg-fg px-2 py-0.5 text-xs font-semibold text-bg hover:opacity-90"
-        >
-          + NEW AGENT
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setModal({ type: "catalog", kind: "agent" })}
+            className="border border-line px-2 py-0.5 text-xs text-fg hover:bg-raised"
+          >
+            SEARCH &amp; INSTALL
+          </button>
+          <button
+            type="button"
+            onClick={() => setModal({ type: "create-agent" })}
+            className="border border-fg bg-fg px-2 py-0.5 text-xs font-semibold text-bg hover:opacity-90"
+          >
+            + NEW AGENT
+          </button>
+        </div>
+      );
+    }
+    if (kind === "hook") {
+      return (
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setModal({ type: "catalog", kind: "hook" })}
+            className="border border-line px-2 py-0.5 text-xs text-fg hover:bg-raised"
+          >
+            SEARCH &amp; INSTALL
+          </button>
+          <button
+            type="button"
+            onClick={() => setModal({ type: "create-hook" })}
+            className="border border-fg bg-fg px-2 py-0.5 text-xs font-semibold text-bg hover:opacity-90"
+          >
+            + NEW HOOK
+          </button>
+        </div>
       );
     }
     if (kind === "memory") {
@@ -599,6 +684,15 @@ export default function App() {
               <p role="status" className="min-w-0 flex-1">
                 <span className={NOTICE_MARK[notice.tone].colour}>{NOTICE_MARK[notice.tone].mark}</span> {notice.text}
               </p>
+              {notice.revealId && (
+                <button
+                  type="button"
+                  className="shrink-0 border border-fg bg-bg px-2 py-0.5 text-xs font-semibold text-fg hover:bg-fg hover:text-bg"
+                  onClick={() => notice.revealId && void reveal(notice.revealId)}
+                >
+                  OPEN IN EXPLORER
+                </button>
+              )}
               {notice.trash && view.type !== "trash" && (
                 <button type="button" className="shrink-0 px-1 hover:bg-bg" onClick={() => openView({ type: "trash" })}>
                   [OPEN TRASH]
@@ -632,9 +726,11 @@ export default function App() {
               duplicateCount={duplicates.length}
               onOpenKind={(kind) => openView({ type: "kind", kind })}
               onOpenDuplicates={() => openView({ type: "duplicates" })}
+              onOpenCatalog={() => setModal({ type: "catalog", kind: "skill" })}
               onCreateSkill={() => setModal({ type: "create-skill" })}
               onCreateMcp={() => setModal({ type: "upsert-mcp", entity: null })}
               onCreateAgent={() => setModal({ type: "create-agent" })}
+              onCreateHook={() => setModal({ type: "create-hook" })}
               onCreateRule={() => setModal({ type: "create-rule" })}
             />
           ) : view.type === "duplicates" ? (
@@ -687,6 +783,7 @@ export default function App() {
                 actions={
                   selected ? (
                     <>
+                      <ActionButton onClick={() => void reveal(selected.id)}>OPEN IN EXPLORER</ActionButton>
                       <ActionButton onClick={() => showInMap(selected)}>SHOW IN MAP</ActionButton>
                       {canEditMcp(selected) && (
                         <ActionButton onClick={() => setModal({ type: "upsert-mcp", entity: selected })}>
@@ -720,10 +817,46 @@ export default function App() {
       {paletteOpen && <CommandPalette actions={paletteActions} onClose={() => setPaletteOpen(false)} />}
 
       {modal?.type === "create-skill" && inventory && (
-        <SkillModal entities={inventory.entities} onClose={() => setModal(null)} onSubmit={submitChangePlan} />
+        <SkillModal
+          entities={inventory.entities}
+          onOpenCatalog={() => setModal({ type: "catalog", kind: "skill", returnTo: "create-skill" })}
+          onClose={() => setModal(null)}
+          onSubmit={submitChangePlan}
+        />
       )}
       {modal?.type === "create-agent" && inventory && (
-        <AgentModal entities={inventory.entities} onClose={() => setModal(null)} onSubmit={submitChangePlan} />
+        <AgentModal
+          entities={inventory.entities}
+          onOpenCatalog={() => setModal({ type: "catalog", kind: "agent", returnTo: "create-agent" })}
+          onClose={() => setModal(null)}
+          onSubmit={submitChangePlan}
+        />
+      )}
+      {modal?.type === "create-hook" && inventory && (
+        <HookModal
+          entities={inventory.entities}
+          onOpenCatalog={() => setModal({ type: "catalog", kind: "hook", returnTo: "create-hook" })}
+          onClose={() => setModal(null)}
+          onSubmit={submitChangePlan}
+        />
+      )}
+      {modal?.type === "catalog" && inventory && (
+        <CatalogModal
+          entities={inventory.entities}
+          initialKind={modal.kind}
+          onBack={modal.returnTo ? () => setModal({ type: modal.returnTo! }) : undefined}
+          backLabel={
+            modal.returnTo === "create-skill"
+              ? "← BACK TO NEW SKILL"
+              : modal.returnTo === "create-agent"
+                ? "← BACK TO NEW SUBAGENT"
+                : modal.returnTo === "create-hook"
+                  ? "← BACK TO NEW HOOK"
+                  : undefined
+          }
+          onClose={() => setModal(null)}
+          onSubmit={submitChangePlan}
+        />
       )}
       {modal?.type === "create-rule" && inventory && (
         <RuleModal entities={inventory.entities} onClose={() => setModal(null)} onSubmit={submitChangePlan} />
@@ -759,7 +892,7 @@ export default function App() {
         >
           <p>agentropy starts in read-only mode. With editing enabled, it can:</p>
           <ul className="list-disc pl-6">
-            <li>create, edit, or copy skills, subagents, rules, and MCP servers;</li>
+            <li>create, install, edit, or copy skills, subagents, hooks, rules, and MCP servers;</li>
             <li>move removed or overwritten items to its 30-day Trash for safe restore;</li>
             <li>promote duplicated skills to Global and remove project duplicates.</li>
           </ul>
@@ -784,7 +917,7 @@ export default function App() {
           confirmLabel="APPLY CHANGES"
           plan={() => planChange(prompt.change)}
           onClose={() => setPrompt(null)}
-          onDone={(receipt) => void afterPlanApplied(prompt.title, prompt.subject, receipt)}
+          onDone={(receipt) => void afterPlanApplied(prompt.title, prompt.subject, prompt.change, receipt)}
         />
       )}
 

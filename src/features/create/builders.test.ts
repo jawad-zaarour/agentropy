@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { sampleInventory, sampleSearchCatalog } from "../../lib/sample";
+import { deleteWording } from "../changes/DeleteDialog";
 import { buildAgentMarkdown, buildRuleMarkdown, buildSkillMarkdown, toSlug } from "./builders";
 
 describe("toSlug", () => {
@@ -55,5 +57,21 @@ describe("buildRuleMarkdown", () => {
 
     const claudeMd = buildRuleMarkdown(["crates/**/*.rs"], "# Root", false);
     expect(claudeMd).toBe("# Root\n");
+  });
+});
+
+describe("catalog & hook support", () => {
+  it("returns empty results for blank query and matches java skills, agents, and hooks", () => {
+    expect(sampleSearchCatalog("skill", "", false).items.length).toBe(0);
+    expect(sampleSearchCatalog("skill", "java", false).items[0]?.slug).toBe("java-springboot");
+    expect(sampleSearchCatalog("skill", "spring", true).items.some((i) => i.source === "github")).toBe(true);
+    expect(sampleSearchCatalog("agent", "java", false).items[0]?.slug).toBe("java-architect");
+    expect(sampleSearchCatalog("hook", "build", false).items[0]?.slug).toBe("build-on-change");
+  });
+
+  it("provides dedicated delete wording for hooks", () => {
+    const hook = sampleInventory().entities.find((e) => e.kind === "hook");
+    expect(hook).toBeDefined();
+    expect(deleteWording(hook!).confirm).toBe("REMOVE HOOK");
   });
 });

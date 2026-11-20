@@ -511,7 +511,7 @@ fn nothing_to_do_and_unsupported_requests_say_so() {
     }
 
     // Kinds with no delete yet say so.
-    for kind in [Kind::Command, Kind::Hook, Kind::Plugin, Kind::Setting] {
+    for kind in [Kind::Command, Kind::Plugin, Kind::Setting] {
         let item = inventory.entities.iter().find(|e| e.kind == kind).unwrap();
         assert!(
             matches!(
@@ -545,7 +545,7 @@ fn deletion_is_offered_only_for_the_kinds_that_have_a_plan() {
         match capability.kind {
             Kind::Project | Kind::Session => assert_eq!(capability.delete, Support::Yes),
             // Offered, but not for every item of the kind.
-            Kind::Skill | Kind::Memory | Kind::Agent | Kind::McpServer => {
+            Kind::Skill | Kind::Memory | Kind::Agent | Kind::Hook | Kind::McpServer => {
                 assert!(matches!(capability.delete, Support::Experimental { .. }))
             }
             _ => assert!(matches!(capability.delete, Support::No { .. })),

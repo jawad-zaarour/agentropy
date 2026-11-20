@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Panel } from "../../components/ui/Panel";
 import { ScopeTag, StatusTag, Tag } from "../../components/ui/Tag";
-import { type Body, type Entity, errorText, readEntity } from "../../lib/api";
+import { type Body, type Entity, errorText, readEntity, revealInExplorer } from "../../lib/api";
 import { attrLabel, attrValue, formatBytes, formatTime, KIND_TAG, surfaceLabel } from "../../lib/format";
 import { MarkdownEditor } from "../editors/MarkdownEditor";
 import { MarkdownView } from "../editors/MarkdownView";
@@ -138,7 +138,21 @@ export function DetailPane({
       </div>
 
       <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 border-b border-line p-3 text-sm">
-        <Fact label="SOURCE">{entity.source.path}</Fact>
+        <Fact label="SOURCE">
+          <span className="inline-flex flex-wrap items-center gap-2">
+            <span className="break-all">{entity.source.path}</span>
+            <button
+              type="button"
+              onClick={() => {
+                revealInExplorer(entity.id).catch((err: unknown) => setSaveError(errorText(err)));
+              }}
+              title="Reveal this file or folder in Explorer"
+              className="border border-line bg-raised px-1.5 py-0 text-[11px] font-semibold text-fg hover:bg-fg hover:text-bg"
+            >
+              OPEN IN EXPLORER
+            </button>
+          </span>
+        </Fact>
         {entity.source.pointer && <Fact label="INSIDE FILE">{entity.source.pointer}</Fact>}
         {projectName && <Fact label="PROJECT">{projectName}</Fact>}
         <Fact label="READ BY">{entity.consumers.map(surfaceLabel).join(", ")}</Fact>

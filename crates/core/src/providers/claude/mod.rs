@@ -4,6 +4,7 @@ mod agents;
 mod discard;
 mod duplicates;
 mod forget;
+mod hooks;
 mod layout;
 mod markdown;
 mod mcp;
@@ -114,7 +115,9 @@ impl Provider for ClaudeProvider {
                     _ => Support::Yes,
                 },
                 create: match kind {
-                    Kind::Skill | Kind::Memory | Kind::Agent | Kind::McpServer => Support::Yes,
+                    Kind::Skill | Kind::Memory | Kind::Agent | Kind::Hook | Kind::McpServer => {
+                        Support::Yes
+                    }
                     _ => unsupported(),
                 },
                 edit: match kind {
@@ -126,9 +129,11 @@ impl Provider for ClaudeProvider {
                 delete: match kind {
                     Kind::Project => Support::Yes,
                     Kind::Session => Support::Yes,
-                    Kind::Skill | Kind::Memory | Kind::Agent => Support::Experimental {
-                        note: "Your own items. Not what a plugin provides, what is synced from your account, or AGENTS.md.".to_string(),
-                    },
+                    Kind::Skill | Kind::Memory | Kind::Agent | Kind::Hook => {
+                        Support::Experimental {
+                            note: "Your own items. Not what a plugin provides, what is synced from your account, or AGENTS.md.".to_string(),
+                        }
+                    }
                     Kind::McpServer => Support::Experimental {
                         note: "Servers set up in Claude Code. Not what a plugin provides or what belongs to the desktop app.".to_string(),
                     },
@@ -226,15 +231,19 @@ impl Provider for ClaudeProvider {
                 project,
                 slug,
                 content,
+                extra_files,
                 overwrite,
             } => skills::plan_create(
                 host,
                 entities,
-                *scope,
-                project.as_deref(),
-                slug,
-                content,
-                *overwrite,
+                skills::SkillCreateRequest {
+                    scope: *scope,
+                    project: project.as_deref(),
+                    slug,
+                    content,
+                    extra_files,
+                    overwrite: *overwrite,
+                },
             ),
             Change::CreateAgent {
                 scope,
@@ -270,6 +279,7 @@ impl Provider for ClaudeProvider {
                     overwrite: *overwrite,
                 },
             ),
+            Change::CreateHook { input } => hooks::plan_create(host, input, entities),
             Change::EditMarkdown {
                 entity_id,
                 new_text,
@@ -324,8 +334,15 @@ impl Provider for ClaudeProvider {
                         new_name.as_deref(),
                         *overwrite,
                     ),
+                    Kind::Hook => hooks::plan_copy(
+                        host,
+                        entities,
+                        entity,
+                        *target_scope,
+                        target_project.as_deref(),
+                    ),
                     _ => Err(PlanError::Unsupported(
-                        "Copying is supported for skills, MCP servers, agents, and rules/memory."
+                        "Copying is supported for skills, MCP servers, agents, hooks, and rules/memory."
                             .to_string(),
                     )),
                 }
@@ -354,12 +371,11 @@ impl Provider for ClaudeProvider {
                     Kind::Skill => discard::plan_skill(host, entity, entities),
                     Kind::Memory => discard::plan_memory(host, entity),
                     Kind::Agent => discard::plan_agent(host, entity, entities),
+                    Kind::Hook => hooks::plan_delete(entity),
                     Kind::McpServer => mcp::plan_remove(host, entity, entities),
-                    Kind::Command | Kind::Hook | Kind::Plugin | Kind::Setting => {
-                        Err(PlanError::Unsupported(
-                            "This kind of item cannot be deleted in this version yet.".to_string(),
-                        ))
-                    }
+                    Kind::Command | Kind::Plugin | Kind::Setting => Err(PlanError::Unsupported(
+                        "This kind of item cannot be deleted in this version yet.".to_string(),
+                    )),
                 }
             }
         }
