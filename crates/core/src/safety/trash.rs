@@ -7,7 +7,10 @@
 //! trash/<entry id>/items/<n>/<name>  the copies
 //! ```
 //!
-//! An entry without a manifest is an unfinished copy and is ignored.
+//! The manifest is written as the entry is filled: after each copy, and before
+//! anything is moved. If agentropy stops in the middle of a change, what
+//! reached the trash is listed and can be put back. An entry without a
+//! manifest holds nothing that was ever removed from its place, and is ignored.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,6 +37,10 @@ pub enum TrashError {
         "the files changed while they were being copied, so the copy is not reliable. Nothing was removed."
     )]
     ChangedDuringCopy,
+    #[error(
+        "it could not be removed, and not everything could be put back. A complete copy is kept in the trash: {0}"
+    )]
+    KeptInTrash(String),
 }
 
 impl From<std::io::Error> for TrashError {
@@ -123,6 +130,10 @@ pub struct RestoreReport {
     pub restored: Vec<String>,
     /// Items left in the trash, with the reason.
     pub skipped: Vec<SkippedItem>,
+    /// When what was in the way was moved aside to make room: the trash entry
+    /// that now holds it.
+    #[serde(default)]
+    pub replaced_trash_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -130,7 +141,8 @@ pub struct Trash {
     dir: PathBuf,
 }
 
-/// Collects copies for one entry. Nothing is listed until [`commit`](Self::commit).
+/// Collects copies for one entry. The entry is recorded as it grows, so it is
+/// listed even if the change never reaches [`commit`](Self::commit).
 pub struct TrashWriter<'a> {
     trash: &'a Trash,
     entry: TrashEntry,
@@ -216,11 +228,39 @@ impl Trash {
         id: &str,
         undo: &mut UndoRunner<'_>,
     ) -> Result<RestoreReport, TrashError> {
+        self.put_back(id, undo, false)
+    }
+
+    /// Put an entry's items back like [`restore_with`](Self::restore_with),
+    /// and where something already exists at an item's path, move that aside
+    /// first: into a new entry of the trash, so it can be put back in turn.
+    ///
+    /// This is what undoes a save or a replacement. The copy kept before the
+    /// change is still in the trash, but the file the change wrote is in its
+    /// place, and a plain restore never overwrites. Here the old version
+    /// returns and the new one is kept, so nothing is lost either way.
+    pub fn restore_replacing(
+        &self,
+        id: &str,
+        undo: &mut UndoRunner<'_>,
+    ) -> Result<RestoreReport, TrashError> {
+        self.put_back(id, undo, true)
+    }
+
+    fn put_back(
+        &self,
+        id: &str,
+        undo: &mut UndoRunner<'_>,
+        replace: bool,
+    ) -> Result<RestoreReport, TrashError> {
         let entry = self.read_manifest(id)?;
         let mut report = RestoreReport {
             restored: Vec::new(),
             skipped: Vec::new(),
+            replaced_trash_id: None,
         };
+        // Where what is in the way goes. Started only when it is needed.
+        let mut aside: Option<TrashWriter<'_>> = None;
         for item in &entry.items {
             if let Some(command) = &item.undo {
                 let stored = self.dir.join(id).join(&item.stored);
@@ -237,19 +277,51 @@ impl Trash {
                 continue;
             }
             let original = PathBuf::from(&item.original);
+            let mut moved_aside = false;
             if original.exists() {
-                report.skipped.push(SkippedItem {
-                    path: item.original.clone(),
-                    reason: "something already exists at this path".to_string(),
-                });
-                continue;
+                if !replace {
+                    report.skipped.push(SkippedItem {
+                        path: item.original.clone(),
+                        reason: "something already exists at this path".to_string(),
+                    });
+                    continue;
+                }
+                let writer = match aside.as_mut() {
+                    Some(writer) => writer,
+                    None => aside.insert(self.begin(
+                        &format!("Replaced when putting back: {}", entry.summary),
+                        &entry.provider,
+                    )?),
+                };
+                if let Err(error) = writer.take(&original) {
+                    report.skipped.push(SkippedItem {
+                        path: item.original.clone(),
+                        reason: format!(
+                            "what is there now could not be moved out of the way: {error}"
+                        ),
+                    });
+                    continue;
+                }
+                moved_aside = true;
             }
             match copy_tree(&self.dir.join(id).join(&item.stored), &original) {
                 Ok(_) => report.restored.push(item.original.clone()),
                 Err(error) => report.skipped.push(SkippedItem {
                     path: item.original.clone(),
-                    reason: error.to_string(),
+                    reason: if moved_aside {
+                        format!("{error}. What was at this path is kept in the trash.")
+                    } else {
+                        error.to_string()
+                    },
                 }),
+            }
+        }
+        if let Some(writer) = aside {
+            if writer.is_empty() {
+                writer.abort();
+            } else {
+                let kept = writer.commit()?;
+                report.replaced_trash_id = Some(self.mark_completed(&kept.id)?.id);
             }
         }
         if report.skipped.is_empty() {
@@ -349,7 +421,7 @@ impl TrashWriter<'_> {
             files: copied.files,
             undo: None,
         });
-        Ok(())
+        self.record()
     }
 
     /// Keep a value that lives inside a file, such as one server's definition
@@ -383,7 +455,7 @@ impl TrashWriter<'_> {
             files: 1,
             undo,
         });
-        Ok(())
+        self.record()
     }
 
     /// Move a file or folder into the entry. This is how agentropy "deletes":
@@ -391,23 +463,65 @@ impl TrashWriter<'_> {
     pub fn take(&mut self, source: &Path) -> Result<(), TrashError> {
         let stored = format!("items/{}/{}", self.entry.items.len(), name_of(source));
         let target = self.trash.dir.join(&self.entry.id).join(&stored);
-        let stats = move_tree(source, &target)?;
-        self.moved.push((source.to_path_buf(), target));
-        self.entry.bytes += stats.bytes;
-        self.entry.files += stats.files;
+        // The item is written down before it is moved. If agentropy stops
+        // between the move and the end of the change, the entry is listed and
+        // the item can be put back; written down afterwards, it would sit in
+        // an entry nobody can see, and be removed with the unfinished copies.
+        let expected = dir_stats(source);
+        self.entry.bytes += expected.bytes;
+        self.entry.files += expected.files;
         self.entry.items.push(TrashItem {
             original: path_string(source),
             stored,
-            bytes: stats.bytes,
-            files: stats.files,
+            bytes: expected.bytes,
+            files: expected.files,
             undo: None,
         });
-        Ok(())
+        if let Err(error) = self.record() {
+            self.forget_last();
+            return Err(error);
+        }
+
+        let moved = move_tree(source, &target);
+        // A failed move leaves its copy behind only when the original could
+        // not be made whole again. That copy is then the only complete one:
+        // it is kept on record like a finished move, so `abort` keeps this
+        // entry and lists it instead of removing it.
+        if let Err(error) = &moved
+            && !target.exists()
+        {
+            self.forget_last();
+            let _ = self.record();
+            return Err(TrashError::Io(error.to_string()));
+        }
+        self.moved.push((source.to_path_buf(), target));
+        match moved {
+            Ok(_) => Ok(()),
+            Err(error) => Err(TrashError::KeptInTrash(error.to_string())),
+        }
     }
 
-    /// Finish the entry: from now on it is listed and can be restored.
+    /// True while nothing has been kept in the entry.
+    pub fn is_empty(&self) -> bool {
+        self.entry.items.is_empty()
+    }
+
+    /// Write the entry down as it stands.
+    fn record(&self) -> Result<(), TrashError> {
+        self.trash.write_manifest(&self.entry)
+    }
+
+    /// Take the last item off the record: nothing of it reached the trash.
+    fn forget_last(&mut self) {
+        if let Some(item) = self.entry.items.pop() {
+            self.entry.bytes -= item.bytes;
+            self.entry.files -= item.files;
+        }
+    }
+
+    /// Finish the entry.
     pub fn commit(self) -> Result<TrashEntry, TrashError> {
-        self.trash.write_manifest(&self.entry)?;
+        self.record()?;
         Ok(self.entry)
     }
 

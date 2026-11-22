@@ -1,58 +1,93 @@
+import { CircleCheck, CopyCheck, Eye, EyeOff, FolderOpen, GitCompareArrows, Globe, RefreshCw } from "lucide-react";
 import { useState } from "react";
-import { ActionButton } from "../../components/ui/Dialog";
-import { Panel } from "../../components/ui/Panel";
-import { ScopeTag, Tag } from "../../components/ui/Tag";
-import {
-  type Change,
-  diffSkills,
-  type DuplicateSkillGroup,
-  errorText,
-  revealInExplorer,
-  type SkillDiff,
-} from "../../lib/api";
-import { formatBytes, formatCount } from "../../lib/format";
-import { MarkdownView } from "../editors/MarkdownView";
+import { useWorkbench } from "../../app/workbench";
+import { Badge, ScopeBadge } from "../../components/ui/Badge";
+import { Button, IconButton } from "../../components/ui/Button";
+import { Card, EmptyState, Eyebrow } from "../../components/ui/Card";
+import { Select } from "../../components/ui/Field";
+import { diffSkills, type DuplicateSkillGroup, type DuplicateSkillMember, errorText, type SkillDiff } from "../../lib/api";
+import { formatBytes, formatCount, plural } from "../../lib/format";
+import { revealLabel } from "../../lib/platform";
+import { Markdown } from "../editors/Markdown";
 
 interface DuplicatesViewProps {
   groups: DuplicateSkillGroup[];
   loading: boolean;
   onRefresh: () => void;
-  onPromote: (title: string, subject: string, change: Change) => void;
 }
 
-export function DuplicatesView({ groups, loading, onRefresh, onPromote }: DuplicatesViewProps) {
+function memberPlace(member: DuplicateSkillMember): string {
+  return member.scope === "user" ? "Global" : (member.projectName ?? "Project");
+}
+
+function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded-lg bg-raised px-3 py-2">
+      <p className="text-[15px] font-semibold">{value}</p>
+      <p className="text-xs text-dim">{label}</p>
+    </div>
+  );
+}
+
+function DiffLines({ diff }: { diff: SkillDiff }) {
+  return (
+    <div className="rounded-lg border border-line">
+      <p className="flex flex-wrap gap-x-4 gap-y-1 border-b border-line px-3 py-2 text-xs">
+        <span className="text-danger">− {diff.leftLabel}</span>
+        <span className="text-success">+ {diff.rightLabel}</span>
+      </p>
+      {diff.identical ? (
+        <p className="px-3 py-2.5 text-xs text-dim">The two files are identical.</p>
+      ) : (
+        <pre tabIndex={0} role="region" aria-label="Differences" className="max-h-64 overflow-auto p-3 text-xs leading-relaxed">
+          {diff.diffLines.map((line, index) => (
+            <div
+              key={index}
+              className={line.startsWith("+ ") ? "bg-success-soft text-success" : line.startsWith("- ") ? "bg-danger-soft text-danger" : "text-dim"}
+            >
+              {line || " "}
+            </div>
+          ))}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Skills that exist more than once. Exact copies can be folded into one
+ * Global skill; same-name skills with different content can be compared.
+ */
+export function DuplicatesView({ groups, loading, onRefresh }: DuplicatesViewProps) {
+  const bench = useWorkbench();
   const [selectedByGroup, setSelectedByGroup] = useState<Map<string, Set<string>>>(() => new Map());
   const [previewOpen, setPreviewOpen] = useState<Set<string>>(() => new Set());
   const [diffByGroup, setDiffByGroup] = useState<Map<string, SkillDiff>>(() => new Map());
-  const [diffError, setDiffError] = useState<string | null>(null);
+  const [pairByGroup, setPairByGroup] = useState<Map<string, [string, string]>>(() => new Map());
+  const [comparing, setComparing] = useState<string | null>(null);
 
-  const exactGroups = groups.filter((g) => g.kind === "exact");
-  const conflictGroups = groups.filter((g) => g.kind === "name-conflict");
-  const totalWasted = exactGroups.reduce((sum, g) => sum + g.wastedBytes, 0);
+  const exactGroups = groups.filter((group) => group.kind === "exact");
+  const conflictGroups = groups.filter((group) => group.kind === "name-conflict");
+  const totalWasted = exactGroups.reduce((sum, group) => sum + group.wastedBytes, 0);
 
-  function selectedMembers(group: DuplicateSkillGroup): Set<string> {
-    const existing = selectedByGroup.get(group.id);
-    if (existing) {
-      return existing;
-    }
-    return new Set(
-      group.members.filter((m) => m.scope !== "user").map((m) => m.entityId),
-    );
+  /** Which project copies would be removed. Every one of them, until the user unticks some. */
+  function chosenMembers(group: DuplicateSkillGroup): Set<string> {
+    return selectedByGroup.get(group.id) ?? new Set(group.members.filter((member) => member.scope !== "user").map((member) => member.entityId));
   }
 
   function toggleMember(group: DuplicateSkillGroup, entityId: string) {
-    const next = new Set(selectedMembers(group));
+    const next = new Set(chosenMembers(group));
     if (next.has(entityId)) {
       next.delete(entityId);
     } else {
       next.add(entityId);
     }
-    setSelectedByGroup((prev) => new Map(prev).set(group.id, next));
+    setSelectedByGroup((before) => new Map(before).set(group.id, next));
   }
 
   function togglePreview(groupId: string) {
-    setPreviewOpen((prev) => {
-      const next = new Set(prev);
+    setPreviewOpen((before) => {
+      const next = new Set(before);
       if (next.has(groupId)) {
         next.delete(groupId);
       } else {
@@ -62,249 +97,221 @@ export function DuplicatesView({ groups, loading, onRefresh, onPromote }: Duplic
     });
   }
 
-  async function inspectDiff(group: DuplicateSkillGroup) {
+  /** The two copies to compare: the first two, until the user picks others. */
+  function pairOf(group: DuplicateSkillGroup): [string, string] {
+    const ids = group.members.map((member) => member.entityId);
+    const chosen = pairByGroup.get(group.id);
+    // A choice made before a rescan may name a copy that is gone.
+    if (chosen && chosen[0] !== chosen[1] && ids.includes(chosen[0]) && ids.includes(chosen[1])) {
+      return chosen;
+    }
+    return [ids[0], ids[1]];
+  }
+
+  function choosePair(group: DuplicateSkillGroup, side: 0 | 1, entityId: string) {
+    const current = pairOf(group);
+    const next: [string, string] = side === 0 ? [entityId, current[1]] : [current[0], entityId];
+    if (next[0] === next[1]) {
+      // Picking the copy that is on the other side swaps the two.
+      next[side === 0 ? 1 : 0] = current[side];
+    }
+    setPairByGroup((before) => new Map(before).set(group.id, next));
+    // The differences on screen belong to the pair that was compared before.
+    setDiffByGroup((before) => {
+      const after = new Map(before);
+      after.delete(group.id);
+      return after;
+    });
+  }
+
+  async function compare(group: DuplicateSkillGroup) {
     if (group.members.length < 2) {
       return;
     }
-    setDiffError(null);
+    const [left, right] = pairOf(group);
+    setComparing(group.id);
     try {
-      const diff = await diffSkills(group.members[0].entityId, group.members[1].entityId);
-      setDiffByGroup((prev) => new Map(prev).set(group.id, diff));
+      const diff = await diffSkills(left, right);
+      setDiffByGroup((before) => new Map(before).set(group.id, diff));
     } catch (error) {
-      setDiffError(errorText(error));
+      bench.notify({ tone: "error", text: errorText(error) });
+    } finally {
+      setComparing(null);
     }
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3">
-      <Panel
-        title="Duplicate Skills Across Projects"
-        aside={
-          <button
-            type="button"
-            onClick={onRefresh}
-            className="border border-line px-2 py-0.5 text-xs text-fg hover:bg-raised"
-          >
-            REFRESH
-          </button>
-        }
-      >
-        <div className="border-b border-line p-3 text-sm">
-          <p className="font-sans text-dim">
-            When the exact same skill exists in multiple projects, promote one copy to{" "}
-            <strong className="font-mono text-fg">~/.claude/skills/</strong> (Global — applies to all projects) and
-            move the redundant project copies to Trash (30-day restore).
-          </p>
-          <p className="mt-2 flex flex-wrap gap-x-6 gap-y-1 text-xs">
-            <span>
-              EXACT DUPLICATE GROUPS:{" "}
-              <strong className="text-accent">{formatCount(exactGroups.length)}</strong>
-            </span>
-            <span>
-              SAME-NAME VARIANTS:{" "}
-              <strong className="text-fg">{formatCount(conflictGroups.length)}</strong>
-            </span>
-            <span>
-              RECLAIMABLE SPACE: <strong className="text-fg">{formatBytes(totalWasted)}</strong>
-            </span>
-          </p>
-        </div>
-
-        {loading && (
-          <p role="status" className="p-3 text-sm text-dim">
-            [..] ANALYSING SKILL FOLDERS
-          </p>
-        )}
-
-        {diffError && (
-          <p role="alert" className="border-b border-line p-3 text-xs text-danger">
-            [ERR] {diffError}
-          </p>
-        )}
+    <div className="min-h-0 flex-1 overflow-auto">
+      <div className="mx-auto flex max-w-[72rem] flex-col gap-4 p-4">
+        <Card
+          title="Duplicate skills"
+          icon={CopyCheck}
+          description="The same skill kept in several projects"
+          aside={
+            <Button size="sm" icon={RefreshCw} loading={loading} onClick={onRefresh}>
+              Check again
+            </Button>
+          }
+        >
+          <div className="space-y-3 p-4">
+            <p className="max-w-3xl text-[13px] text-dim">
+              When the same skill sits in several projects, keep one copy in Global (<code className="text-fg">~/.claude/skills/</code>), where every
+              project sees it, and move the project copies to the trash. They can be restored for 30 days.
+            </p>
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(10rem,1fr))] gap-2">
+              <Stat label="Exact duplicates" value={formatCount(exactGroups.length)} />
+              <Stat label="Same name, different content" value={formatCount(conflictGroups.length)} />
+              <Stat label="Space to reclaim" value={formatBytes(totalWasted)} />
+            </div>
+          </div>
+        </Card>
 
         {!loading && groups.length === 0 && (
-          <p className="p-3 text-dim">
-            [OK] NO DUPLICATED OR CONFLICTING SKILLS WERE FOUND ACROSS YOUR PROJECTS.
-          </p>
+          <Card label="Result">
+            <EmptyState icon={CircleCheck} title="No duplicated skills">
+              Every skill on this machine exists once. Nothing to tidy up.
+            </EmptyState>
+          </Card>
         )}
 
-        {exactGroups.length > 0 && (
-          <section aria-label="Exact duplicates" className="divide-y divide-line">
-            {exactGroups.map((group) => {
-              const chosen = selectedMembers(group);
-              const projectMembers = group.members.filter((m) => m.scope !== "user");
-              const chosenIds = [...chosen].filter((id) => projectMembers.some((m) => m.entityId === id));
-              const showPreview = previewOpen.has(group.id);
-              const source = group.members[0];
-
-              return (
-                <div key={group.id} className="space-y-3 p-3">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <h3 className="flex flex-wrap items-center gap-2 text-base font-semibold">
-                        <span>{group.skillName}</span>
-                        <Tag tone="accent">EXACT DUPLICATE ×{group.members.length}</Tag>
-                        {group.hasGlobal ? (
-                          <Tag tone="fg">GLOBAL COPY EXISTS</Tag>
+        {exactGroups.map((group) => {
+          const chosen = chosenMembers(group);
+          const projectMembers = group.members.filter((member) => member.scope !== "user");
+          const chosenIds = projectMembers.filter((member) => chosen.has(member.entityId)).map((member) => member.entityId);
+          const showPreview = previewOpen.has(group.id);
+          return (
+            <Card
+              key={group.id}
+              title={group.skillName}
+              description={`${plural(group.members.length, "identical copy", "identical copies")} · ${formatBytes(group.wastedBytes)} to reclaim`}
+              aside={
+                <>
+                  <Badge tone={group.hasGlobal ? "success" : "accent"} icon={group.hasGlobal ? Globe : undefined}>
+                    {group.hasGlobal ? "Already in Global" : "Not in Global yet"}
+                  </Badge>
+                  <Button size="sm" icon={showPreview ? EyeOff : Eye} aria-expanded={showPreview} onClick={() => togglePreview(group.id)}>
+                    {showPreview ? "Hide SKILL.md" : "Preview SKILL.md"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={chosenIds.length === 0}
+                    onClick={() =>
+                      bench.submitChange("Fold duplicates into Global", group.skillName, {
+                        change: "promote-skill",
+                        sourceEntityId: group.members[0].entityId,
+                        duplicateEntityIds: chosenIds,
+                        overwriteGlobal: false,
+                      })
+                    }
+                  >
+                    {group.hasGlobal ? `Remove ${plural(chosenIds.length, "project copy", "project copies")}…` : `Make Global, remove ${plural(chosenIds.length, "copy", "copies")}…`}
+                  </Button>
+                </>
+              }
+            >
+              <ul className="divide-y divide-line/60">
+                {group.members.map((member) => {
+                  const isGlobal = member.scope === "user";
+                  return (
+                    <li key={member.entityId} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2">
+                      <span className="flex w-5 shrink-0 justify-center">
+                        {isGlobal ? (
+                          <Globe size={14} aria-hidden="true" className="text-dim" />
                         ) : (
-                          <Tag tone="cyan">NOT GLOBAL YET</Tag>
+                          <input
+                            type="checkbox"
+                            checked={chosen.has(member.entityId)}
+                            onChange={() => toggleMember(group, member.entityId)}
+                            aria-label={`Remove the copy in ${memberPlace(member)}`}
+                          />
                         )}
-                      </h3>
-                      <p className="mt-0.5 text-xs text-dim">
-                        SLUG: {group.slug} · RECLAIMABLE: {formatBytes(group.wastedBytes)}
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() => togglePreview(group.id)}
-                        className="border border-line px-2 py-1 text-xs hover:bg-raised"
-                      >
-                        {showPreview ? "HIDE SKILL.MD" : "PREVIEW SKILL.MD"}
-                      </button>
-                      <ActionButton
-                        disabled={chosenIds.length === 0}
-                        onClick={() =>
-                          onPromote("Promote skill & clean duplicates", group.skillName, {
-                            change: "promote-skill",
-                            sourceEntityId: source.entityId,
-                            duplicateEntityIds: chosenIds,
-                            overwriteGlobal: false,
-                          })
-                        }
-                      >
-                        {group.hasGlobal
-                          ? `REMOVE ${chosenIds.length} PROJECT DUPLICATE(S)…`
-                          : `MAKE GLOBAL & REMOVE ${chosenIds.length} DUPLICATE(S)…`}
-                      </ActionButton>
-                    </div>
-                  </div>
-
-                  <ul className="space-y-1 border border-line bg-raised p-2 text-xs">
-                    {group.members.map((member) => {
-                      const isGlobal = member.scope === "user";
-                      const checked = !isGlobal && chosen.has(member.entityId);
-                      return (
-                        <li key={member.entityId} className="flex flex-wrap items-center gap-2">
-                          {isGlobal ? (
-                            <span className="w-4 text-center text-fg" aria-hidden="true">
-                              ★
-                            </span>
-                          ) : (
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => toggleMember(group, member.entityId)}
-                              aria-label={`Remove duplicate in ${member.projectName ?? member.sourcePath}`}
-                            />
-                          )}
-                          <ScopeTag scope={member.scope} />
-                          <span className="font-semibold">
-                            {isGlobal ? "GLOBAL (~/.claude/skills)" : (member.projectName ?? "Project")}
-                          </span>
-                          <span className="min-w-0 flex-1 truncate text-dim" title={member.sourcePath}>
-                            {member.sourcePath}
-                          </span>
-                          <span className="text-dim">{formatBytes(member.sizeBytes)}</span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              revealInExplorer(member.entityId).catch((err: unknown) => setDiffError(errorText(err)));
-                            }}
-                            className="border border-line bg-bg px-1.5 py-0 text-[11px] text-fg hover:bg-fg hover:text-bg"
-                          >
-                            OPEN IN EXPLORER
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-
-                  {showPreview && (
-                    <div className="max-h-64 overflow-auto border border-line bg-bg p-3">
-                      <MarkdownView text={group.previewText} />
-                    </div>
-                  )}
+                      </span>
+                      <ScopeBadge scope={member.scope} />
+                      <span className="text-[13px] font-medium">{memberPlace(member)}</span>
+                      <span className="min-w-0 flex-1 basis-48 truncate text-xs text-dim" title={member.sourcePath}>
+                        {member.sourcePath}
+                      </span>
+                      <span className="shrink-0 text-xs text-dim">{formatBytes(member.sizeBytes)}</span>
+                      <IconButton icon={FolderOpen} size="sm" label={`${revealLabel()}: ${memberPlace(member)}`} onClick={() => bench.reveal(member.entityId)} />
+                    </li>
+                  );
+                })}
+              </ul>
+              {showPreview && (
+                <div className="max-h-72 overflow-auto border-t border-line p-4">
+                  <Markdown text={group.previewText} />
                 </div>
-              );
-            })}
-          </section>
-        )}
+              )}
+            </Card>
+          );
+        })}
 
         {conflictGroups.length > 0 && (
-          <section aria-label="Same-name variants" className="border-t border-line">
-            <h3 className="border-b border-line bg-raised px-3 py-1.5 text-xs tracking-widest text-dim">
-              SAME-NAME VARIANTS (CONTENT DIFFERS — INSPECT BEFORE MERGING)
-            </h3>
-            <div className="divide-y divide-line">
-              {conflictGroups.map((group) => {
-                const diff = diffByGroup.get(group.id);
-                return (
-                  <div key={group.id} className="space-y-2 p-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-semibold">{group.skillName}</span>
-                        <Tag tone="dim">DIFFERENT CONTENT ×{group.members.length}</Tag>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void inspectDiff(group)}
-                        className="border border-line px-2 py-1 text-xs hover:bg-raised"
-                      >
-                        COMPARE FIRST TWO
-                      </button>
-                    </div>
-                    <ul className="space-y-1 text-xs text-dim">
-                      {group.members.map((m) => (
-                        <li key={m.entityId} className="flex flex-wrap items-center gap-2">
-                          <ScopeTag scope={m.scope} />
-                          <span className="text-fg">
-                            {m.scope === "user" ? "GLOBAL" : (m.projectName ?? "Project")}
-                          </span>
-                          <span className="min-w-0 flex-1 truncate">{m.sourcePath}</span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              revealInExplorer(m.entityId).catch((err: unknown) => setDiffError(errorText(err)));
-                            }}
-                            className="border border-line bg-raised px-1.5 py-0 text-[11px] text-fg hover:bg-fg hover:text-bg"
-                          >
-                            OPEN IN EXPLORER
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                    {diff && (
-                      <div className="border border-line bg-raised p-2 text-xs">
-                        <p className="mb-1 text-dim">
-                          DIFF: <span className="text-danger">- {diff.leftLabel}</span> vs{" "}
-                          <span className="text-fg">+ {diff.rightLabel}</span>
-                        </p>
-                        <pre className="max-h-60 overflow-auto font-mono leading-relaxed">
-                          {diff.diffLines.map((line, idx) => (
-                            <div
-                              key={idx}
-                              className={
-                                line.startsWith("+ ")
-                                  ? "text-fg"
-                                  : line.startsWith("- ")
-                                    ? "text-danger"
-                                    : "text-dim"
-                              }
-                            >
-                              {line}
-                            </div>
-                          ))}
-                        </pre>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+          <>
+            <div className="px-1 pt-2">
+              <Eyebrow>Same name, different content</Eyebrow>
+              <p className="mt-1 text-xs text-dim">These share a name but not their instructions. Compare them before deciding which to keep.</p>
             </div>
-          </section>
+            {conflictGroups.map((group) => {
+              const diff = diffByGroup.get(group.id);
+              const pair = pairOf(group);
+              const variants = (side: 0 | 1) => (
+                <Select
+                  aria-label={`${group.skillName}: ${side === 0 ? "first" : "second"} variant to compare`}
+                  value={pair[side]}
+                  onChange={(event) => choosePair(group, side, event.target.value)}
+                  className="h-7 min-w-40 flex-1 basis-56 text-xs"
+                >
+                  {group.members.map((member) => (
+                    <option key={member.entityId} value={member.entityId}>
+                      {memberPlace(member)} — {member.sourcePath}
+                    </option>
+                  ))}
+                </Select>
+              );
+              return (
+                <Card
+                  key={group.id}
+                  title={group.skillName}
+                  description={plural(group.members.length, "variant")}
+                  aside={
+                    <Button size="sm" icon={GitCompareArrows} loading={comparing === group.id} onClick={() => void compare(group)}>
+                      Compare
+                    </Button>
+                  }
+                >
+                  {group.members.length > 2 && (
+                    <div className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-2.5 text-xs text-dim">
+                      <span>Compare</span>
+                      {variants(0)}
+                      <span>with</span>
+                      {variants(1)}
+                    </div>
+                  )}
+                  <ul className="divide-y divide-line/60">
+                    {group.members.map((member) => (
+                      <li key={member.entityId} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2">
+                        <ScopeBadge scope={member.scope} />
+                        <span className="text-[13px] font-medium">{memberPlace(member)}</span>
+                        <span className="min-w-0 flex-1 basis-48 truncate text-xs text-dim" title={member.sourcePath}>
+                          {member.sourcePath}
+                        </span>
+                        <IconButton icon={FolderOpen} size="sm" label={`${revealLabel()}: ${memberPlace(member)}`} onClick={() => bench.reveal(member.entityId)} />
+                      </li>
+                    ))}
+                  </ul>
+                  {diff && (
+                    <div className="border-t border-line p-4">
+                      <DiffLines diff={diff} />
+                    </div>
+                  )}
+                </Card>
+              );
+            })}
+          </>
         )}
-      </Panel>
+      </div>
     </div>
   );
 }

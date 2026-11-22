@@ -5,4 +5,9 @@ export type RestoreReport = { restored: Array<string>,
 /**
  * Items left in the trash, with the reason.
  */
-skipped: Array<SkippedItem>, };
+skipped: Array<SkippedItem>, 
+/**
+ * When what was in the way was moved aside to make room: the trash entry
+ * that now holds it.
+ */
+replacedTrashId: string | null, };

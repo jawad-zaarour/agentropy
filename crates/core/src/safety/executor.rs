@@ -25,7 +25,9 @@ pub enum SafetyError {
     OutsideOwnedFolders(String),
     #[error("the file changed on disk since you opened it ({0}). Reload and try again.")]
     Conflict(String),
-    #[error("the target already exists ({0}). Enable overwrite or choose a different name.")]
+    #[error(
+        "something already exists at {0}. Nothing was changed. Rescan, then choose another name or agree to replace it."
+    )]
     AlreadyExists(String),
     #[error("a safe copy could not be made, so nothing was removed: {0}")]
     Backup(#[from] TrashError),
@@ -33,6 +35,8 @@ pub enum SafetyError {
     Value(String),
     #[error("the item could not be moved to the trash, and everything was put back: {0}")]
     Move(String),
+    #[error("the item could not be moved to the trash: {0}")]
+    MoveIncomplete(String),
     #[error("could not write the file ({0}): {1}")]
     Write(String, String),
     #[error("{0}")]
@@ -66,6 +70,15 @@ struct Value<'a> {
     pointer: &'a str,
     name: &'a str,
     undo: &'a Option<ToolCommand>,
+}
+
+/// Why a move into the trash stopped. Only a move that left nothing behind may
+/// say that everything was put back.
+fn move_error(error: TrashError) -> SafetyError {
+    match error {
+        TrashError::KeptInTrash(_) => SafetyError::MoveIncomplete(error.to_string()),
+        other => SafetyError::Move(other.to_string()),
+    }
 }
 
 /// A path with `..` in it could climb back out of an owned folder.
@@ -201,6 +214,15 @@ impl Executor {
                     "source folder or file does not exist".to_string(),
                 ));
             }
+            // A copy never lands on something that is there: the files of the
+            // two would be mixed, and what was there would be lost without a
+            // copy. A plan that replaces a folder moves it to the trash first.
+            let moved_away = moves
+                .iter()
+                .any(|path| project_key(path, host.os) == project_key(to, host.os));
+            if Path::new(to).exists() && !moved_away {
+                return Err(SafetyError::AlreadyExists((*to).to_string()));
+            }
         }
         for value in &values {
             let key = project_key(value.path, host.os);
@@ -280,7 +302,7 @@ impl Executor {
                     if tree_dest_keys.contains(&key) {
                         if let Err(error) = writer.take(Path::new(path)) {
                             writer.abort();
-                            return Err(SafetyError::Move(error.to_string()));
+                            return Err(move_error(error));
                         }
                     } else {
                         deferred_moves.push(path);
@@ -301,7 +323,7 @@ impl Executor {
                 for path in deferred_moves {
                     if let Err(error) = writer.take(Path::new(path)) {
                         writer.abort();
-                        return Err(SafetyError::Move(error.to_string()));
+                        return Err(move_error(error));
                     }
                 }
                 kept = Some(writer.commit()?);
@@ -371,6 +393,19 @@ impl Executor {
         let report = self
             .trash
             .restore_with(id, &mut |command, value| run_undo(host, command, value))?;
+        Ok(report)
+    }
+
+    /// Put a trash entry back, moving what is in the way into the trash
+    /// first. This undoes a save or a replacement: the earlier version
+    /// returns, and the version the change wrote is kept for 30 days.
+    pub fn restore_replacing(&self, host: &Host, id: &str) -> Result<RestoreReport, SafetyError> {
+        if self.is_read_only() {
+            return Err(SafetyError::ReadOnly);
+        }
+        let report = self
+            .trash
+            .restore_replacing(id, &mut |command, value| run_undo(host, command, value))?;
         Ok(report)
     }
 }

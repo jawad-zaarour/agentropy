@@ -1,5 +1,5 @@
 import { useCallback } from "react";
-import { type Entity, planDelete, type Receipt } from "../../lib/api";
+import { type Entity, type Kind, planDelete, type Receipt } from "../../lib/api";
 import { PlanDialog } from "./PlanDialog";
 
 interface DeleteDialogProps {
@@ -15,43 +15,38 @@ interface Wording {
   confirm: string;
 }
 
+const PLANNING = "Working out what will be moved. Nothing is changed yet.";
+const TO_TRASH = "Moving to the trash…";
+
+const WORDING: Partial<Record<Kind, Wording>> = {
+  session: { title: "Delete session", planning: PLANNING, working: TO_TRASH, confirm: "Delete session" },
+  skill: { title: "Delete skill", planning: PLANNING, working: TO_TRASH, confirm: "Delete skill" },
+  agent: { title: "Delete subagent", planning: PLANNING, working: TO_TRASH, confirm: "Delete subagent" },
+  memory: { title: "Delete memory file", planning: PLANNING, working: TO_TRASH, confirm: "Delete file" },
+  hook: {
+    title: "Remove hook",
+    planning: "Working out what changes in the settings file. Nothing is changed yet.",
+    working: "Backing up the settings file, then removing the hook…",
+    confirm: "Remove hook",
+  },
+  "mcp-server": {
+    title: "Remove MCP server",
+    planning: "Working out how Claude Code removes this server. Nothing is changed yet.",
+    working: "Keeping a copy, then asking Claude Code to remove it…",
+    confirm: "Remove server",
+  },
+};
+
+const PROJECT_WORDING: Wording = {
+  title: "Delete project records",
+  planning: "Asking Claude Code what it would remove. Nothing is changed yet.",
+  working: "Copying to the trash, then removing…",
+  confirm: "Delete records",
+};
+
 /** What the dialog says, by the kind of item being deleted. */
 export function deleteWording(entity: Entity): Wording {
-  const planning = "WORKING OUT WHAT WILL BE MOVED. NOTHING IS CHANGED YET.";
-  if (entity.kind === "session") {
-    return { title: "Delete session", planning, working: "MOVING TO THE TRASH", confirm: "DELETE SESSION" };
-  }
-  if (entity.kind === "skill") {
-    return { title: "Delete skill", planning, working: "MOVING TO THE TRASH", confirm: "DELETE SKILL" };
-  }
-  if (entity.kind === "agent") {
-    return { title: "Delete subagent", planning, working: "MOVING TO THE TRASH", confirm: "DELETE AGENT" };
-  }
-  if (entity.kind === "memory") {
-    return { title: "Delete memory file", planning, working: "MOVING TO THE TRASH", confirm: "DELETE FILE" };
-  }
-  if (entity.kind === "hook") {
-    return {
-      title: "Remove hook",
-      planning: "WORKING OUT WHAT SETTINGS WILL CHANGE. NOTHING IS CHANGED YET.",
-      working: "BACKING UP SETTINGS TO TRASH, THEN REMOVING HOOK",
-      confirm: "REMOVE HOOK",
-    };
-  }
-  if (entity.kind === "mcp-server") {
-    return {
-      title: "Remove MCP server",
-      planning: "WORKING OUT HOW CLAUDE CODE REMOVES THIS SERVER. NOTHING IS CHANGED YET.",
-      working: "KEEPING A COPY, THEN ASKING CLAUDE CODE TO REMOVE IT",
-      confirm: "REMOVE SERVER",
-    };
-  }
-  return {
-    title: "Delete project records",
-    planning: "ASKING CLAUDE CODE WHAT IT WOULD REMOVE. NOTHING IS CHANGED YET.",
-    working: "COPYING TO THE TRASH, THEN REMOVING",
-    confirm: "DELETE RECORDS",
-  };
+  return WORDING[entity.kind] ?? PROJECT_WORDING;
 }
 
 /**

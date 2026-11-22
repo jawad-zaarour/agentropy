@@ -15,7 +15,19 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let inventory = scan_all(&Registry::builtin(), &host, &ScanRequest::default());
+    // `scan_summary 3` scans three times and prints how long each took: the
+    // first reads everything, the later ones show what a rescan costs.
+    let repeats: usize = std::env::args()
+        .nth(1)
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let registry = Registry::builtin();
+    let mut inventory = scan_all(&registry, &host, &ScanRequest::default());
+    for round in 2..=repeats {
+        println!("scan {}: {} ms", round - 1, inventory.duration_ms);
+        inventory = scan_all(&registry, &host, &ScanRequest::default());
+    }
 
     println!("agentropy scan summary ({} ms)", inventory.duration_ms);
     println!();

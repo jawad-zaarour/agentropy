@@ -6,16 +6,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
+use super::hooks::{ACTION_CHARS, handler_summary};
 use super::layout::{CLI, DESKTOP, Layout, PROVIDER};
 use super::running::live_sessions;
-use super::sessions::parse_transcript;
+use super::sessions::read_transcript;
 use crate::frontmatter;
 use crate::fsutil::{
-    DirStats, children, dir_content_hash, dir_stats, file_size, files_with_extension, fnv1a,
-    modified_ms, name_of, path_string, stem_of,
+    DirStats, children, dir_content_hash_for_scan, dir_stats, file_size, files_with_extension,
+    fnv1a, modified_ms, name_of, path_string, stem_of,
 };
 use crate::host::{Host, Os};
 use crate::mask::{mask_args, sanitize_url};
@@ -42,7 +45,7 @@ pub(super) fn pointer_token(token: &str) -> String {
     token.replace('~', "~0").replace('/', "~1")
 }
 
-fn truncate(text: &str, max_chars: usize) -> String {
+pub(super) fn truncate(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         text.to_string()
     } else {
@@ -200,21 +203,33 @@ impl<'a> Scanner<'a> {
         if !cli_present && self.layout.desktop_dirs.is_empty() {
             return self.out;
         }
-        if cli_present {
-            let state = self.load_state();
-            self.projects_from_state(state.as_ref());
-            self.projects_from_history();
-            self.sessions(request);
-            self.settings();
-            self.user_items();
-            self.plugins();
-            self.mcp_from_state(state.as_ref());
-            self.project_items();
-        }
-        self.desktop();
-        self.link_usage();
-        self.emit_projects();
-        self.disk();
+        // Measuring folders touches every file under them, and none of the
+        // rest waits for it: it runs beside the reading of the configuration.
+        let places = DiskPlaces {
+            config_dir: self.layout.config_dir.clone(),
+            state_file: self.layout.state_file.clone(),
+            desktop_dirs: self.layout.desktop_dirs.clone(),
+            extra: self.layout.extra_disk_roots.clone(),
+        };
+        let disk = std::thread::scope(|scope| {
+            let measuring = scope.spawn(|| disk_usage(&places));
+            if cli_present {
+                let state = self.load_state();
+                self.projects_from_state(state.as_ref());
+                self.projects_from_history();
+                self.sessions(request);
+                self.settings();
+                self.user_items();
+                self.plugins();
+                self.mcp_from_state(state.as_ref());
+                self.project_items();
+            }
+            self.desktop();
+            self.link_usage();
+            self.emit_projects();
+            measuring.join().unwrap_or_default()
+        });
+        self.out.disk = disk;
         self.out
     }
 
@@ -455,25 +470,42 @@ impl<'a> Scanner<'a> {
         let mut unknown_records = 0u64;
         let mut unknown_types: BTreeSet<String> = BTreeSet::new();
 
-        for folder in children(&projects_dir) {
-            if !folder.is_dir() {
-                continue;
-            }
-            let folder_name = name_of(&folder);
+        let folders: Vec<PathBuf> = children(&projects_dir)
+            .into_iter()
+            .filter(|folder| folder.is_dir())
+            .collect();
+        let transcripts: Vec<Vec<PathBuf>> = folders
+            .iter()
+            .map(|folder| {
+                children(folder)
+                    .into_iter()
+                    .filter(|file| name_of(file).ends_with(".jsonl") && file.is_file())
+                    .collect()
+            })
+            .collect();
+        // Reading transcripts is most of a scan, and each one is a file of
+        // its own: they are read side by side, then used in order below.
+        let mut read = if request.skip_sessions {
+            Vec::new()
+        } else {
+            let every: Vec<&PathBuf> = transcripts.iter().flatten().collect();
+            side_by_side(&every, |file| read_transcript(file))
+        }
+        .into_iter();
+
+        for (folder, files) in folders.iter().zip(&transcripts) {
+            let folder_name = name_of(folder);
             let mut folder_project: Option<String> = None;
 
-            for file in children(&folder) {
-                let file_name = name_of(&file);
-                if !file_name.ends_with(".jsonl") || !file.is_file() {
-                    continue;
-                }
+            for file in files {
+                let file_name = name_of(file);
                 // `<id>.orphaned-<time>-<suffix>.jsonl` is a copy Claude Code set aside.
                 let (session_id, set_aside) = match file_name.split_once(".orphaned-") {
                     Some((id, _)) => (id.to_string(), true),
-                    None => (stem_of(&file), false),
+                    None => (stem_of(file), false),
                 };
                 let short_id: String = session_id.chars().take(8).collect();
-                let transcript_bytes = file_size(&file);
+                let transcript_bytes = file_size(file);
 
                 let origin = Origin {
                     scope: Scope::Project,
@@ -485,7 +517,7 @@ impl<'a> Scanner<'a> {
                         Status::Active
                     },
                 };
-                let mut entity = self.new_entity(Kind::Session, origin, short_id, &file, None);
+                let mut entity = self.new_entity(Kind::Session, origin, short_id, file, None);
                 let mut attrs = json!({
                     "sessionId": session_id,
                     "folder": folder_name,
@@ -497,7 +529,7 @@ impl<'a> Scanner<'a> {
                 let mut used: Vec<(Kind, String, u64, bool)> = Vec::new();
 
                 if !request.skip_sessions {
-                    match parse_transcript(&file) {
+                    match read.next().unwrap_or_else(|| read_transcript(file)) {
                         Ok(meta) => {
                             if let Some(cwd) = &meta.cwd {
                                 project = self.note_project(cwd, "transcripts");
@@ -543,7 +575,7 @@ impl<'a> Scanner<'a> {
                             self.diagnostic(
                                 Level::Warn,
                                 format!("Could not read a transcript: {error}"),
-                                Some(&file),
+                                Some(file),
                             );
                         }
                     }
@@ -630,7 +662,7 @@ impl<'a> Scanner<'a> {
                 self.out.entities.push(entity);
             }
 
-            self.auto_memory(&folder, &folder_name, folder_project);
+            self.auto_memory(folder, &folder_name, folder_project);
         }
 
         if bad_lines > 0 {
@@ -819,19 +851,7 @@ impl<'a> Scanner<'a> {
                     continue;
                 };
                 for (handler_index, handler) in handlers.iter().enumerate() {
-                    let kind = handler
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("command");
-                    let action = ["command", "url", "prompt", "tool"]
-                        .iter()
-                        .find_map(|key| handler.get(*key).and_then(Value::as_str))
-                        .unwrap_or("");
-                    let action = if kind == "http" {
-                        sanitize_url(action)
-                    } else {
-                        action.to_string()
-                    };
+                    let (kind, action) = handler_summary(handler);
                     let pointer = format!(
                         "/hooks/{}/{group_index}/hooks/{handler_index}",
                         pointer_token(event)
@@ -847,7 +867,11 @@ impl<'a> Scanner<'a> {
                     Self::set_attr(&mut entity, "event", json!(event));
                     Self::set_attr(&mut entity, "matcher", json!(matcher));
                     Self::set_attr(&mut entity, "type", json!(kind));
-                    Self::set_attr(&mut entity, "action", json!(truncate(&action, 600)));
+                    Self::set_attr(
+                        &mut entity,
+                        "action",
+                        json!(truncate(&action, ACTION_CHARS)),
+                    );
                     if let Some(timeout) = handler.get("timeout") {
                         Self::set_attr(&mut entity, "timeout", timeout.clone());
                     }
@@ -927,7 +951,7 @@ impl<'a> Scanner<'a> {
             entity.size_bytes = stats.bytes;
             Self::set_attr(&mut entity, "folder", json!(path_string(dir)));
             Self::set_attr(&mut entity, "files", json!(stats.files));
-            if !linked && let Some(hash) = dir_content_hash(dir) {
+            if !linked && let Some(hash) = dir_content_hash_for_scan(dir, &stats) {
                 Self::set_attr(&mut entity, "contentHash", json!(hash));
             }
             if synced {
@@ -1356,73 +1380,121 @@ impl<'a> Scanner<'a> {
     }
 
     // ---- disk usage -----------------------------------------------------------------
+}
 
-    fn disk(&mut self) {
-        let config_dir = self.layout.config_dir.clone();
-        self.disk_children(CLI, &config_dir);
+/// The folders whose size the overview reports.
+struct DiskPlaces {
+    config_dir: PathBuf,
+    state_file: PathBuf,
+    desktop_dirs: Vec<PathBuf>,
+    extra: Vec<(&'static str, &'static str, PathBuf)>,
+}
 
-        let state_file = self.layout.state_file.clone();
-        if state_file.is_file() {
-            self.out.disk.push(DiskEntry {
-                surface: CLI.to_string(),
-                label: name_of(&state_file),
-                path: path_string(&state_file),
-                bytes: file_size(&state_file),
-                files: 1,
-            });
+fn disk_usage(places: &DiskPlaces) -> Vec<DiskEntry> {
+    let mut disk = Vec::new();
+    disk_children(&mut disk, CLI, &places.config_dir);
+
+    if places.state_file.is_file() {
+        disk.push(DiskEntry {
+            surface: CLI.to_string(),
+            label: name_of(&places.state_file),
+            path: path_string(&places.state_file),
+            bytes: file_size(&places.state_file),
+            files: 1,
+        });
+    }
+    for dir in &places.desktop_dirs {
+        disk_children(&mut disk, DESKTOP, dir);
+    }
+    for (surface, label, root) in &places.extra {
+        if !root.exists() {
+            continue;
         }
-        for dir in self.layout.desktop_dirs.clone() {
-            self.disk_children(DESKTOP, &dir);
+        let stats = dir_stats(root);
+        disk.push(DiskEntry {
+            surface: surface.to_string(),
+            label: label.to_string(),
+            path: path_string(root),
+            bytes: stats.bytes,
+            files: stats.files,
+        });
+    }
+    disk
+}
+
+/// One entry per top-level folder, plus one for the loose files beside them.
+/// The folders are measured side by side: one of them is often far larger
+/// than the rest, and the others need not wait for it.
+fn disk_children(disk: &mut Vec<DiskEntry>, surface: &str, root: &Path) {
+    let mut loose = DirStats::default();
+    let mut folders = Vec::new();
+    for child in children(root) {
+        let Ok(meta) = fs::symlink_metadata(&child) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
         }
-        for (surface, label, root) in self.layout.extra_disk_roots.clone() {
-            if !root.exists() {
-                continue;
-            }
-            let stats = dir_stats(&root);
-            self.out.disk.push(DiskEntry {
-                surface: surface.to_string(),
-                label: label.to_string(),
-                path: path_string(&root),
-                bytes: stats.bytes,
-                files: stats.files,
-            });
+        if meta.is_dir() {
+            folders.push(child);
+        } else {
+            loose.bytes += meta.len();
+            loose.files += 1;
         }
     }
+    let sizes = side_by_side(&folders, |folder| dir_stats(folder));
+    for (folder, stats) in folders.iter().zip(sizes) {
+        disk.push(DiskEntry {
+            surface: surface.to_string(),
+            label: name_of(folder),
+            path: path_string(folder),
+            bytes: stats.bytes,
+            files: stats.files,
+        });
+    }
+    if loose.files > 0 {
+        disk.push(DiskEntry {
+            surface: surface.to_string(),
+            label: "(loose files)".to_string(),
+            path: path_string(root),
+            bytes: loose.bytes,
+            files: loose.files,
+        });
+    }
+}
 
-    /// One entry per top-level folder, plus one for the loose files beside them.
-    fn disk_children(&mut self, surface: &str, root: &Path) {
-        let mut loose = DirStats::default();
-        for child in children(root) {
-            let Ok(meta) = fs::symlink_metadata(&child) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                let stats = dir_stats(&child);
-                self.out.disk.push(DiskEntry {
-                    surface: surface.to_string(),
-                    label: name_of(&child),
-                    path: path_string(&child),
-                    bytes: stats.bytes,
-                    files: stats.files,
-                });
-            } else {
-                loose.bytes += meta.len();
-                loose.files += 1;
-            }
-        }
-        if loose.files > 0 {
-            self.out.disk.push(DiskEntry {
-                surface: surface.to_string(),
-                label: "(loose files)".to_string(),
-                path: path_string(root),
-                bytes: loose.bytes,
-                files: loose.files,
+/// Run `work` on every item, on a few threads, and give the results in the
+/// order of the items.
+fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(8)
+        .min(items.len());
+    if threads <= 1 {
+        return items.iter().map(work).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let done: Mutex<Vec<Option<R>>> = Mutex::new(items.iter().map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(index) else {
+                        break;
+                    };
+                    let result = work(item);
+                    done.lock().unwrap_or_else(|p| p.into_inner())[index] = Some(result);
+                }
             });
         }
-    }
+    });
+    done.into_inner()
+        .unwrap_or_else(|p| p.into_inner())
+        .into_iter()
+        .zip(items)
+        .map(|(result, item)| result.unwrap_or_else(|| work(item)))
+        .collect()
 }
 
 #[derive(serde::Deserialize)]

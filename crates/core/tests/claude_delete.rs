@@ -522,12 +522,13 @@ fn nothing_to_do_and_unsupported_requests_say_so() {
         );
     }
 
+    // Several ids that are no longer in the inventory: nothing can be removed.
     let two = Change::Delete {
         entity_ids: vec!["a".into(), "b".into()],
     };
     assert!(matches!(
         ClaudeProvider.plan(&host, &two, &inventory.entities),
-        Err(PlanError::Unsupported(_))
+        Err(PlanError::Blocked(_))
     ));
 
     // Without the command-line tool there is no way to purge.
@@ -910,6 +911,68 @@ fn a_move_that_fails_part_way_puts_everything_back() {
     ));
     assert!(present.is_file(), "the first file was put back");
     assert!(executor.trash().list().is_empty());
+}
+
+/// Windows will not delete a file that another program holds open, and
+/// removing a folder is not all-or-nothing: the files before the held one are
+/// already gone when it stops. A delete that ends this way must lose nothing.
+#[cfg(windows)]
+#[test]
+fn a_delete_stopped_by_a_file_held_open_loses_nothing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ: u32 = 1;
+
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let executor = sandbox.executor();
+    executor.set_read_only(false);
+    let skill = sandbox.config().join("skills").join("alpha");
+    fs::write(skill.join("a-first.txt"), "first").unwrap();
+    fs::write(skill.join("z-last.txt"), "last").unwrap();
+    let files = ["SKILL.md", "a-first.txt", "notes.txt", "z-last.txt"];
+    let before: Vec<Vec<u8>> = files
+        .iter()
+        .map(|name| fs::read(skill.join(name)).unwrap())
+        .collect();
+
+    let plan = ChangePlan {
+        summary: "delete a skill in use".into(),
+        steps: vec![],
+        ops: vec![FileOp::Trash {
+            path: skill.to_string_lossy().into_owned(),
+        }],
+        warnings: vec![],
+        tool_preview: None,
+        reversible: true,
+        confirm_word: None,
+    };
+    // Another program has one of the skill's files open and does not share it for deletion.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ)
+        .open(skill.join("notes.txt"))
+        .unwrap();
+    let outcome = apply(&executor, &host, &plan);
+    drop(held);
+
+    assert!(matches!(outcome, Err(SafetyError::Move(_))), "{outcome:?}");
+    for (name, content) in files.iter().zip(&before) {
+        assert_eq!(
+            &fs::read(skill.join(name)).unwrap(),
+            content,
+            "{name} is still in place, unchanged"
+        );
+    }
+    assert!(
+        executor.trash().list().is_empty(),
+        "nothing is listed in the trash for a delete that did not happen"
+    );
+    assert!(
+        fs::read_dir(executor.trash().dir())
+            .map(|entries| entries.count() == 0)
+            .unwrap_or(true),
+        "no copy is left behind in the trash folder"
+    );
 }
 
 #[test]
@@ -1470,4 +1533,433 @@ fn a_failed_removal_keeps_the_copy_and_a_restore_never_overwrites() {
         executor.restore(&host, &entry.id),
         Err(SafetyError::ReadOnly)
     ));
+}
+
+/// agentropy can stop in the middle of a change: the window is closed, the
+/// machine loses power, the disk fills up. What had already been moved to the
+/// trash must still be listed afterwards, or nobody could put it back.
+#[test]
+fn a_change_that_never_finishes_still_leaves_what_it_moved_in_the_trash() {
+    let sandbox = Sandbox::new();
+    let executor = sandbox.executor();
+    let trash = executor.trash();
+    let skill = sandbox.config().join("skills").join("alpha");
+    let text = fs::read(skill.join("SKILL.md")).unwrap();
+
+    // The change gets as far as moving the skill, and never commits.
+    let mut writer = trash.begin("an interrupted delete", "claude").unwrap();
+    writer.take(&skill).unwrap();
+    drop(writer);
+    assert!(!skill.exists());
+
+    let entries = trash.list();
+    assert_eq!(entries.len(), 1, "the moved skill is listed");
+    assert!(!entries[0].completed);
+    assert_eq!(entries[0].items.len(), 1);
+    // A day later the sweep of unfinished copies leaves it alone.
+    assert_eq!(
+        trash.purge_expired(entries[0].created_ms + 2 * 24 * 60 * 60 * 1000),
+        0
+    );
+
+    let report = trash.restore(&entries[0].id).unwrap();
+    assert_eq!(report.restored.len(), 1);
+    assert_eq!(fs::read(skill.join("SKILL.md")).unwrap(), text);
+    assert!(trash.list().is_empty());
+
+    // A copy that is given up leaves no entry behind.
+    let mut writer = trash.begin("a backup that is given up", "claude").unwrap();
+    writer.keep(&skill).unwrap();
+    writer.abort();
+    assert!(trash.list().is_empty());
+    assert!(skill.join("SKILL.md").is_file());
+}
+
+/// A plan is made from what was on disk when it was planned. If a folder
+/// appears at the destination of a copy before the plan is applied, the copy
+/// must not be poured into it.
+#[test]
+fn a_copy_never_lands_on_a_folder_that_appeared_after_the_plan() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let executor = sandbox.executor();
+    executor.set_read_only(false);
+    let source = sandbox.config().join("skills").join("alpha");
+    let target = sandbox.config().join("skills").join("alpha-copy");
+
+    let plan = ChangePlan {
+        summary: "copy a skill".into(),
+        steps: vec![],
+        ops: vec![FileOp::CopyTree {
+            from: source.to_string_lossy().into_owned(),
+            to: target.to_string_lossy().into_owned(),
+        }],
+        warnings: vec![],
+        tool_preview: None,
+        reversible: true,
+        confirm_word: None,
+    };
+    // Someone creates a skill of that name in the meantime.
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("SKILL.md"), "written by someone else").unwrap();
+
+    let outcome = apply(&executor, &host, &plan);
+    assert!(
+        matches!(outcome, Err(SafetyError::AlreadyExists(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("SKILL.md")).unwrap(),
+        "written by someone else"
+    );
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+
+    // With the destination free, the same plan goes through.
+    fs::remove_dir_all(&target).unwrap();
+    apply(&executor, &host, &plan).unwrap();
+    assert!(target.join("SKILL.md").is_file());
+}
+
+/// Tidying up: several items in one plan, with one trash entry that puts all
+/// of them back. What cannot be removed is left out with its reason, and does
+/// not stop the rest.
+#[test]
+fn several_items_are_deleted_with_one_plan_and_one_trash_entry() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let executor = sandbox.executor();
+    executor.set_read_only(false);
+    let inventory = sandbox.scan(&host);
+
+    let own_skill = item(&inventory, Kind::Skill, "alpha");
+    let old_session = session(&inventory, "3333");
+    let plugin_skill = item(&inventory, Kind::Skill, "gamma");
+    let hook = item(&inventory, Kind::Hook, "PreToolUse [Bash]");
+    let change = Change::Delete {
+        entity_ids: vec![
+            own_skill.id.clone(),
+            old_session.id.clone(),
+            plugin_skill.id.clone(),
+            hook.id.clone(),
+            // Selected twice: counted once.
+            own_skill.id.clone(),
+        ],
+    };
+    let plan = ClaudeProvider
+        .plan(&host, &change, &inventory.entities)
+        .unwrap();
+
+    assert_eq!(plan.summary, "Delete 2 items");
+    assert!(plan.reversible);
+    assert_eq!(plan.confirm_word, None);
+    // Each removed item has its line, then the one about the trash.
+    assert_eq!(plan.steps.len(), 3, "{:?}", plan.steps);
+    assert!(plan.steps[0].contains("alpha"));
+    assert!(plan.steps[2].contains("one entry"));
+    // The two that stay are named, each with its own reason.
+    let left_out: Vec<&String> = plan
+        .warnings
+        .iter()
+        .filter(|warning| warning.contains("is left out"))
+        .collect();
+    assert_eq!(left_out.len(), 2, "{:?}", plan.warnings);
+    assert!(
+        left_out
+            .iter()
+            .any(|w| w.contains("gamma") && w.contains("plugin demo@mkt"))
+    );
+    assert!(
+        left_out
+            .iter()
+            .any(|w| w.contains("hook") && w.contains("on its own"))
+    );
+    // Only moves to the trash: nothing is rewritten and no command runs.
+    assert!(plan.ops.iter().all(|op| matches!(op, FileOp::Trash { .. })));
+
+    let receipt = apply(&executor, &host, &plan).unwrap();
+    assert!(receipt.kept_files > 0);
+    let after = sandbox.scan(&host);
+    assert!(!has_item(&after, Kind::Skill, "alpha"));
+    assert!(!has_session(&after, "3333"));
+    assert!(has_item(&after, Kind::Skill, "gamma"));
+    assert!(has_item(&after, Kind::Hook, "PreToolUse [Bash]"));
+
+    // One entry holds everything, and one restore brings everything back.
+    let entries = executor.trash().list();
+    assert_eq!(entries.len(), 1);
+    let report = executor.restore(&host, &entries[0].id).unwrap();
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    let restored = sandbox.scan(&host);
+    assert!(has_item(&restored, Kind::Skill, "alpha"));
+    assert!(has_session(&restored, "3333"));
+
+    // When nothing in the selection can be removed, there is no plan at all.
+    let refused = ClaudeProvider.plan(
+        &host,
+        &Change::Delete {
+            entity_ids: vec![plugin_skill.id.clone(), hook.id.clone()],
+        },
+        &restored.entities,
+    );
+    match refused {
+        Err(PlanError::Blocked(reason)) => {
+            assert!(reason.contains("None of the selected"), "{reason}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(matches!(
+        ClaudeProvider.plan(
+            &host,
+            &Change::Delete { entity_ids: vec![] },
+            &restored.entities
+        ),
+        Err(PlanError::NothingToDo(_))
+    ));
+}
+
+/// A project and one of its sessions, selected together: the session's files
+/// lie in the folder that is kept for the project. They go into the trash
+/// once, whichever was selected first, so one restore puts everything back
+/// and finds nothing of its own in the way.
+#[test]
+fn an_item_inside_another_selected_item_is_kept_once() {
+    for session_first in [false, true] {
+        let sandbox = Sandbox::new();
+        let host = sandbox.host();
+        let executor = sandbox.executor();
+        executor.set_read_only(false);
+        let inventory = sandbox.scan(&host);
+        let app = project(&inventory, "app");
+        let inside = session(&inventory, "3333");
+        let folder = sandbox.folder("C--work-app");
+        let transcript = PathBuf::from(&inside.source.path);
+        assert!(transcript.starts_with(&folder));
+
+        let mut entity_ids = vec![app.id.clone(), inside.id.clone()];
+        if session_first {
+            entity_ids.reverse();
+        }
+        let plan = ClaudeProvider
+            .plan(&host, &Change::Delete { entity_ids }, &inventory.entities)
+            .unwrap();
+
+        assert_eq!(plan.summary, "Delete 2 items");
+        let kept: Vec<&Path> = plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                FileOp::Trash { path } | FileOp::Backup { path } => Some(Path::new(path)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kept.iter().filter(|path| **path == folder).count(),
+            1,
+            "the project's folder is kept: {kept:?}"
+        );
+        for (index, path) in kept.iter().enumerate() {
+            for (other_index, other) in kept.iter().enumerate() {
+                assert!(
+                    index == other_index || !path.starts_with(other),
+                    "{path:?} is kept twice: it lies inside {other:?}"
+                );
+            }
+        }
+        // The size in the plan is the folder's: the session, which lies in
+        // it, is not counted a second time.
+        fn tree_bytes(path: &Path) -> u64 {
+            let meta = fs::metadata(path).unwrap();
+            if meta.is_file() {
+                return meta.len();
+            }
+            fs::read_dir(path)
+                .unwrap()
+                .flatten()
+                .map(|entry| tree_bytes(&entry.path()))
+                .sum()
+        }
+        let folder_bytes = tree_bytes(&folder);
+        assert!(folder_bytes < 1024, "the fixture's folder is small");
+        let trash_step = plan.steps.last().unwrap();
+        assert!(trash_step.contains("one entry"), "{trash_step}");
+        assert!(
+            trash_step.contains(&format!("({folder_bytes} B)")),
+            "{trash_step}"
+        );
+
+        apply(&executor, &host, &plan).unwrap();
+        assert!(!folder.exists());
+        let entries = executor.trash().list();
+        assert_eq!(entries.len(), 1);
+        let report = executor.trash().restore(&entries[0].id).unwrap();
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        assert!(transcript.is_file());
+        assert!(executor.trash().list().is_empty());
+    }
+}
+
+/// A plugin is switched off by Claude Code's own setting, and stays installed.
+#[test]
+fn a_plugin_is_switched_off_and_on_without_being_removed() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let executor = sandbox.executor();
+    executor.set_read_only(false);
+    let settings = sandbox.config().join("settings.json");
+    let inventory = sandbox.scan(&host);
+    let plugin = item(&inventory, Kind::Plugin, "demo");
+    assert_eq!(plugin.status, Status::Active);
+
+    // Already on: nothing to do.
+    let switch = |enabled: bool, inventory: &Inventory| {
+        ClaudeProvider.plan(
+            &host,
+            &Change::SetEnabled {
+                entity_id: item(inventory, Kind::Plugin, "demo").id.clone(),
+                enabled,
+            },
+            &inventory.entities,
+        )
+    };
+    assert!(matches!(
+        switch(true, &inventory),
+        Err(PlanError::NothingToDo(_))
+    ));
+
+    let plan = switch(false, &inventory).unwrap();
+    assert_eq!(plan.summary, "Switch plugin demo off");
+    // What is shown never holds the token that sits in the same file.
+    assert!(
+        !serde_json::to_string(&plan.redacted())
+            .unwrap()
+            .contains("fixture-env-secret")
+    );
+    let receipt = apply(&executor, &host, &plan).unwrap();
+    assert!(
+        receipt.trash_id.is_some(),
+        "the settings file was backed up"
+    );
+
+    let written = read_json(&settings);
+    assert_eq!(written["enabledPlugins"]["demo@mkt"], false);
+    assert_eq!(written["enabledPlugins"]["ghost@mkt"], true);
+    // The rest of the file is as it was, in the order it was.
+    assert_eq!(written["env"]["ANTHROPIC_AUTH_TOKEN"], "fixture-env-secret");
+    let keys: Vec<&String> = written.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["model", "env", "enabledPlugins", "hooks"]);
+
+    // The plugin and what it provides are still there, marked as off.
+    let after = sandbox.scan(&host);
+    assert_eq!(item(&after, Kind::Plugin, "demo").status, Status::Disabled);
+    assert_eq!(item(&after, Kind::Skill, "gamma").status, Status::Disabled);
+
+    // And back on.
+    let plan = switch(true, &after).unwrap();
+    apply(&executor, &host, &plan).unwrap();
+    assert_eq!(read_json(&settings)["enabledPlugins"]["demo@mkt"], true);
+    assert_eq!(
+        item(&sandbox.scan(&host), Kind::Plugin, "demo").status,
+        Status::Active
+    );
+
+    // Only plugins have this switch here.
+    assert!(matches!(
+        ClaudeProvider.plan(
+            &host,
+            &Change::SetEnabled {
+                entity_id: item(&inventory, Kind::Skill, "alpha").id.clone(),
+                enabled: false,
+            },
+            &inventory.entities,
+        ),
+        Err(PlanError::Unsupported(_))
+    ));
+}
+
+/// A save keeps the previous version in the trash, but the new file is in its
+/// place, so a plain restore leaves it there. Undoing the save means putting
+/// the old version back and keeping the new one: nothing is lost either way.
+#[test]
+fn a_save_is_undone_by_putting_the_kept_copy_back_over_it() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let executor = sandbox.executor();
+    executor.set_read_only(false);
+    let skill = sandbox
+        .config()
+        .join("skills")
+        .join("alpha")
+        .join("SKILL.md");
+    let before = fs::read_to_string(&skill).unwrap();
+
+    let inventory = sandbox.scan(&host);
+    let entity = item(&inventory, Kind::Skill, "alpha");
+    let body = ClaudeProvider
+        .read(&host, entity, agentropy_core::Page::first())
+        .unwrap();
+    let plan = ClaudeProvider
+        .plan(
+            &host,
+            &Change::EditMarkdown {
+                entity_id: entity.id.clone(),
+                new_text: "---\nname: alpha\n---\nA new version.\n".to_string(),
+                expected_hash: body.content_hash.unwrap(),
+            },
+            &inventory.entities,
+        )
+        .unwrap();
+    let receipt = apply(&executor, &host, &plan).unwrap();
+    let saved = receipt.trash_id.expect("the previous version was kept");
+    assert!(
+        fs::read_to_string(&skill)
+            .unwrap()
+            .contains("A new version.")
+    );
+
+    // A plain restore never overwrites: the kept copy stays in the trash.
+    let report = executor.restore(&host, &saved).unwrap();
+    assert!(report.restored.is_empty());
+    assert_eq!(report.skipped.len(), 1);
+    assert_eq!(report.replaced_trash_id, None);
+    assert!(
+        fs::read_to_string(&skill)
+            .unwrap()
+            .contains("A new version.")
+    );
+
+    // Undo: the old version is back, and the new one is in the trash instead.
+    let report = executor.restore_replacing(&host, &saved).unwrap();
+    assert_eq!(report.restored.len(), 1, "{:?}", report.skipped);
+    assert!(report.skipped.is_empty());
+    assert_eq!(fs::read_to_string(&skill).unwrap(), before);
+    let replaced = report
+        .replaced_trash_id
+        .expect("what was replaced was kept");
+    let entries = executor.trash().list();
+    assert_eq!(
+        entries.len(),
+        1,
+        "the restored entry is gone, the new one is listed"
+    );
+    assert_eq!(entries[0].id, replaced);
+    assert!(entries[0].completed);
+    assert!(entries[0].summary.starts_with("Replaced when putting back"));
+
+    // And the undo can be undone the same way.
+    let report = executor.restore_replacing(&host, &replaced).unwrap();
+    assert_eq!(report.restored.len(), 1);
+    assert!(
+        fs::read_to_string(&skill)
+            .unwrap()
+            .contains("A new version.")
+    );
+
+    // With nothing in the way it behaves like a plain restore, and keeps nothing aside.
+    let again = executor.trash().list();
+    fs::remove_file(&skill).unwrap();
+    let report = executor.restore_replacing(&host, &again[0].id).unwrap();
+    assert_eq!(report.restored.len(), 1);
+    assert_eq!(report.replaced_trash_id, None);
+    assert_eq!(fs::read_to_string(&skill).unwrap(), before);
+    assert!(executor.trash().list().is_empty());
 }

@@ -29,7 +29,7 @@ use super::discard::used_by;
 use super::layout::{DESKTOP, Layout};
 use crate::fsutil::{content_hash, name_of, path_string};
 use crate::host::{Host, ReadError};
-use crate::mask::MASK;
+use crate::mask::{MASK, mask_args, mask_url, unmask_args, unmask_url};
 use crate::model::{Entity, Kind, McpEditDraft, McpSecretKey, McpTransport, Scope};
 use crate::paths::project_key;
 use crate::safety::{
@@ -224,8 +224,32 @@ fn read_server_fragment(host: &Host, entity: &Entity) -> Result<Value, ReadError
     }
 }
 
-/// Build a UI-safe draft for editing an MCP server: secrets are never returned,
-/// only their key names and a masked indicator.
+/// The arguments of a server definition, as they are on disk.
+fn fragment_args(fragment: &Value) -> Vec<String> {
+    fragment
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The address of a remote server, as it is on disk.
+fn fragment_url(fragment: &Value) -> Option<String> {
+    ["url", "serverUrl", "httpUrl"]
+        .iter()
+        .find_map(|k| fragment.get(*k).and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+/// Build a UI-safe draft for editing an MCP server: secrets are never returned.
+/// Environment and header values are reduced to their names. An argument or a
+/// part of the address that looks like a secret is replaced by the mask; sent
+/// back unchanged, [`plan_upsert`] puts the value on disk in its place.
 pub fn get_mcp_edit_draft(host: &Host, entity: &Entity) -> Result<McpEditDraft, ReadError> {
     if entity.kind != Kind::McpServer {
         return Err(ReadError::Unsupported(
@@ -237,20 +261,8 @@ pub fn get_mcp_edit_draft(host: &Host, entity: &Entity) -> Result<McpEditDraft, 
         .get("command")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let args = fragment
-        .get("args")
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let url = ["url", "serverUrl", "httpUrl"]
-        .iter()
-        .find_map(|k| fragment.get(*k).and_then(Value::as_str))
-        .map(str::to_string);
+    let args = mask_args(&fragment_args(&fragment));
+    let url = fragment_url(&fragment).map(|url| mask_url(&url));
 
     let transport = match fragment.get("type").and_then(Value::as_str) {
         Some("sse") => McpTransport::Sse,
@@ -360,8 +372,49 @@ fn resolve_target_scope(
     }
 }
 
+/// The fields of a server definition that the form fills in. Every other
+/// field of an existing definition is carried over as it is.
+const FORM_FIELDS: &[&str] = &[
+    "type",
+    "command",
+    "args",
+    "url",
+    "serverUrl",
+    "httpUrl",
+    "env",
+    "headers",
+];
+
+/// Whether a definition starts a program on this machine.
+fn is_local(fragment: &Value) -> bool {
+    match fragment.get("type").and_then(Value::as_str) {
+        Some("stdio") => true,
+        Some(_) => false,
+        None => fragment_url(fragment).is_none(),
+    }
+}
+
 fn build_server_json(input: &McpServerInput, existing: Option<&Value>) -> Result<Value, PlanError> {
-    let mut obj = Map::new();
+    let local = input.transport == McpTransport::Stdio;
+    // What the form does not show (a timeout, an OAuth block, a helper
+    // command) stays, as long as the server is still reached the same way.
+    let mut obj: Map<String, Value> = existing
+        .filter(|fragment| is_local(fragment) == local)
+        .and_then(Value::as_object)
+        .map(|fields| {
+            fields
+                .iter()
+                .filter(|(key, _)| !FORM_FIELDS.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let hidden = || {
+        PlanError::Blocked(format!(
+            "A hidden value ({MASK}) has nothing behind it on disk any more. Type the real value in its place."
+        ))
+    };
     match input.transport {
         McpTransport::Stdio => {
             let command = input
@@ -375,7 +428,10 @@ fn build_server_json(input: &McpServerInput, existing: Option<&Value>) -> Result
             obj.insert("type".to_string(), json!("stdio"));
             obj.insert("command".to_string(), json!(command));
             if !input.args.is_empty() {
-                obj.insert("args".to_string(), json!(input.args));
+                // Arguments the form showed masked take their value on disk.
+                let on_disk = existing.map(fragment_args).unwrap_or_default();
+                let args = unmask_args(&input.args, &on_disk).ok_or_else(hidden)?;
+                obj.insert("args".to_string(), json!(args));
             }
         }
         McpTransport::Http | McpTransport::Sse => {
@@ -387,6 +443,8 @@ fn build_server_json(input: &McpServerInput, existing: Option<&Value>) -> Result
                 .ok_or_else(|| {
                     PlanError::Blocked("HTTP/SSE MCP server requires a URL.".to_string())
                 })?;
+            let on_disk = existing.and_then(fragment_url);
+            let url = unmask_url(url, on_disk.as_deref()).ok_or_else(hidden)?;
             let kind_str = if input.transport == McpTransport::Sse {
                 "sse"
             } else {
@@ -637,6 +695,17 @@ pub(super) fn plan_upsert(
             "An MCP server named '{name}' already exists in this scope."
         )));
     }
+    // An edit changes a server where it is. Writing it somewhere else would
+    // leave the original behind, and would replace a server of that name
+    // there without keeping a copy of it.
+    if let Some(source) = source_entity
+        && (source.name != name || source.scope != input.scope || source.project != input.project)
+    {
+        return Err(PlanError::Blocked(
+            "An edit keeps a server where it is and under its name. To put it in another place or under another name, use Copy to… and then remove this one."
+                .to_string(),
+        ));
+    }
 
     let server_json = build_server_json(input, existing_json.as_ref())?;
     let summary = if source_entity.is_some() {
@@ -644,8 +713,6 @@ pub(super) fn plan_upsert(
     } else {
         format!("Add MCP server {name}")
     };
-    let backup_target = source_entity
-        .filter(|e| e.name == name && e.scope == input.scope && e.project == input.project);
     plan_with_server_json(
         host,
         &layout,
@@ -653,7 +720,7 @@ pub(super) fn plan_upsert(
         &name,
         &server_json,
         summary,
-        backup_target,
+        source_entity,
     )
 }
 
@@ -703,7 +770,7 @@ pub(super) fn plan_copy(
 
     if existing_dest.is_some() && !overwrite {
         return Err(PlanError::Blocked(format!(
-            "MCP server '{server_name}' already exists in target scope. Choose another name or enable overwrite."
+            "MCP server '{server_name}' already exists in that place. Choose another name, or agree to replace it."
         )));
     }
 

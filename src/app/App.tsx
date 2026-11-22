@@ -1,270 +1,146 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
+import { Compass, CopyCheck, LayoutDashboard, type LucideIcon, Lock, LockOpen, Monitor, Moon, RefreshCw, Sun, Trash2, Waypoints } from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Badge } from "../components/ui/Badge";
+import { Button } from "../components/ui/Button";
+import { EmptyState } from "../components/ui/Card";
 import { CommandPalette, type PaletteAction } from "../components/ui/CommandPalette";
-import type { MenuItem } from "../components/ui/ContextMenu";
-import { ActionButton } from "../components/ui/Dialog";
+import { type MenuItem, useMenu } from "../components/ui/ContextMenu";
 import { GlobalContextMenu } from "../components/ui/GlobalContextMenu";
-import { Panel } from "../components/ui/Panel";
-import { PromptHeader } from "../components/ui/PromptHeader";
-import { BASE_HINTS, type KeyHint, type ScanState, StatusLine } from "../components/ui/StatusLine";
-import { ThemeSwitch } from "../components/ui/ThemeSwitch";
+import { type Notice, Toast } from "../components/ui/Toast";
 import { ConfirmDialog } from "../features/changes/ConfirmDialog";
 import { DeleteDialog } from "../features/changes/DeleteDialog";
 import { PlanDialog } from "../features/changes/PlanDialog";
-import { AgentModal } from "../features/create/AgentModal";
-import { CatalogModal } from "../features/create/CatalogModal";
-import { CopyModal } from "../features/create/CopyModal";
-import { HookModal } from "../features/create/HookModal";
-import { McpModal } from "../features/create/McpModal";
-import { RuleModal } from "../features/create/RuleModal";
-import { SkillModal } from "../features/create/SkillModal";
+import type { DialogRequest } from "../features/create/CreateDialogs";
+import { CATALOG_LABEL } from "../features/discover/catalog";
 import { DuplicatesView } from "../features/duplicates/DuplicatesView";
-import { DetailPane } from "../features/inventory/DetailPane";
-import { EntityTable } from "../features/inventory/EntityTable";
 import { makeGrouper } from "../features/inventory/grouping";
-import { MapView } from "../features/map/MapView";
+import { InventoryView } from "../features/inventory/InventoryView";
 import { Overview } from "../features/overview/Overview";
+import { ProjectsView } from "../features/projects/ProjectsView";
 import { TrashView } from "../features/trash/TrashView";
 import {
   type CatalogKind,
   type Change,
   deleteTrash,
-  type DuplicateSkillGroup,
   type Entity,
   errorText,
-  findDuplicateSkills,
-  type Inventory,
-  type Kind,
-  listTrash,
   planChange,
   type Receipt,
   restoreTrash,
   revealInExplorer,
   saveMarkdown,
-  scan,
   setEditing as setCoreEditing,
   type TrashEntry,
 } from "../lib/api";
-import { formatBytes, KIND_LABEL, KIND_ORDER } from "../lib/format";
-import { applyTheme, loadTheme, saveTheme, type ThemeName } from "../theme/tokens";
-import { Sidebar, type View } from "./Sidebar";
+import { formatBytes, KIND_LABEL, KIND_ONE, KIND_ORDER, SCOPE_LABEL } from "../lib/format";
+import { CATALOG_KINDS, CREATE_KINDS, type CreateTarget, KIND_META } from "../lib/kinds";
+import { revealLabel } from "../lib/platform";
+import { indexOverrides } from "../lib/precedence";
+import { usageByEntity } from "../lib/usage";
+import { findCreated } from "./created";
+import { useDuplicates, useInventory, useNarrow, useRoute, useStoredFlag, useThemeMode, useTrash } from "./hooks";
+import { currentView, HOME, listOf, type View } from "./routes";
+import { Sidebar } from "./Sidebar";
+import { BASE_HINTS, MAP_HINTS, StatusBar } from "./StatusBar";
+import { Topbar } from "./Topbar";
+import { type Workbench, WorkbenchContext } from "./workbench";
+
+// What the first paint does not need is fetched when it is first shown:
+// two heavy screens, and the dialogs that draft changes.
+const MapView = lazy(() => import("../features/map/MapView"));
+const DiscoverView = lazy(() => import("../features/discover/DiscoverView"));
+const CreateDialogs = lazy(() => import("../features/create/CreateDialogs"));
+
+type Prompt =
+  | { type: "enable-editing"; nextAction?: () => void; onCancel?: () => void }
+  | { type: "delete"; entity: Entity }
+  | { type: "plan"; title: string; subject: string; change: Change }
+  | { type: "delete-forever"; entry: TrashEntry };
+
+/** Below this width the sidebar shows icons only. */
+const NARROW_WIDTH = 920;
 
 function isTyping(target: EventTarget | null): boolean {
   return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement;
 }
 
-interface Notice {
-  tone: "ok" | "warn" | "error";
-  text: string;
-  trash?: boolean;
-  revealId?: string;
+function ScreenLoading() {
+  return (
+    <div role="status" aria-label="Loading" className="flex flex-1 gap-4 p-4">
+      <div className="skeleton flex-[3] rounded-xl" />
+      <div className="skeleton hidden flex-[2] rounded-xl lg:block" />
+    </div>
+  );
 }
 
-type CreatorModalType = "create-skill" | "create-agent" | "create-hook";
-
-type ModalState =
-  | { type: "create-skill" }
-  | { type: "create-agent" }
-  | { type: "create-hook" }
-  | { type: "create-rule" }
-  | { type: "catalog"; kind: CatalogKind; returnTo?: CreatorModalType }
-  | { type: "upsert-mcp"; entity: Entity | null }
-  | { type: "copy"; entity: Entity }
-  | null;
-
-type Prompt =
-  | { type: "enable-editing"; nextAction?: () => void }
-  | { type: "delete"; entity: Entity }
-  | { type: "plan"; title: string; subject: string; change: Change }
-  | { type: "delete-forever"; entry: TrashEntry };
-
-const DELETABLE: Partial<Record<Kind, { action: string; explain: string }>> = {
-  project: {
-    action: "DELETE RECORDS…",
-    explain: "Removes what Claude Code keeps about this project. Your project folder is not touched.",
-  },
-  session: {
-    action: "DELETE SESSION…",
-    explain: "Moves this conversation to agentropy's trash. You can restore it for 30 days.",
-  },
-  skill: {
-    action: "DELETE SKILL…",
-    explain: "Moves this skill to agentropy's trash. You can restore it for 30 days.",
-  },
-  agent: {
-    action: "DELETE AGENT…",
-    explain: "Moves this subagent file to agentropy's trash. You can restore it for 30 days.",
-  },
-  memory: {
-    action: "DELETE FILE…",
-    explain: "Moves this memory/rule file to agentropy's trash. You can restore it for 30 days.",
-  },
-  hook: {
-    action: "REMOVE HOOK…",
-    explain: "Removes this hook from settings and backs up the previous settings file to Trash for 30 days.",
-  },
-  "mcp-server": {
-    action: "REMOVE SERVER…",
-    explain: "Asks Claude Code to remove this server. Its definition is kept in the trash for 30 days.",
-  },
-};
-
-const COPYABLE = new Set<Kind>(["skill", "mcp-server", "agent", "hook", "memory"]);
-
-const ONE: Partial<Record<Kind, string>> = {
-  session: "SESSION",
-  skill: "SKILL",
-  agent: "SUBAGENT",
-  hook: "HOOK",
-  memory: "MEMORY FILE",
-};
-
-const MAP_HINTS: KeyHint[] = [
-  ["^K", "COMMANDS"],
-  ["F5", "RESCAN"],
-  ["←↑↓→", "MOVE"],
-  ["ENTER", "OPEN/CLOSE"],
-  ["F", "FOCUS"],
-];
-
-const NOTICE_MARK: Record<Notice["tone"], { mark: string; colour: string }> = {
-  ok: { mark: "[OK]", colour: "text-fg" },
-  warn: { mark: "[WARN]", colour: "text-accent" },
-  error: { mark: "[ERR]", colour: "text-danger" },
-};
-
 export default function App() {
-  const [inventory, setInventory] = useState<Inventory | null>(null);
-  const [scanState, setScanState] = useState<ScanState>({ phase: "scanning" });
-  const [view, setView] = useState<View>({ type: "overview" });
-  const [filter, setFilter] = useState("");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [theme, setTheme] = useState<ThemeName>(loadTheme);
+  const [theme, setTheme] = useThemeMode();
+  const [view, navigate] = useRoute();
+  const trash = useTrash();
+  const duplicates = useDuplicates();
   const [editing, setEditing] = useState(false);
-  const [trash, setTrash] = useState<TrashEntry[]>([]);
-  const [duplicates, setDuplicates] = useState<DuplicateSkillGroup[]>([]);
-  const [duplicatesLoading, setDuplicatesLoading] = useState(false);
-  const [modal, setModal] = useState<ModalState>(null);
+  const { refresh: refreshTrash } = trash;
+  const { refresh: refreshDuplicates } = duplicates;
+  const { inventory, scanState, rescan, changedOnDisk } = useInventory((result) => {
+    setEditing(!result.readOnly);
+    void refreshDuplicates();
+  });
+
+  const [modal, setModal] = useState<DialogRequest | null>(null);
   const [prompt, setPrompt] = useState<Prompt | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
+  /** An item the map should bring into view. */
+  const [mapReveal, setMapReveal] = useState<string | null>(null);
+  /** Where the catalog installs by default: set when it was opened from a project. */
+  const [installTarget, setInstallTarget] = useState<CreateTarget | null>(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useStoredFlag("sidebarCollapsed", false);
+  const narrow = useNarrow(NARROW_WIDTH);
   const filterRef = useRef<HTMLInputElement>(null);
-  const scanInFlight = useRef<Promise<Inventory | null> | null>(null);
-
-  const refreshDuplicates = useCallback(async () => {
-    setDuplicatesLoading(true);
-    try {
-      setDuplicates(await findDuplicateSkills());
-    } catch {
-      // Non-blocking: duplicate analysis only enriches the Duplicates screen & badge.
-    } finally {
-      setDuplicatesLoading(false);
-    }
-  }, []);
-
-  const rescan = useCallback((): Promise<Inventory | null> => {
-    if (scanInFlight.current) {
-      return scanInFlight.current;
-    }
-    setScanState({ phase: "scanning" });
-    const running = scan()
-      .then((result) => {
-        setInventory(result);
-        setEditing(!result.readOnly);
-        setScanState({
-          phase: "done",
-          items: result.entities.length,
-          bytes: result.disk.reduce((sum, entry) => sum + entry.bytes, 0),
-          ms: result.durationMs,
-        });
-        void refreshDuplicates();
-        return result;
-      })
-      .catch((error: unknown) => {
-        setScanState({ phase: "error", message: errorText(error) });
-        return null;
-      })
-      .finally(() => {
-        scanInFlight.current = null;
-      });
-    scanInFlight.current = running;
-    return running;
-  }, [refreshDuplicates]);
-
-  const refreshTrash = useCallback(async () => {
-    try {
-      setTrash(await listTrash());
-    } catch {
-      // Non-blocking convenience.
-    }
-  }, []);
+  const newMenu = useMenu();
 
   useEffect(() => {
     void rescan();
     void refreshTrash();
   }, [rescan, refreshTrash]);
 
-  useEffect(() => {
-    applyTheme(theme);
-    saveTheme(theme);
-  }, [theme]);
-
-  const openView = useCallback((next: View) => {
-    setView(next);
-    setFilter("");
-    setSelectedId(null);
-  }, []);
-
-  const showInMap = useCallback(
-    (entity: Entity) => {
-      document.getElementById("main")?.focus();
-      openView({ type: "map", focus: entity.id });
-    },
-    [openView],
-  );
-
-  const showInList = useCallback((entity: Entity) => {
-    document.getElementById("main")?.focus();
-    setView({ type: "kind", kind: entity.kind });
-    setFilter("");
-    setSelectedId(entity.id);
-  }, []);
+  const refreshAll = useCallback(() => Promise.all([rescan(), refreshTrash()]), [rescan, refreshTrash]);
+  const dismissNotice = useCallback(() => setNotice(null), []);
+  const clearReveal = useCallback(() => setMapReveal(null), []);
 
   // ---- global shortcuts -----------------------------------------------------
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
+      const dialogOpen = document.querySelector("dialog[open]") !== null;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
-        if (!document.querySelector("dialog[open]")) {
+        if (!dialogOpen) {
           event.preventDefault();
           setPaletteOpen(true);
         }
         return;
       }
-      if (document.querySelector("dialog[open]")) {
+      if (dialogOpen) {
         return;
       }
       if (event.key === "F5") {
         event.preventDefault();
-        void rescan();
-        void refreshTrash();
+        void refreshAll();
       } else if (event.key === "/" && !isTyping(event.target) && filterRef.current) {
         event.preventDefault();
         filterRef.current.focus();
         filterRef.current.select();
-      } else if (event.key === "Escape") {
-        if (filter !== "") {
-          setFilter("");
-        } else if (isTyping(event.target)) {
-          (event.target as HTMLElement).blur();
-        }
+      } else if (event.key === "Escape" && isTyping(event.target)) {
+        (event.target as HTMLElement).blur();
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [rescan, refreshTrash, filter]);
+  }, [refreshAll]);
 
-  // ---- editing switch & guarded actions -------------------------------------
+  // ---- the editing switch and what waits behind it --------------------------
 
   async function switchEditing(enabled: boolean) {
     setEditing(await setCoreEditing(enabled));
@@ -273,12 +149,13 @@ export default function App() {
   function toggleEditing() {
     if (editing) {
       void switchEditing(false);
-      setNotice({ tone: "ok", text: "EDITING IS OFF. AGENTROPY IS NOW READ-ONLY." });
+      setNotice({ tone: "ok", text: "Editing is off. agentropy is read-only again." });
     } else {
       setPrompt({ type: "enable-editing" });
     }
   }
 
+  /** Run `action` now, or after the user agrees to switch editing on. */
   function withEditing(action: () => void) {
     if (editing) {
       action();
@@ -287,147 +164,51 @@ export default function App() {
     }
   }
 
-  function requestDelete(entity: Entity) {
-    withEditing(() => setPrompt({ type: "delete", entity }));
-  }
-
-  function submitChangePlan(title: string, subject: string, change: Change) {
-    setModal(null);
-    withEditing(() => setPrompt({ type: "plan", title, subject, change }));
-  }
-
-  async function handleSaveMarkdown(entity: Entity, newText: string, expectedHash: string) {
-    if (!editing) {
-      return new Promise<void>((resolve, reject) => {
-        setPrompt({
-          type: "enable-editing",
-          nextAction: () => {
-            saveMarkdown(entity.id, newText, expectedHash)
-              .then(async (receipt) => {
-                await Promise.all([rescan(), refreshTrash()]);
-                setReloadToken((t) => t + 1);
-                setNotice({
-                  tone: "ok",
-                  text: `SAVED "${entity.name}". PREVIOUS VERSION BACKED UP TO TRASH (${formatBytes(receipt.keptBytes)}).`,
-                  trash: receipt.trashId !== null,
-                });
-                resolve();
-              })
-              .catch((err) => reject(err));
-          },
-        });
-      });
-    }
-    const receipt = await saveMarkdown(entity.id, newText, expectedHash);
-    await Promise.all([rescan(), refreshTrash()]);
-    setReloadToken((t) => t + 1);
-    setNotice({
-      tone: "ok",
-      text: `SAVED "${entity.name}". PREVIOUS VERSION BACKED UP TO TRASH (${formatBytes(receipt.keptBytes)}).`,
-      trash: receipt.trashId !== null,
-    });
-  }
-
-  async function afterDelete(entity: Entity, receipt: Receipt) {
-    setPrompt(null);
-    setSelectedId(null);
-    const [result] = await Promise.all([rescan(), refreshTrash()]);
-    const stillListed = result?.entities.some((item) => item.id === entity.id) ?? false;
-    const one = ONE[entity.kind];
-    if (one) {
-      setNotice(
-        stillListed
-          ? { tone: "warn", text: `${one} "${entity.name}" IS STILL LISTED AFTER THE DELETE. RESCAN WITH F5.`, trash: true }
-          : {
-              tone: "ok",
-              text: `MOVED ${one} "${entity.name}" TO THE TRASH (${formatBytes(receipt.keptBytes)}). IT STAYS THERE FOR 30 DAYS.`,
-              trash: true,
-            },
-      );
-      return;
-    }
-    if (entity.kind === "mcp-server") {
-      setNotice(
-        stillListed
-          ? {
-              tone: "warn",
-              text: `CLAUDE CODE RAN, BUT THE SERVER "${entity.name}" IS STILL LISTED. IT SAID: ${receipt.toolOutput.trim() || "NOTHING"}`,
-              trash: true,
-            }
-          : {
-              tone: "ok",
-              text: `CLAUDE CODE REMOVED THE SERVER "${entity.name}". ITS DEFINITION IS IN THE TRASH FOR 30 DAYS.`,
-              trash: true,
-            },
-      );
-      return;
-    }
-    const kept =
-      receipt.trashId === null
-        ? "THERE WAS NOTHING TO KEEP A COPY OF."
-        : `A COPY (${formatBytes(receipt.keptBytes)}) IS IN THE TRASH FOR 30 DAYS.`;
-    setNotice({
-      tone: stillListed ? "warn" : "ok",
-      text: stillListed
-        ? `CLAUDE CODE REMOVED ITS RECORDS OF "${entity.name}", BUT IT IS STILL LISTED. ${kept}`
-        : `REMOVED CLAUDE CODE'S RECORDS OF "${entity.name}". ${kept}`,
-      trash: receipt.trashId !== null,
-    });
-  }
-
   const reveal = useCallback(async (entityId: string) => {
     try {
       await revealInExplorer(entityId);
-    } catch (err) {
-      setNotice({ tone: "error", text: errorText(err) });
+    } catch (error) {
+      setNotice({ tone: "error", text: errorText(error) });
     }
   }, []);
 
-  async function afterPlanApplied(title: string, subject: string, change: Change, receipt: Receipt) {
-    setPrompt(null);
-    const [result] = await Promise.all([rescan(), refreshTrash()]);
-    setReloadToken((t) => t + 1);
-
-    let revealId: string | undefined;
-    const list = result?.entities ?? [];
-    if (change.change === "create-skill") {
-      revealId = list.find(
-        (e) => e.kind === "skill" && e.scope === change.scope && e.name.toLowerCase() === change.slug.toLowerCase(),
-      )?.id;
-    } else if (change.change === "create-agent") {
-      revealId = list.find(
-        (e) => e.kind === "agent" && e.scope === change.scope && e.name.toLowerCase() === change.slug.toLowerCase(),
-      )?.id;
-    } else if (change.change === "create-hook") {
-      revealId = list.find((e) => e.kind === "hook" && e.scope === change.input.scope && e.name === subject)?.id;
-    } else if (change.change === "create-rule") {
-      revealId = list.find((e) => e.kind === "memory" && e.scope === change.scope && e.name.includes(subject))?.id;
+  /** The follow-up steps a report offers once something was written or moved. */
+  function followUps(entity: Entity | null, receipt: Receipt): Notice["actions"] {
+    const actions: NonNullable<Notice["actions"]> = [];
+    if (entity) {
+      actions.push({ label: revealLabel(), run: () => void reveal(entity.id) });
     }
-
-    setNotice({
-      tone: "ok",
-      text: `${title.toUpperCase()} "${subject}" COMPLETED.${receipt.trashId ? ` BACKUP KEPT IN TRASH (${formatBytes(receipt.keptBytes)}).` : ""}`,
-      trash: receipt.trashId !== null,
-      revealId,
-    });
+    if (receipt.trashId !== null) {
+      const kept = receipt.trashId;
+      actions.push({ label: "Undo", run: () => void undo(kept) });
+      actions.push({ label: "Open trash", run: () => navigate({ type: "trash" }) });
+    }
+    return actions;
   }
 
-  // ---- trash ----------------------------------------------------------------
-
-  async function restore(entry: TrashEntry) {
-    if (!editing) {
-      setPrompt({ type: "enable-editing" });
-      return;
-    }
+  /**
+   * Take a change back with the copy it kept: what it removed returns, and
+   * where it wrote something new, the earlier version returns and the new one
+   * goes to the trash in its place.
+   */
+  async function undo(trashId: string) {
     try {
-      const report = await restoreTrash(entry.id);
-      await Promise.all([rescan(), refreshTrash()]);
+      const report = await restoreTrash(trashId, true);
+      await refreshAll();
+      setReloadToken((token) => token + 1);
+      const back = `${report.restored.length} item${report.restored.length === 1 ? "" : "s"} put back`;
       if (report.skipped.length === 0) {
-        setNotice({ tone: "ok", text: `RESTORED ${report.restored.length} ITEM(S). THEY ARE BACK WHERE THEY WERE.` });
+        setNotice({
+          tone: "ok",
+          text: `Undone: ${back}.${report.replacedTrashId ? " What the change had written is in the trash for 30 days." : ""}`,
+          actions: report.replacedTrashId ? [{ label: "Open trash", run: () => navigate({ type: "trash" }) }] : undefined,
+        });
       } else {
+        const first = report.skipped[0];
         setNotice({
           tone: "warn",
-          text: `RESTORED ${report.restored.length} ITEM(S). ${report.skipped.length} STAYED IN THE TRASH: ${report.skipped[0].reason.toUpperCase()} (${report.skipped[0].path}).`,
+          text: `Not everything could be undone: ${back}, ${report.skipped.length} stayed in the trash. ${first.reason} (${first.path}).`,
+          actions: [{ label: "Open trash", run: () => navigate({ type: "trash" }) }],
         });
       }
     } catch (error) {
@@ -435,9 +216,193 @@ export default function App() {
     }
   }
 
-  function requestDeleteForever(entry: TrashEntry) {
-    withEditing(() => setPrompt({ type: "delete-forever", entry }));
+  async function saveMarkdownNow(entity: Entity, newText: string, expectedHash: string) {
+    const receipt = await saveMarkdown(entity.id, newText, expectedHash);
+    await refreshAll();
+    setReloadToken((token) => token + 1);
+    setNotice({
+      tone: "ok",
+      text: `Saved ${entity.name}. The previous version (${formatBytes(receipt.keptBytes)}) is in the trash for 30 days.`,
+      actions: followUps(null, receipt),
+    });
   }
+
+  function handleSaveMarkdown(entity: Entity, newText: string, expectedHash: string): Promise<void> {
+    if (editing) {
+      return saveMarkdownNow(entity, newText, expectedHash);
+    }
+    // Saving waits for the editing switch; declining it ends the save instead of leaving it pending.
+    return new Promise<void>((resolve, reject) => {
+      setPrompt({
+        type: "enable-editing",
+        nextAction: () => void saveMarkdownNow(entity, newText, expectedHash).then(resolve, reject),
+        onCancel: () => reject(new Error("Editing stayed off, so nothing was saved.")),
+      });
+    });
+  }
+
+  async function afterDelete(entity: Entity, receipt: Receipt) {
+    setPrompt(null);
+    const [result] = await refreshAll();
+    // The scan took a moment: act on the screen the user is on now.
+    const now = currentView();
+    if (now.type === "kind" && now.selected === entity.id) {
+      navigate({ ...now, selected: null });
+    }
+    const stillListed = result?.entities.some((item) => item.id === entity.id) ?? false;
+    const one = KIND_ONE[entity.kind];
+    const actions = followUps(null, receipt);
+    if (stillListed) {
+      const said = receipt.toolOutput.trim();
+      setNotice({
+        tone: "warn",
+        text: `The ${one} ${entity.name} is still listed after the change.${said ? ` Claude Code said: ${said}` : " Rescan with F5."}`,
+        actions,
+      });
+      return;
+    }
+    const kept =
+      receipt.trashId === null ? "There was nothing to keep a copy of." : `A copy (${formatBytes(receipt.keptBytes)}) is in the trash for 30 days.`;
+    const done =
+      entity.kind === "project"
+        ? `Removed Claude Code's records of ${entity.name}.`
+        : entity.kind === "mcp-server"
+          ? `Claude Code removed the server ${entity.name}.`
+          : entity.kind === "hook"
+            ? `Removed the hook ${entity.name}.`
+            : `Moved the ${one} ${entity.name} to the trash.`;
+    setNotice({ tone: "ok", text: `${done} ${kept}`, actions });
+  }
+
+  async function afterPlanApplied(title: string, subject: string, change: Change, receipt: Receipt) {
+    setPrompt(null);
+    const before = inventory?.entities ?? [];
+    const [result] = await refreshAll();
+    setReloadToken((token) => token + 1);
+
+    const created = result ? findCreated(change, before, result.entities) : null;
+    // The scan took a moment, and the user may have moved on: act on the screen they are on now.
+    const now = currentView();
+    const inItsList = created !== null && now.type === "kind" && now.kind === created.kind;
+    if (created && now.type === "map") {
+      // Show the new item where it was added: on the map.
+      setMapReveal(created.id);
+    } else if (created && now.type === "kind" && inItsList) {
+      // Or select it in the list of its kind.
+      navigate({ ...now, project: now.project === created.project ? now.project : null, selected: created.id });
+    }
+    const actions = followUps(created, receipt) ?? [];
+    if (created && !inItsList && now.type !== "map") {
+      actions.unshift({ label: `Open in ${KIND_LABEL[created.kind].toLowerCase()}`, run: () => showInList(created) });
+    }
+    if (change.change === "delete") {
+      // Several items at once: say how many went, and how many the plan left where they are.
+      const left = result ? change.entityIds.filter((id) => result.entities.some((entity) => entity.id === id)).length : 0;
+      const gone = change.entityIds.length - left;
+      if (now.type === "kind" && now.selected !== null && change.entityIds.includes(now.selected)) {
+        navigate({ ...now, selected: null });
+      }
+      setNotice({
+        tone: left > 0 ? "warn" : "ok",
+        text: `Removed ${gone} of ${subject}.${left > 0 ? ` ${left} stayed where they are, for the reasons the plan gave.` : ""} ${
+          receipt.trashId ? `A copy (${formatBytes(receipt.keptBytes)}) is in the trash for 30 days.` : ""
+        }`.trim(),
+        actions,
+      });
+      return;
+    }
+    setNotice({
+      tone: "ok",
+      text: `${title}: ${subject} is done.${receipt.trashId ? ` A backup (${formatBytes(receipt.keptBytes)}) is in the trash for 30 days.` : ""}`,
+      actions,
+    });
+  }
+
+  // ---- trash ----------------------------------------------------------------
+
+  async function restore(entry: TrashEntry, replace = false) {
+    try {
+      const report = await restoreTrash(entry.id, replace);
+      await refreshAll();
+      setReloadToken((token) => token + 1);
+      if (report.skipped.length === 0) {
+        setNotice({
+          tone: "ok",
+          text: `Restored ${report.restored.length} item(s). They are back where they were.${
+            report.replacedTrashId ? " What was in their place is in the trash for 30 days." : ""
+          }`,
+        });
+      } else {
+        const first = report.skipped[0];
+        // Something is in the way: a restore never overwrites it, but it can
+        // move it to the trash first when the user asks for exactly that.
+        const inTheWay = !replace && report.skipped.some((item) => item.reason.includes("already exists"));
+        setNotice({
+          tone: "warn",
+          text: `Restored ${report.restored.length} item(s). ${report.skipped.length} stayed in the trash: ${first.reason} (${first.path}).${
+            inTheWay ? " The kept copy can take its place: what is there now then goes to the trash." : ""
+          }`,
+          actions: inTheWay ? [{ label: "Replace with the kept copy", run: () => void restore(entry, true) }] : undefined,
+        });
+      }
+    } catch (error) {
+      setNotice({ tone: "error", text: errorText(error) });
+    }
+  }
+
+  // ---- what every screen can ask for ----------------------------------------
+
+  function showInList(entity: Entity) {
+    document.getElementById("main")?.focus();
+    navigate({ type: "kind", kind: entity.kind, project: null, selected: entity.id });
+  }
+
+  function showInMap(entity: Entity) {
+    document.getElementById("main")?.focus();
+    setMapReveal(entity.id);
+    navigate({ type: "map", focus: null });
+  }
+
+  function discover(kind: CatalogKind, target?: CreateTarget) {
+    setModal(null);
+    setInstallTarget(target ?? null);
+    navigate({ type: "discover", kind });
+  }
+
+  function submitChange(title: string, subject: string, change: Change) {
+    setModal(null);
+    withEditing(() => setPrompt({ type: "plan", title, subject, change }));
+  }
+
+  /** Several items, one plan: what cannot be removed is named in the plan and left out. */
+  function removeMany(chosen: Entity[]) {
+    if (chosen.length === 1) {
+      bench.remove(chosen[0]);
+      return;
+    }
+    const kinds = new Set(chosen.map((entity) => entity.kind));
+    const [only] = kinds;
+    const subject = kinds.size === 1 ? `${chosen.length} ${KIND_LABEL[only].toLowerCase()}` : `${chosen.length} items`;
+    submitChange("Delete", subject, { change: "delete", entityIds: chosen.map((entity) => entity.id) });
+  }
+
+  const bench: Workbench = {
+    editing,
+    navigate,
+    create: (kind, target) => setModal({ type: "create", kind, target }),
+    discover,
+    editMcp: (entity) => setModal({ type: "edit-mcp", entity }),
+    editHook: (entity) => setModal({ type: "edit-hook", entity }),
+    copy: (entity) => setModal({ type: "copy", entity }),
+    remove: (entity) => withEditing(() => setPrompt({ type: "delete", entity })),
+    removeMany,
+    reveal: (entityId) => void reveal(entityId),
+    showInMap,
+    showInList,
+    submitChange,
+    saveMarkdown: handleSaveMarkdown,
+    notify: setNotice,
+  };
 
   // ---- derived state --------------------------------------------------------
 
@@ -450,497 +415,372 @@ export default function App() {
     }
     return names;
   }, [inventory]);
-
   const grouper = useMemo(() => (inventory ? makeGrouper(inventory) : undefined), [inventory]);
-  const groupsHere = view.type === "kind" && view.kind !== "project" && view.kind !== "plugin";
-
-  const kindEntities = useMemo(
-    () => (view.type === "kind" ? (inventory?.entities ?? []).filter((entity) => entity.kind === view.kind) : []),
-    [inventory, view],
+  const duplicateIds = useMemo(
+    () => new Set(duplicates.groups.flatMap((group) => group.members.map((member) => member.entityId))),
+    [duplicates.groups],
   );
-  const selected = kindEntities.find((entity) => entity.id === selectedId) ?? null;
-  const canDeleteHere = view.type === "kind" && DELETABLE[view.kind] !== undefined;
-  const selectedDelete = selected ? DELETABLE[selected.kind] : undefined;
+  const usage = useMemo(() => usageByEntity(inventory?.entities ?? []), [inventory]);
+  const overrides = useMemo(() => indexOverrides(inventory?.entities ?? []), [inventory]);
 
-  const canEditMcp = useCallback(
-    (entity: Entity) =>
-      entity.kind === "mcp-server" &&
-      entity.scope !== "plugin" &&
-      entity.scope !== "managed" &&
-      entity.scope !== "builtin" &&
-      !entity.source.path.endsWith("claude_desktop_config.json"),
-    [],
-  );
+  /** Where "New" puts things: the project a list is narrowed to, when it is. */
+  const contextTarget: CreateTarget | undefined =
+    view.type === "kind" && view.project !== null ? { scope: "project", project: view.project } : undefined;
 
-  const rowActions = useCallback(
-    (entity: Entity): MenuItem[] => {
-      const items: MenuItem[] = [
-        {
-          label: "OPEN IN EXPLORER",
-          onSelect: () => void reveal(entity.id),
-        },
-      ];
-      if (canEditMcp(entity)) {
-        items.push({
-          label: "EDIT MCP SERVER…",
-          onSelect: () => setModal({ type: "upsert-mcp", entity }),
-        });
-      }
-      if (COPYABLE.has(entity.kind)) {
-        items.push({
-          label: "COPY TO PROJECT / GLOBAL…",
-          onSelect: () => setModal({ type: "copy", entity }),
-        });
-      }
-      items.push({ label: "SHOW IN MAP", onSelect: () => showInMap(entity) });
-      const deletable = DELETABLE[entity.kind];
-      if (deletable) {
-        items.push({
-          label: deletable.action,
-          hint: editing ? "DEL" : "ASKS TO ENABLE EDITING",
-          tone: "danger",
-          onSelect: () => requestDelete(entity),
-        });
-      }
-      return items;
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [editing, showInMap, canEditMcp],
-  );
+  function newItems(): MenuItem[] {
+    return [
+      ...CREATE_KINDS.map((kind) => ({
+        label: `${KIND_META[kind].create}…`,
+        icon: KIND_META[kind].icon,
+        onSelect: () => bench.create(kind, contextTarget),
+      })),
+      { label: "Install from the catalog…", icon: Compass, separated: true, onSelect: () => discover("skill", contextTarget) },
+    ];
+  }
 
   const paletteActions = useMemo<PaletteAction[]>(() => {
+    const go = (next: View) => () => navigate(next);
     const actions: PaletteAction[] = [
-      { id: "catalog-all", group: "SEARCH", label: "Search & Install Skills (Web + GitHub)", run: () => setModal({ type: "catalog", kind: "skill" }) },
-      { id: "catalog-agents", group: "SEARCH", label: "Search & Install Subagents (Web + GitHub)", run: () => setModal({ type: "catalog", kind: "agent" }) },
-      { id: "catalog-hooks", group: "SEARCH", label: "Search & Install Hooks (Web + GitHub)", run: () => setModal({ type: "catalog", kind: "hook" }) },
-      { id: "create-skill", group: "NEW", label: "Create Skill (Global or Project)", run: () => setModal({ type: "create-skill" }) },
-      { id: "create-agent", group: "NEW", label: "Create Subagent (Global or Project)", run: () => setModal({ type: "create-agent" }) },
-      { id: "create-hook", group: "NEW", label: "Create Hook (Global or Project)", run: () => setModal({ type: "create-hook" }) },
-      { id: "create-mcp", group: "NEW", label: "Add MCP Server (Global or Project)", run: () => setModal({ type: "upsert-mcp", entity: null }) },
-      { id: "create-rule", group: "NEW", label: "Add Project Best-Practices Rule / CLAUDE.md", run: () => setModal({ type: "create-rule" }) },
-      { id: "view-overview", group: "VIEW", label: "Overview Dashboard", run: () => openView({ type: "overview" }) },
-      { id: "view-map", group: "VIEW", label: "Architecture Map", run: () => openView({ type: "map", focus: null }) },
-      { id: "view-dups", group: "VIEW", label: "Duplicate Skills Finder", detail: `${duplicates.length} group(s)`, run: () => openView({ type: "duplicates" }) },
-      { id: "view-trash", group: "VIEW", label: "Trash (30-day restore)", detail: `${trash.length} item(s)`, run: () => openView({ type: "trash" }) },
+      { id: "go-overview", group: "Go to", label: "Overview", icon: LayoutDashboard, run: go(HOME) },
+      { id: "go-map", group: "Go to", label: "Map", icon: Waypoints, run: go({ type: "map", focus: null }) },
+      { id: "go-discover", group: "Go to", label: "Discover", icon: Compass, detail: "Community catalog", run: go({ type: "discover", kind: "skill" }) },
       ...KIND_ORDER.map((kind) => ({
-        id: `view-kind-${kind}`,
-        group: "LIST",
-        label: kind === "memory" ? "Memory & Rules" : KIND_LABEL[kind],
-        run: () => openView({ type: "kind", kind }),
+        id: `go-${kind}`,
+        group: "Go to",
+        label: KIND_LABEL[kind],
+        icon: KIND_META[kind].icon,
+        run: go(listOf(kind)),
       })),
-      { id: "action-rescan", group: "ACTION", label: "Rescan Local Files", shortcut: "F5", run: () => void rescan() },
-      { id: "action-theme", group: "THEME", label: `Switch Theme to ${theme === "dark" ? "PAPER" : "DARK"}`, run: () => setTheme(theme === "dark" ? "paper" : "dark") },
+      { id: "go-duplicates", group: "Go to", label: "Duplicates", icon: CopyCheck, detail: `${duplicates.groups.length} group(s)`, run: go({ type: "duplicates" }) },
+      { id: "go-trash", group: "Go to", label: "Trash", icon: Trash2, detail: `${trash.entries.length} entr${trash.entries.length === 1 ? "y" : "ies"}`, run: go({ type: "trash" }) },
+      ...CREATE_KINDS.map((kind) => ({
+        id: `new-${kind}`,
+        group: "Create",
+        label: KIND_META[kind].create ?? "",
+        icon: KIND_META[kind].icon,
+        run: () => setModal({ type: "create", kind }),
+      })),
+      ...CATALOG_KINDS.map((kind) => ({
+        id: `catalog-${kind}`,
+        group: "Catalog",
+        label: `Browse ${CATALOG_LABEL[kind].many.toLowerCase()} to install`,
+        icon: Compass,
+        run: go({ type: "discover", kind }),
+      })),
+      { id: "do-rescan", group: "Actions", label: "Rescan local files", icon: RefreshCw, shortcut: "F5", run: () => void refreshAll() },
+      {
+        id: "do-editing",
+        group: "Actions",
+        label: editing ? "Switch editing off" : "Switch editing on",
+        icon: editing ? Lock : LockOpen,
+        run: () => (editing ? void setCoreEditing(false).then(setEditing) : setPrompt({ type: "enable-editing" })),
+      },
+      { id: "theme-light", group: "Theme", label: "Light theme", icon: Sun, run: () => setTheme("light") },
+      { id: "theme-dark", group: "Theme", label: "Dark theme", icon: Moon, run: () => setTheme("dark") },
+      { id: "theme-system", group: "Theme", label: "Follow the system theme", icon: Monitor, run: () => setTheme("system") },
     ];
+    const projectOf = new Map<string, string>();
     for (const entity of inventory?.entities ?? []) {
       if (entity.kind === "project") {
+        if (entity.project !== null) {
+          projectOf.set(entity.project, entity.name);
+        }
         actions.push({
-          id: `proj-${entity.id}`,
-          group: "PROJECT",
-          label: `Focus Map: ${entity.name}`,
+          id: `project-${entity.id}`,
+          group: "Projects",
+          label: entity.name,
+          icon: KIND_META.project.icon,
           detail: entity.source.path,
-          run: () => openView({ type: "map", focus: entity.id }),
+          run: go(listOf("project", entity.id)),
+        });
+      }
+    }
+    // Every item on the machine, found by typing its name. Listed by kind, in
+    // the order of the sidebar.
+    for (const kind of KIND_ORDER) {
+      if (kind === "project") {
+        continue;
+      }
+      for (const entity of inventory?.entities ?? []) {
+        if (entity.kind !== kind) {
+          continue;
+        }
+        const place = entity.project !== null ? (projectOf.get(entity.project) ?? "a project") : SCOPE_LABEL[entity.scope];
+        actions.push({
+          id: `item-${entity.id}`,
+          group: KIND_LABEL[kind],
+          label: entity.name,
+          icon: KIND_META[kind].icon,
+          detail: entity.kind === "session" ? place : `${place} · ${entity.description?.trim() || entity.source.path}`,
+          searchOnly: true,
+          run: go(listOf(kind, entity.id)),
         });
       }
     }
     return actions;
-  }, [duplicates.length, trash.length, inventory, theme, openView, rescan]);
+  }, [duplicates.groups.length, trash.entries.length, inventory, editing, navigate, refreshAll, setTheme]);
 
-  const tools = inventory?.providers.map((report) => report.info.id).join(",") || "all";
-  const mapFocus = view.type === "map" && view.focus !== null ? inventory?.entities.find((entity) => entity.id === view.focus) : undefined;
-  const command =
-    view.type === "overview"
-      ? `AGENTROPY.SCAN --tool=${tools} --view=overview`
-      : view.type === "duplicates"
-        ? "AGENTROPY.DUPLICATES --kind=skill"
-        : view.type === "trash"
-          ? "AGENTROPY.TRASH --list"
-          : view.type === "map"
-            ? `AGENTROPY.MAP --tool=${tools} ${mapFocus ? `--around="${mapFocus.name}"` : "--root=machine"}`
-            : `AGENTROPY.LIST --tool=${tools} --kind=${view.kind}${filter.trim() ? ` --filter="${filter.trim()}"` : ""}`;
-  const hints: KeyHint[] = view.type === "map" ? MAP_HINTS : canDeleteHere ? [...BASE_HINTS, ["DEL", "DELETE"]] : BASE_HINTS;
+  // ---- where we are ---------------------------------------------------------
 
-  function listAside(kind: Kind) {
-    if (kind === "skill") {
-      return (
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => openView({ type: "duplicates" })}
-            className="border border-line px-2 py-0.5 text-xs text-dim hover:bg-raised hover:text-fg"
-          >
-            DUPLICATES ({duplicates.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setModal({ type: "catalog", kind: "skill" })}
-            className="border border-line px-2 py-0.5 text-xs text-fg hover:bg-raised"
-          >
-            SEARCH &amp; INSTALL
-          </button>
-          <button
-            type="button"
-            onClick={() => setModal({ type: "create-skill" })}
-            className="border border-fg bg-fg px-2 py-0.5 text-xs font-semibold text-bg hover:opacity-90"
-          >
-            + NEW SKILL
-          </button>
-        </div>
-      );
+  const here: { icon: LucideIcon; title: string; crumb: string | null } = (() => {
+    switch (view.type) {
+      case "overview":
+        return { icon: LayoutDashboard, title: "Overview", crumb: null };
+      case "map": {
+        const focused = view.focus === null ? undefined : inventory?.entities.find((entity) => entity.id === view.focus);
+        return { icon: Waypoints, title: "Map", crumb: focused ? `Around ${focused.name}` : null };
+      }
+      case "discover":
+        return { icon: Compass, title: "Discover", crumb: CATALOG_LABEL[view.kind].many };
+      case "kind":
+        return { icon: KIND_META[view.kind].icon, title: KIND_LABEL[view.kind], crumb: view.project ? (projectNames.get(view.project) ?? view.project) : null };
+      case "duplicates":
+        return { icon: CopyCheck, title: "Duplicates", crumb: null };
+      case "trash":
+        return { icon: Trash2, title: "Trash", crumb: null };
     }
-    if (kind === "mcp-server") {
-      return (
-        <button
-          type="button"
-          onClick={() => setModal({ type: "upsert-mcp", entity: null })}
-          className="border border-fg bg-fg px-2 py-0.5 text-xs font-semibold text-bg hover:opacity-90"
+  })();
+
+  function screen() {
+    if (inventory === null) {
+      return scanState.phase === "error" ? (
+        <EmptyState
+          icon={RefreshCw}
+          title="The scan failed"
+          action={
+            <Button variant="primary" icon={RefreshCw} onClick={() => void refreshAll()}>
+              Scan again
+            </Button>
+          }
         >
-          + NEW MCP SERVER
-        </button>
-      );
-    }
-    if (kind === "agent") {
-      return (
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setModal({ type: "catalog", kind: "agent" })}
-            className="border border-line px-2 py-0.5 text-xs text-fg hover:bg-raised"
-          >
-            SEARCH &amp; INSTALL
-          </button>
-          <button
-            type="button"
-            onClick={() => setModal({ type: "create-agent" })}
-            className="border border-fg bg-fg px-2 py-0.5 text-xs font-semibold text-bg hover:opacity-90"
-          >
-            + NEW AGENT
-          </button>
+          {scanState.message}
+        </EmptyState>
+      ) : (
+        <div role="status" className="flex flex-1 flex-col gap-4 p-4">
+          <p className="text-[13px] text-dim">Reading local files. Nothing is changed.</p>
+          <div className="skeleton h-40 rounded-xl" />
+          <div className="skeleton h-24 rounded-xl" />
+          <div className="skeleton min-h-0 flex-1 rounded-xl" />
         </div>
       );
     }
-    if (kind === "hook") {
-      return (
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setModal({ type: "catalog", kind: "hook" })}
-            className="border border-line px-2 py-0.5 text-xs text-fg hover:bg-raised"
-          >
-            SEARCH &amp; INSTALL
-          </button>
-          <button
-            type="button"
-            onClick={() => setModal({ type: "create-hook" })}
-            className="border border-fg bg-fg px-2 py-0.5 text-xs font-semibold text-bg hover:opacity-90"
-          >
-            + NEW HOOK
-          </button>
-        </div>
-      );
-    }
-    if (kind === "memory") {
-      return (
-        <button
-          type="button"
-          onClick={() => setModal({ type: "create-rule" })}
-          className="border border-fg bg-fg px-2 py-0.5 text-xs font-semibold text-bg hover:opacity-90"
-        >
-          + ADD RULE / CLAUDE.MD
-        </button>
-      );
-    }
-    return undefined;
-  }
-
-  return (
-    <div className="flex h-full flex-col bg-bg text-fg">
-      <GlobalContextMenu />
-      <a
-        href="#main"
-        className="sr-only focus:not-sr-only focus:absolute focus:top-1 focus:left-1 focus:z-10 focus:bg-fg focus:px-2 focus:text-bg"
-      >
-        Skip to content
-      </a>
-      <PromptHeader
-        command={command}
-        editing={editing}
-        onToggleEditing={toggleEditing}
-        onOpenPalette={() => setPaletteOpen(true)}
-      >
-        <ThemeSwitch theme={theme} onTheme={setTheme} />
-      </PromptHeader>
-
-      <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-        <Sidebar
-          inventory={inventory}
-          trashCount={trash.length}
-          duplicateCount={duplicates.length}
-          view={view}
-          onView={openView}
-        />
-        <main id="main" tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
-          {notice && (
-            <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-line bg-raised px-3 py-1.5 text-sm">
-              <p role="status" className="min-w-0 flex-1">
-                <span className={NOTICE_MARK[notice.tone].colour}>{NOTICE_MARK[notice.tone].mark}</span> {notice.text}
-              </p>
-              {notice.revealId && (
-                <button
-                  type="button"
-                  className="shrink-0 border border-fg bg-bg px-2 py-0.5 text-xs font-semibold text-fg hover:bg-fg hover:text-bg"
-                  onClick={() => notice.revealId && void reveal(notice.revealId)}
-                >
-                  OPEN IN EXPLORER
-                </button>
-              )}
-              {notice.trash && view.type !== "trash" && (
-                <button type="button" className="shrink-0 px-1 hover:bg-bg" onClick={() => openView({ type: "trash" })}>
-                  [OPEN TRASH]
-                </button>
-              )}
-              <button type="button" className="shrink-0 px-1 hover:bg-bg" onClick={() => setNotice(null)}>
-                [DISMISS]
-              </button>
-            </div>
-          )}
-
-          {inventory === null ? (
-            <div className="p-3">
-              <Panel title="Scan">
-                <p className="p-3" role="status">
-                  {scanState.phase === "error" ? (
-                    <>
-                      <span className="text-danger">[ERR]</span> {scanState.message}
-                    </>
-                  ) : (
-                    <>
-                      <span className="text-accent">[..]</span> READING LOCAL FILES. NOTHING IS CHANGED.
-                    </>
-                  )}
-                </p>
-              </Panel>
-            </div>
-          ) : view.type === "overview" ? (
-            <Overview
-              inventory={inventory}
-              duplicateCount={duplicates.length}
-              onOpenKind={(kind) => openView({ type: "kind", kind })}
-              onOpenDuplicates={() => openView({ type: "duplicates" })}
-              onOpenCatalog={() => setModal({ type: "catalog", kind: "skill" })}
-              onCreateSkill={() => setModal({ type: "create-skill" })}
-              onCreateMcp={() => setModal({ type: "upsert-mcp", entity: null })}
-              onCreateAgent={() => setModal({ type: "create-agent" })}
-              onCreateHook={() => setModal({ type: "create-hook" })}
-              onCreateRule={() => setModal({ type: "create-rule" })}
-            />
-          ) : view.type === "duplicates" ? (
-            <DuplicatesView
-              groups={duplicates}
-              loading={duplicatesLoading}
-              onRefresh={() => void refreshDuplicates()}
-              onPromote={submitChangePlan}
-            />
-          ) : view.type === "trash" ? (
-            <TrashView entries={trash} onRestore={(entry) => void restore(entry)} onDeleteForever={requestDeleteForever} />
-          ) : view.type === "map" ? (
+    switch (view.type) {
+      case "overview":
+        return <Overview inventory={inventory} duplicates={duplicates.groups} usage={usage} overrides={overrides} />;
+      case "duplicates":
+        return <DuplicatesView groups={duplicates.groups} loading={duplicates.loading} onRefresh={() => void refreshDuplicates()} />;
+      case "trash":
+        return (
+          <TrashView
+            entries={trash.entries}
+            onRestore={(entry) => withEditing(() => void restore(entry))}
+            onDeleteForever={(entry) => withEditing(() => setPrompt({ type: "delete-forever", entry }))}
+          />
+        );
+      case "map":
+        return (
+          <Suspense fallback={<ScreenLoading />}>
             <MapView
               inventory={inventory}
               focusId={view.focus}
-              onFocus={(focus) => setView({ type: "map", focus })}
-              onShowInList={showInList}
-              onOpenList={(kind) => openView({ type: "kind", kind })}
-              onCopyEntity={(entity) => setModal({ type: "copy", entity })}
-              onSaveMarkdown={handleSaveMarkdown}
+              onFocus={(focus) => navigate({ type: "map", focus })}
+              usage={usage}
               reloadToken={reloadToken}
+              revealId={mapReveal}
+              onRevealed={clearReveal}
             />
-          ) : (
-            <div className="flex min-h-0 flex-1 flex-col gap-3 p-3 xl:flex-row">
-              <Panel
-                title={view.kind === "memory" ? "MEMORY & RULES" : KIND_LABEL[view.kind]}
-                className="min-h-0 flex-[3]"
-                aside={listAside(view.kind)}
-              >
-                <EntityTable
-                  label={KIND_LABEL[view.kind]}
-                  entities={kindEntities}
-                  selectedId={selectedId}
-                  onSelect={setSelectedId}
-                  filter={filter}
-                  onFilter={setFilter}
-                  filterRef={filterRef}
-                  projectNames={projectNames}
-                  rowActions={rowActions}
-                  onDeleteKey={canDeleteHere ? requestDelete : undefined}
-                  grouper={groupsHere ? grouper : undefined}
-                />
-              </Panel>
-              <DetailPane
-                entity={selected}
-                projectName={selected?.project ? (projectNames.get(selected.project) ?? null) : null}
-                className="min-h-0 flex-[2] xl:max-w-[36rem]"
-                reloadToken={reloadToken}
-                onSaveMarkdown={handleSaveMarkdown}
-                actions={
-                  selected ? (
-                    <>
-                      <ActionButton onClick={() => void reveal(selected.id)}>OPEN IN EXPLORER</ActionButton>
-                      <ActionButton onClick={() => showInMap(selected)}>SHOW IN MAP</ActionButton>
-                      {canEditMcp(selected) && (
-                        <ActionButton onClick={() => setModal({ type: "upsert-mcp", entity: selected })}>
-                          EDIT SERVER…
-                        </ActionButton>
-                      )}
-                      {COPYABLE.has(selected.kind) && (
-                        <ActionButton onClick={() => setModal({ type: "copy", entity: selected })}>
-                          COPY TO…
-                        </ActionButton>
-                      )}
-                      {selectedDelete && (
-                        <>
-                          <ActionButton tone="danger" onClick={() => requestDelete(selected)}>
-                            {selectedDelete.action}
-                          </ActionButton>
-                          <span className="basis-full font-sans text-xs text-dim">{selectedDelete.explain}</span>
-                        </>
-                      )}
-                    </>
-                  ) : undefined
-                }
-              />
-            </div>
-          )}
-        </main>
+          </Suspense>
+        );
+      case "discover":
+        return (
+          <Suspense fallback={<ScreenLoading />}>
+            <DiscoverView kind={view.kind} onKind={(kind) => navigate({ type: "discover", kind })} entities={inventory.entities} target={installTarget} />
+          </Suspense>
+        );
+      case "kind":
+        if (view.kind === "project") {
+          return (
+            <ProjectsView inventory={inventory} selectedId={view.selected} onSelect={(id) => navigate({ ...view, selected: id })} filterRef={filterRef} />
+          );
+        }
+        return (
+          <InventoryView
+            inventory={inventory}
+            kind={view.kind}
+            selectedId={view.selected}
+            projectKey={view.project}
+            onSelect={(id) => navigate({ ...view, selected: id })}
+            onClearProject={() => navigate({ ...view, project: null })}
+            initialSort={view.sort ?? null}
+            show={view.show ?? null}
+            onShow={(show) => navigate({ ...view, show })}
+            duplicateIds={duplicateIds}
+            overrides={overrides}
+            projectNames={projectNames}
+            usage={usage}
+            grouper={grouper ?? makeGrouper(inventory)}
+            duplicateCount={duplicates.groups.length}
+            filterRef={filterRef}
+            reloadToken={reloadToken}
+          />
+        );
+    }
+  }
+
+  const collapsed = narrow || sidebarCollapsed;
+  const entities = inventory?.entities ?? [];
+
+  return (
+    <WorkbenchContext.Provider value={bench}>
+      <div className="flex h-full bg-bg text-fg">
+        <GlobalContextMenu />
+        <a
+          href="#main"
+          className="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-primary focus:px-3 focus:py-1.5 focus:text-on-primary"
+        >
+          Skip to content
+        </a>
+
+        <Sidebar
+          inventory={inventory}
+          trashCount={trash.entries.length}
+          duplicateCount={duplicates.groups.length}
+          view={view}
+          onView={navigate}
+          onOpenPalette={() => setPaletteOpen(true)}
+          theme={theme}
+          onTheme={setTheme}
+          collapsed={collapsed}
+          onToggleCollapsed={narrow ? undefined : () => setSidebarCollapsed(!sidebarCollapsed)}
+        />
+
+        <div className="flex min-w-0 flex-1 flex-col">
+          <Topbar
+            icon={here.icon}
+            title={here.title}
+            crumb={here.crumb}
+            badge={isTauri() ? null : <Badge tone="warn">Sample data</Badge>}
+            scanning={scanState.phase === "scanning"}
+            onRescan={() => void refreshAll()}
+            editing={editing}
+            onToggleEditing={toggleEditing}
+            onNew={(anchor) => newMenu.openBelow(anchor, "Create", newItems(), "end")}
+          />
+          <main id="main" tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
+            {screen()}
+          </main>
+          <StatusBar
+            state={scanState}
+            hints={view.type === "map" ? MAP_HINTS : BASE_HINTS}
+            changedOnDisk={changedOnDisk}
+            onRescan={() => void refreshAll()}
+          />
+        </div>
+
+        {notice && (
+          <div className="pointer-events-none fixed inset-x-0 bottom-10 z-40 flex justify-center px-4">
+            <Toast notice={notice} onDismiss={dismissNotice} />
+          </div>
+        )}
+        {newMenu.element}
+
+        {paletteOpen && <CommandPalette actions={paletteActions} onClose={() => setPaletteOpen(false)} />}
+
+        {modal && (
+          <Suspense fallback={null}>
+            <CreateDialogs request={modal} entities={entities} onClose={() => setModal(null)} onSubmit={submitChange} onDiscover={discover} />
+          </Suspense>
+        )}
+
+        {prompt?.type === "enable-editing" && (
+          <ConfirmDialog
+            title="Switch editing on?"
+            confirmLabel="Switch editing on"
+            onClose={() => {
+              prompt.onCancel?.();
+              setPrompt(null);
+            }}
+            onConfirm={async () => {
+              await switchEditing(true);
+              const next = prompt.nextAction;
+              setPrompt(null);
+              next?.();
+            }}
+          >
+            <p>agentropy starts read-only. With editing on, it can:</p>
+            <ul className="list-disc space-y-1 pl-5">
+              <li>create, install, edit and copy skills, subagents, hooks, rules and MCP servers;</li>
+              <li>move what it removes or replaces to its trash, where it stays for 30 days;</li>
+              <li>fold duplicated skills into one Global copy.</li>
+            </ul>
+            <p className="text-dim">
+              Every change still shows you its plan first, except saving a file you edited: that is applied at once, and the version before it goes
+              to the trash. Editing switches off again when you close agentropy.
+            </p>
+          </ConfirmDialog>
+        )}
+
+        {prompt?.type === "delete" && (
+          <DeleteDialog entity={prompt.entity} onClose={() => setPrompt(null)} onDone={(entity, receipt) => void afterDelete(entity, receipt)} />
+        )}
+
+        {prompt?.type === "plan" && (
+          <PlanSession
+            key={`${prompt.title}|${prompt.subject}`}
+            title={prompt.title}
+            subject={prompt.subject}
+            change={prompt.change}
+            onClose={() => setPrompt(null)}
+            onDone={(receipt) => void afterPlanApplied(prompt.title, prompt.subject, prompt.change, receipt)}
+          />
+        )}
+
+        {prompt?.type === "delete-forever" && (
+          <ConfirmDialog
+            title="Delete for good?"
+            confirmLabel="Delete for good"
+            tone="danger"
+            confirmWord="DELETE"
+            onClose={() => setPrompt(null)}
+            onConfirm={async () => {
+              await deleteTrash(prompt.entry.id);
+              await refreshTrash();
+              setPrompt(null);
+              setNotice({ tone: "ok", text: "The copy was removed from the trash for good." });
+            }}
+          >
+            <p>
+              This removes the kept copy of <strong>{prompt.entry.summary.replace(/^Delete /, "")}</strong> ({formatBytes(prompt.entry.bytes)}). It
+              cannot be brought back afterwards.
+            </p>
+          </ConfirmDialog>
+        )}
       </div>
+    </WorkbenchContext.Provider>
+  );
+}
 
-      <StatusLine state={scanState} hints={hints} />
+interface PlanSessionProps {
+  title: string;
+  subject: string;
+  change: Change;
+  onClose: () => void;
+  onDone: (receipt: Receipt) => void;
+}
 
-      {paletteOpen && <CommandPalette actions={paletteActions} onClose={() => setPaletteOpen(false)} />}
-
-      {modal?.type === "create-skill" && inventory && (
-        <SkillModal
-          entities={inventory.entities}
-          onOpenCatalog={() => setModal({ type: "catalog", kind: "skill", returnTo: "create-skill" })}
-          onClose={() => setModal(null)}
-          onSubmit={submitChangePlan}
-        />
-      )}
-      {modal?.type === "create-agent" && inventory && (
-        <AgentModal
-          entities={inventory.entities}
-          onOpenCatalog={() => setModal({ type: "catalog", kind: "agent", returnTo: "create-agent" })}
-          onClose={() => setModal(null)}
-          onSubmit={submitChangePlan}
-        />
-      )}
-      {modal?.type === "create-hook" && inventory && (
-        <HookModal
-          entities={inventory.entities}
-          onOpenCatalog={() => setModal({ type: "catalog", kind: "hook", returnTo: "create-hook" })}
-          onClose={() => setModal(null)}
-          onSubmit={submitChangePlan}
-        />
-      )}
-      {modal?.type === "catalog" && inventory && (
-        <CatalogModal
-          entities={inventory.entities}
-          initialKind={modal.kind}
-          onBack={modal.returnTo ? () => setModal({ type: modal.returnTo! }) : undefined}
-          backLabel={
-            modal.returnTo === "create-skill"
-              ? "← BACK TO NEW SKILL"
-              : modal.returnTo === "create-agent"
-                ? "← BACK TO NEW SUBAGENT"
-                : modal.returnTo === "create-hook"
-                  ? "← BACK TO NEW HOOK"
-                  : undefined
-          }
-          onClose={() => setModal(null)}
-          onSubmit={submitChangePlan}
-        />
-      )}
-      {modal?.type === "create-rule" && inventory && (
-        <RuleModal entities={inventory.entities} onClose={() => setModal(null)} onSubmit={submitChangePlan} />
-      )}
-      {modal?.type === "upsert-mcp" && inventory && (
-        <McpModal
-          entities={inventory.entities}
-          editingEntity={modal.entity}
-          onClose={() => setModal(null)}
-          onSubmit={submitChangePlan}
-        />
-      )}
-      {modal?.type === "copy" && inventory && (
-        <CopyModal
-          entity={modal.entity}
-          entities={inventory.entities}
-          onClose={() => setModal(null)}
-          onSubmit={submitChangePlan}
-        />
-      )}
-
-      {prompt?.type === "enable-editing" && (
-        <ConfirmDialog
-          title="Switch editing on"
-          confirmLabel="SWITCH EDITING ON"
-          onClose={() => setPrompt(null)}
-          onConfirm={async () => {
-            await switchEditing(true);
-            const next = prompt.nextAction;
-            setPrompt(null);
-            next?.();
-          }}
-        >
-          <p>agentropy starts in read-only mode. With editing enabled, it can:</p>
-          <ul className="list-disc pl-6">
-            <li>create, install, edit, or copy skills, subagents, hooks, rules, and MCP servers;</li>
-            <li>move removed or overwritten items to its 30-day Trash for safe restore;</li>
-            <li>promote duplicated skills to Global and remove project duplicates.</li>
-          </ul>
-          <p>Editing resets back to read-only whenever you close agentropy.</p>
-        </ConfirmDialog>
-      )}
-
-      {prompt?.type === "delete" && (
-        <DeleteDialog
-          entity={prompt.entity}
-          onClose={() => setPrompt(null)}
-          onDone={(entity, receipt) => void afterDelete(entity, receipt)}
-        />
-      )}
-
-      {prompt?.type === "plan" && (
-        <PlanDialog
-          title={prompt.title}
-          subject={prompt.subject}
-          planningMessage="PREPARING SAFE CHANGE PLAN. NOTHING HAS CHANGED YET."
-          workingMessage="APPLYING CHANGES AND SAVING BACKUPS…"
-          confirmLabel="APPLY CHANGES"
-          plan={() => planChange(prompt.change)}
-          onClose={() => setPrompt(null)}
-          onDone={(receipt) => void afterPlanApplied(prompt.title, prompt.subject, prompt.change, receipt)}
-        />
-      )}
-
-      {prompt?.type === "delete-forever" && (
-        <ConfirmDialog
-          title="Delete for good"
-          confirmLabel="DELETE FOR GOOD"
-          tone="danger"
-          confirmWord="DELETE"
-          onClose={() => setPrompt(null)}
-          onConfirm={async () => {
-            await deleteTrash(prompt.entry.id);
-            await refreshTrash();
-            setPrompt(null);
-            setNotice({ tone: "ok", text: "THE COPY WAS REMOVED FROM THE TRASH FOR GOOD." });
-          }}
-        >
-          <p>
-            This removes the kept copy of <strong>{prompt.entry.summary.replace(/^Delete /, "")}</strong> (
-            {formatBytes(prompt.entry.bytes)}). It cannot be brought back afterwards.
-          </p>
-        </ConfirmDialog>
-      )}
-    </div>
+/** One change on its way through the plan dialog. The planner is held steady so the plan is computed once. */
+function PlanSession({ title, subject, change, onClose, onDone }: PlanSessionProps) {
+  const plan = useCallback(() => planChange(change), [change]);
+  return (
+    <PlanDialog
+      title={title}
+      subject={subject}
+      planningMessage="Preparing the plan. Nothing has changed yet."
+      workingMessage="Applying the change and keeping backups…"
+      confirmLabel="Apply"
+      plan={plan}
+      onClose={onClose}
+      onDone={onDone}
+    />
   );
 }

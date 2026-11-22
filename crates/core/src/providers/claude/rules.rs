@@ -34,7 +34,7 @@ pub(super) fn plan_create(
     let exists = dest.exists();
     if exists && !req.overwrite {
         return Err(PlanError::Blocked(format!(
-            "File already exists at {}. Enable overwrite or pick another rule name.",
+            "File already exists at {}. Pick another name, or agree to replace it.",
             path_string(&dest)
         )));
     }

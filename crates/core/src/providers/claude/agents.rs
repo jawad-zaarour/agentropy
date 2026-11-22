@@ -25,7 +25,7 @@ pub(super) fn plan_create(
     let exists = agent_file.exists();
     if exists && !overwrite {
         return Err(PlanError::Blocked(format!(
-            "Agent '{slug}' already exists at {}. Choose another name or enable overwrite.",
+            "Agent '{slug}' already exists at {}. Choose another name, or agree to replace it.",
             path_string(&agent_file)
         )));
     }

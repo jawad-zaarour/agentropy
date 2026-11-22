@@ -1,46 +1,76 @@
-import { type KeyboardEvent, useEffect, useState } from "react";
-import { ActionButton } from "../../components/ui/Dialog";
+import { RotateCcw, Save } from "lucide-react";
+import { type KeyboardEvent, useLayoutEffect, useRef } from "react";
+import { Button } from "../../components/ui/Button";
+import { Textarea } from "../../components/ui/Field";
+import { plural } from "../../lib/format";
+import { modKey } from "../../lib/platform";
 import { countLines } from "./frontmatter";
 
+/** Claude Code's own guidance: instruction files work best under this many lines. */
+export const LINE_BUDGET = 200;
+
 interface MarkdownEditorProps {
-  initialText: string;
-  /** Warn when exceeding Claude Code's 200-line recommendation for rules / CLAUDE.md. */
+  /** What the editor holds: the unsaved text, or the file's text when nothing was changed. */
+  text: string;
+  /** The file's text as it was loaded. */
+  savedText: string;
+  /** Every change. The owner keeps the text, so it outlives this editor. */
+  onChange: (nextText: string) => void;
+  /** Throw the unsaved text away and go back to the file's text. */
+  onRevert: () => void;
+  /** Warn when the text grows past the recommended length for rules and CLAUDE.md. */
   showLineBudget?: boolean;
   saving?: boolean;
+  /** Why saving is not possible right now. The text can still be edited. */
+  saveBlocked?: string | null;
   onSave: (nextText: string) => void;
 }
 
 /**
- * Monospace Markdown editor with Tab indentation, dirty indicator, line count,
- * revert, and direct Save (which keeps a 30-day backup in Trash).
+ * A plain Markdown editor: Tab indents and the save shortcut saves. It holds
+ * no text of its own: what is typed lives with its owner, so it is still
+ * there when the editor is not. Saving keeps the previous version in the trash.
  */
-export function MarkdownEditor({ initialText, showLineBudget = false, saving = false, onSave }: MarkdownEditorProps) {
-  const [draft, setDraft] = useState(initialText);
+export function MarkdownEditor({
+  text,
+  savedText,
+  onChange,
+  onRevert,
+  showLineBudget = false,
+  saving = false,
+  saveBlocked = null,
+  onSave,
+}: MarkdownEditorProps) {
+  const dirty = text !== savedText;
+  const canSave = dirty && !saving && !saveBlocked;
+  const lines = countLines(text);
+  const overBudget = showLineBudget && lines > LINE_BUDGET;
+  /** Where the caret goes once the text that Tab changed is on screen. */
+  const caretAfterTab = useRef<{ target: HTMLTextAreaElement; at: number } | null>(null);
 
-  useEffect(() => {
-    setDraft(initialText);
-  }, [initialText]);
-
-  const dirty = draft !== initialText;
-  const lines = countLines(draft);
-  const overBudget = showLineBudget && lines > 200;
+  // Putting new text into the field moves the caret to its end. After a Tab
+  // it belongs behind the two spaces, before the next key is handled.
+  useLayoutEffect(() => {
+    const pending = caretAfterTab.current;
+    if (pending) {
+      caretAfterTab.current = null;
+      pending.target.selectionStart = pending.at;
+      pending.target.selectionEnd = pending.at;
+    }
+  }, [text]);
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.key === "Tab") {
+    if (event.key === "Tab" && !event.shiftKey) {
       event.preventDefault();
       const target = event.currentTarget;
       const start = target.selectionStart;
       const end = target.selectionEnd;
-      const next = `${draft.slice(0, start)}  ${draft.slice(end)}`;
-      setDraft(next);
-      window.requestAnimationFrame(() => {
-        target.selectionStart = start + 2;
-        target.selectionEnd = start + 2;
-      });
+      caretAfterTab.current = { target, at: start + 2 };
+      onChange(`${text.slice(0, start)}  ${text.slice(end)}`);
     } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
       event.preventDefault();
-      if (dirty && !saving) {
-        onSave(draft);
+      if (canSave) {
+        onSave(text);
       }
     }
   }
@@ -48,38 +78,41 @@ export function MarkdownEditor({ initialText, showLineBudget = false, saving = f
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <span className={overBudget ? "text-accent font-semibold" : "text-dim"}>
-          {lines} LINES{showLineBudget ? " (RECOMMENDED < 200)" : ""}
-          {dirty && <span className="ml-2 text-accent">[UNSAVED CHANGES]</span>}
-        </span>
+        <p className="text-dim">
+          <span className={overBudget ? "font-medium text-warn" : undefined}>
+            {plural(lines, "line")}
+            {showLineBudget ? ` of ${LINE_BUDGET} recommended` : ""}
+          </span>
+        </p>
         <div className="flex items-center gap-2">
           {dirty && (
-            <button
-              type="button"
-              onClick={() => setDraft(initialText)}
-              className="border border-line px-2 py-0.5 text-xs text-dim hover:bg-raised hover:text-fg"
-            >
-              REVERT
-            </button>
+            <Button size="sm" variant="ghost" icon={RotateCcw} onClick={onRevert}>
+              Revert
+            </Button>
           )}
-          <ActionButton disabled={!dirty || saving} onClick={() => onSave(draft)}>
-            {saving ? "SAVING…" : "SAVE (^S)"}
-          </ActionButton>
+          <Button
+            size="sm"
+            variant="primary"
+            icon={Save}
+            disabled={!dirty || Boolean(saveBlocked)}
+            title={saveBlocked ?? undefined}
+            loading={saving}
+            onClick={() => onSave(text)}
+          >
+            {saving ? "Saving…" : `Save (${modKey()}+S)`}
+          </Button>
         </div>
       </div>
 
-      <textarea
-        value={draft}
-        onChange={(e) => setDraft(e.target.value)}
+      <Textarea
+        value={text}
+        onChange={(event) => onChange(event.target.value)}
         onKeyDown={onKeyDown}
-        spellCheck={false}
         rows={18}
         aria-label="Markdown editor"
-        className="w-full min-h-[20rem] resize-y border border-line bg-raised p-3 font-mono text-[13px] leading-relaxed text-fg focus:outline-2 focus:outline-accent"
+        className="min-h-80"
       />
-      <p className="text-xs text-dim">
-        Saving creates an automatic 30-day backup in Trash and verifies the file was not modified externally.
-      </p>
+      <p className="text-xs text-dim">Saving keeps the previous version in the trash for 30 days, and refuses if the file changed on disk meanwhile.</p>
     </div>
   );
 }

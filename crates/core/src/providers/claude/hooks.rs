@@ -8,25 +8,49 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::layout::Layout;
+use super::scan::truncate;
 use crate::fsutil::{content_hash, path_string};
-use crate::host::Host;
+use crate::host::{Host, ReadError};
+use crate::mask::{mask_url, sanitize_url, unmask_url};
 use crate::model::{Entity, HookHandlerType, HookInput, Kind, Scope};
 use crate::safety::{ChangePlan, FileOp, PlanError, TRASH_DAYS};
 
-/// Documented Claude Code hook lifecycle events.
+/// The hook events in Claude Code's reference, in the order of its table
+/// (<https://code.claude.com/docs/en/hooks>, read 2026-11-22).
 pub const HOOK_EVENTS: &[&str] = &[
+    "SessionStart",
+    "Setup",
+    "SessionEnd",
+    "UserPromptSubmit",
+    "UserPromptExpansion",
     "PreToolUse",
+    "PermissionRequest",
+    "PermissionDenied",
     "PostToolUse",
     "PostToolUseFailure",
+    "PostToolBatch",
     "Notification",
-    "UserPromptSubmit",
-    "Stop",
+    "MessageDisplay",
     "SubagentStart",
     "SubagentStop",
+    "TaskCreated",
+    "TaskCompleted",
+    "TeammateIdle",
+    "Stop",
+    "StopFailure",
+    "InstructionsLoaded",
+    "ConfigChange",
+    "CwdChanged",
+    "DirectoryAdded",
+    "FileChanged",
+    "WorktreeCreate",
+    "WorktreeRemove",
     "PreCompact",
-    "SessionStart",
-    "SessionEnd",
-    "PermissionRequest",
+    "PostCompact",
+    "PreModelSwitch",
+    "PostModelSwitch",
+    "Elicitation",
+    "ElicitationResult",
 ];
 
 fn resolve_settings_file(
@@ -124,43 +148,14 @@ pub(super) fn plan_create(
     append_hook_to_file(&settings_file, event, matcher, handler, input.scope)
 }
 
-fn append_hook_to_file(
-    settings_file: &Path,
+/// Add a handler to a settings document, under its event and matcher. A group
+/// with the same matcher takes it; otherwise it gets a group of its own.
+fn insert_handler(
+    root_doc: &mut Value,
     event: &str,
     matcher: &str,
     handler: Value,
-    scope: Scope,
-) -> Result<ChangePlan, PlanError> {
-    let mut ops = Vec::new();
-    let mut steps = Vec::new();
-    let mut warnings = Vec::new();
-
-    let (mut root_doc, before_hash) = if settings_file.is_file() {
-        let raw = std::fs::read_to_string(settings_file)
-            .map_err(|e| PlanError::Blocked(format!("Could not read settings file: {e}")))?;
-        let hash = content_hash(&raw);
-        let parsed: Value = serde_json::from_str(&raw)
-            .map_err(|e| PlanError::Blocked(format!("Settings file is not valid JSON: {e}")))?;
-        let path_str = path_string(settings_file);
-        ops.push(FileOp::Backup {
-            path: path_str.clone(),
-        });
-        steps.push(format!(
-            "Back up existing {path_str} to trash for {TRASH_DAYS} days."
-        ));
-        (parsed, Some(hash))
-    } else {
-        if let Some(parent) = settings_file.parent()
-            && !parent.exists()
-        {
-            ops.push(FileOp::CreateDir {
-                path: path_string(parent),
-            });
-            steps.push(format!("Create directory {}.", path_string(parent)));
-        }
-        (json!({}), None)
-    };
-
+) -> Result<(), PlanError> {
     let root_obj = root_doc
         .as_object_mut()
         .ok_or_else(|| PlanError::Blocked("Settings JSON root must be an object.".to_string()))?;
@@ -202,6 +197,47 @@ fn append_hook_to_file(
         group.insert("hooks".to_string(), json!([handler]));
         groups.push(Value::Object(group));
     }
+    Ok(())
+}
+
+fn append_hook_to_file(
+    settings_file: &Path,
+    event: &str,
+    matcher: &str,
+    handler: Value,
+    scope: Scope,
+) -> Result<ChangePlan, PlanError> {
+    let mut ops = Vec::new();
+    let mut steps = Vec::new();
+    let mut warnings = Vec::new();
+
+    let (mut root_doc, before_hash) = if settings_file.is_file() {
+        let raw = std::fs::read_to_string(settings_file)
+            .map_err(|e| PlanError::Blocked(format!("Could not read settings file: {e}")))?;
+        let hash = content_hash(&raw);
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|e| PlanError::Blocked(format!("Settings file is not valid JSON: {e}")))?;
+        let path_str = path_string(settings_file);
+        ops.push(FileOp::Backup {
+            path: path_str.clone(),
+        });
+        steps.push(format!(
+            "Back up existing {path_str} to trash for {TRASH_DAYS} days."
+        ));
+        (parsed, Some(hash))
+    } else {
+        if let Some(parent) = settings_file.parent()
+            && !parent.exists()
+        {
+            ops.push(FileOp::CreateDir {
+                path: path_string(parent),
+            });
+            steps.push(format!("Create directory {}.", path_string(parent)));
+        }
+        (json!({}), None)
+    };
+
+    insert_handler(&mut root_doc, event, matcher, handler)?;
 
     let after = serde_json::to_string_pretty(&root_doc)
         .map_err(|e| PlanError::Blocked(format!("Failed to serialise settings JSON: {e}")))?;
@@ -281,7 +317,61 @@ pub(super) fn plan_copy(
     append_hook_to_file(&dest_file, event, matcher, handler, target_scope)
 }
 
-pub(super) fn plan_delete(hook: &Entity) -> Result<ChangePlan, PlanError> {
+/// What a hook does, as the lists show it: its handler type, and the command,
+/// address or prompt it runs. An address loses whatever could be a secret.
+pub(super) fn handler_summary(handler: &Value) -> (String, String) {
+    let kind = handler
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("command");
+    let action = ["command", "url", "prompt", "tool"]
+        .iter()
+        .find_map(|key| handler.get(*key).and_then(Value::as_str))
+        .unwrap_or("");
+    let action = if kind == "http" {
+        sanitize_url(action)
+    } else {
+        action.to_string()
+    };
+    (kind.to_string(), action)
+}
+
+/// How many characters of a hook's action the scan keeps for the lists.
+pub(super) const ACTION_CHARS: usize = 600;
+
+const STALE: &str = "The settings file was changed after the last scan, and this hook is no longer where it was. Rescan (F5), then try again.";
+
+const GONE: &str = "This hook is already gone from the settings file. Rescan to refresh the list.";
+
+/// A hook found again in its settings file.
+struct Located {
+    file: PathBuf,
+    before_hash: String,
+    doc: Value,
+    event: String,
+    group: usize,
+    handler: usize,
+}
+
+impl Located {
+    fn group_value(&self) -> &Value {
+        &self.doc["hooks"][&self.event][self.group]
+    }
+
+    fn handler_value(&self) -> &Value {
+        &self.group_value()["hooks"][self.handler]
+    }
+
+    fn matcher(&self) -> &str {
+        self.group_value()
+            .get("matcher")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    }
+}
+
+/// Hooks that a plugin or the organisation provides are not the user's to change.
+fn refuse_foreign(hook: &Entity, done: &str) -> Result<(), PlanError> {
     match hook.scope {
         Scope::Plugin => {
             let plugin = hook
@@ -289,18 +379,22 @@ pub(super) fn plan_delete(hook: &Entity) -> Result<ChangePlan, PlanError> {
                 .get("plugin")
                 .and_then(Value::as_str)
                 .unwrap_or("a plugin");
-            return Err(PlanError::Unsupported(format!(
-                "This hook comes with the plugin {plugin} and cannot be removed on its own."
-            )));
+            Err(PlanError::Unsupported(format!(
+                "This hook comes with the plugin {plugin} and cannot be {done} on its own."
+            )))
         }
-        Scope::Managed | Scope::Builtin => {
-            return Err(PlanError::Unsupported(
-                "Managed and built-in hooks cannot be removed here.".to_string(),
-            ));
-        }
-        Scope::User | Scope::Project | Scope::ProjectLocal => {}
+        Scope::Managed | Scope::Builtin => Err(PlanError::Unsupported(format!(
+            "Managed and built-in hooks cannot be {done} here."
+        ))),
+        Scope::User | Scope::Project | Scope::ProjectLocal => Ok(()),
     }
+}
 
+/// Find a hook again where the last scan saw it, and make sure it is still
+/// the same hook. The position comes from the scan: when the file was edited
+/// since, another hook can stand at that position, and acting on the position
+/// alone would hit the wrong one.
+fn locate(hook: &Entity) -> Result<Located, PlanError> {
     let pointer = hook
         .source
         .pointer
@@ -314,10 +408,10 @@ pub(super) fn plan_delete(hook: &Entity) -> Result<ChangePlan, PlanError> {
         )));
     }
     let event = parts[2].replace("~1", "/").replace("~0", "~");
-    let group_idx: usize = parts[3]
+    let group: usize = parts[3]
         .parse()
         .map_err(|_| PlanError::Unsupported("Invalid hook group index.".to_string()))?;
-    let handler_idx: usize = parts[5]
+    let handler: usize = parts[5]
         .parse()
         .map_err(|_| PlanError::Unsupported("Invalid hook handler index.".to_string()))?;
 
@@ -330,54 +424,69 @@ pub(super) fn plan_delete(hook: &Entity) -> Result<ChangePlan, PlanError> {
     let raw = std::fs::read_to_string(&file)
         .map_err(|e| PlanError::Blocked(format!("Could not read settings file: {e}")))?;
     let before_hash = content_hash(&raw);
-    let mut doc: Value = serde_json::from_str(&raw)
+    let doc: Value = serde_json::from_str(&raw)
         .map_err(|e| PlanError::Blocked(format!("Settings file is not valid JSON: {e}")))?;
 
-    let groups = doc
-        .get_mut("hooks")
-        .and_then(Value::as_object_mut)
-        .and_then(|h| h.get_mut(&event))
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| PlanError::NothingToDo("Hook group is already gone.".to_string()))?;
-
-    if group_idx >= groups.len() {
-        return Err(PlanError::NothingToDo(
-            "Hook group is already gone.".to_string(),
-        ));
+    let found = Located {
+        file,
+        before_hash,
+        doc,
+        event,
+        group,
+        handler,
+    };
+    if found.handler_value().is_null() {
+        return Err(PlanError::NothingToDo(GONE.to_string()));
     }
-    let handlers = groups[group_idx]
-        .get_mut("hooks")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| PlanError::NothingToDo("Hook handler list is already gone.".to_string()))?;
-    if handler_idx >= handlers.len() {
-        return Err(PlanError::NothingToDo(
-            "Hook handler is already gone.".to_string(),
-        ));
-    }
-    handlers.remove(handler_idx);
-    if handlers.is_empty() {
-        groups.remove(group_idx);
-    }
-    if groups.is_empty()
-        && let Some(hooks_obj) = doc.get_mut("hooks").and_then(Value::as_object_mut)
+    let (kind, action) = handler_summary(found.handler_value());
+    let listed = |key: &str| hook.attrs.get(key).and_then(Value::as_str).unwrap_or("");
+    if found.matcher() != listed("matcher")
+        || kind != listed("type")
+        || truncate(&action, ACTION_CHARS) != listed("action")
     {
-        hooks_obj.remove(&event);
-        if hooks_obj.is_empty()
-            && let Some(root_obj) = doc.as_object_mut()
+        return Err(PlanError::Blocked(STALE.to_string()));
+    }
+    Ok(found)
+}
+
+/// Take a handler out of the document, and with it the group and the event
+/// that it leaves empty. The order of what stays is kept.
+fn remove_handler(doc: &mut Value, event: &str, group: usize, handler: usize) -> Option<Value> {
+    let (removed, groups_left) = {
+        let groups = doc.get_mut("hooks")?.get_mut(event)?.as_array_mut()?;
+        let handlers = groups.get_mut(group)?.get_mut("hooks")?.as_array_mut()?;
+        if handler >= handlers.len() {
+            return None;
+        }
+        let removed = handlers.remove(handler);
+        if handlers.is_empty() {
+            groups.remove(group);
+        }
+        (removed, groups.len())
+    };
+    if groups_left == 0
+        && let Some(hooks) = doc.get_mut("hooks").and_then(Value::as_object_mut)
+    {
+        hooks.shift_remove(event);
+        if hooks.is_empty()
+            && let Some(root) = doc.as_object_mut()
         {
-            root_obj.remove("hooks");
+            root.shift_remove("hooks");
         }
     }
+    Some(removed)
+}
 
-    let after = serde_json::to_string_pretty(&doc)
+/// The plan that writes a changed settings file back, with a backup first.
+fn rewrite_plan(found: &Located, summary: String, step: String) -> Result<ChangePlan, PlanError> {
+    let after = serde_json::to_string_pretty(&found.doc)
         .map_err(|e| PlanError::Blocked(format!("Could not serialise settings JSON: {e}")))?;
-    let path_str = path_string(&file);
-
+    let path_str = path_string(&found.file);
     Ok(ChangePlan {
-        summary: format!("Remove hook {}", hook.name),
+        summary,
         steps: vec![
             format!("Keep a backup of {path_str} in agentropy's trash for {TRASH_DAYS} days."),
-            format!("Remove hook '{}' from {path_str}.", hook.name),
+            step,
         ],
         ops: vec![
             FileOp::Backup {
@@ -385,7 +494,7 @@ pub(super) fn plan_delete(hook: &Entity) -> Result<ChangePlan, PlanError> {
             },
             FileOp::Write {
                 path: path_str,
-                before_hash: Some(before_hash),
+                before_hash: Some(found.before_hash.clone()),
                 after: format!("{after}\n"),
             },
         ],
@@ -394,4 +503,391 @@ pub(super) fn plan_delete(hook: &Entity) -> Result<ChangePlan, PlanError> {
         reversible: true,
         confirm_word: None,
     })
+}
+
+/// What the hook runs, for a plan step: the reader must be able to tell which
+/// hook is meant when several share an event.
+fn what_it_runs(hook: &Entity) -> String {
+    match hook.description.as_deref().filter(|text| !text.is_empty()) {
+        Some(action) => format!(" It runs: {action}"),
+        None => String::new(),
+    }
+}
+
+pub(super) fn plan_delete(hook: &Entity) -> Result<ChangePlan, PlanError> {
+    refuse_foreign(hook, "removed")?;
+    let mut found = locate(hook)?;
+    let event = found.event.clone();
+    remove_handler(&mut found.doc, &event, found.group, found.handler)
+        .ok_or_else(|| PlanError::NothingToDo(GONE.to_string()))?;
+    let path_str = path_string(&found.file);
+    rewrite_plan(
+        &found,
+        format!("Remove hook {}", hook.name),
+        format!(
+            "Remove hook '{}' from {path_str}.{}",
+            hook.name,
+            what_it_runs(hook)
+        ),
+    )
+}
+
+/// The handler types the form can fill in.
+fn handler_type_of(handler: &Value) -> Option<HookHandlerType> {
+    match handler
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("command")
+    {
+        "command" => Some(HookHandlerType::Command),
+        "http" => Some(HookHandlerType::Http),
+        "prompt" => Some(HookHandlerType::Prompt),
+        "agent" => Some(HookHandlerType::Agent),
+        _ => None,
+    }
+}
+
+/// The field of a handler that holds what it runs.
+fn action_key(kind: HookHandlerType) -> &'static str {
+    match kind {
+        HookHandlerType::Command => "command",
+        HookHandlerType::Http => "url",
+        HookHandlerType::Prompt | HookHandlerType::Agent => "prompt",
+    }
+}
+
+/// What the edit form starts from. The command or prompt is returned whole
+/// (the lists keep only its beginning). An address has the parts that can be
+/// secret replaced by the mask; sent back unchanged, [`plan_update`] keeps
+/// what is on disk.
+pub fn get_hook_edit_draft(hook: &Entity) -> Result<HookInput, ReadError> {
+    if hook.kind != Kind::Hook {
+        return Err(ReadError::Unsupported("Item is not a hook.".to_string()));
+    }
+    let unsupported = |error: PlanError| ReadError::Unsupported(error.to_string());
+    refuse_foreign(hook, "changed").map_err(unsupported)?;
+    let found = locate(hook).map_err(unsupported)?;
+    let handler = found.handler_value();
+    let Some(handler_type) = handler_type_of(handler) else {
+        return Err(ReadError::Unsupported(format!(
+            "This hook uses the handler type '{}', which cannot be edited here yet. Edit it in its settings file.",
+            handler.get("type").and_then(Value::as_str).unwrap_or("?")
+        )));
+    };
+    let action = handler
+        .get(action_key(handler_type))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let action = if handler_type == HookHandlerType::Http {
+        mask_url(action)
+    } else {
+        action.to_string()
+    };
+    Ok(HookInput {
+        scope: hook.scope,
+        project: hook.project.clone(),
+        event: found.event.clone(),
+        matcher: found.matcher().to_string(),
+        handler_type,
+        action,
+        timeout: handler
+            .get("timeout")
+            .and_then(Value::as_u64)
+            .and_then(|seconds| u32::try_from(seconds).ok()),
+    })
+}
+
+/// The handler as the form describes it, keeping every field of the existing
+/// handler that the form does not show (`async`, `statusMessage`, `if`, ...).
+fn rebuild_handler(before: &Value, input: &HookInput) -> Result<Value, PlanError> {
+    let mut input = input.clone();
+    if input.handler_type == HookHandlerType::Http {
+        let on_disk = before.get("url").and_then(Value::as_str);
+        input.action = unmask_url(input.action.trim(), on_disk).ok_or_else(|| {
+            PlanError::Blocked(
+                "The address still holds a hidden value with nothing behind it on disk. Type the real value in its place."
+                    .to_string(),
+            )
+        })?;
+    }
+    let fresh = build_handler_json(&input)?;
+    let same_type = handler_type_of(before) == Some(input.handler_type);
+    let mut handler = match before.as_object() {
+        Some(fields) if same_type => fields.clone(),
+        _ => Map::new(),
+    };
+    for key in ["command", "url", "prompt", "timeout"] {
+        if fresh.get(key).is_none() {
+            handler.shift_remove(key);
+        }
+    }
+    if let Value::Object(fields) = fresh {
+        for (key, value) in fields {
+            handler.insert(key, value);
+        }
+    }
+    Ok(Value::Object(handler))
+}
+
+/// Change a hook where it is: what it runs, its timeout, its matcher or its
+/// event. It stays in its settings file; Copy to… is what moves a hook.
+pub(super) fn plan_update(hook: &Entity, input: &HookInput) -> Result<ChangePlan, PlanError> {
+    refuse_foreign(hook, "changed")?;
+    if input.scope != hook.scope || input.project != hook.project {
+        return Err(PlanError::Blocked(
+            "An edit keeps a hook in its settings file. To put it in another place, use Copy to… and then remove this one."
+                .to_string(),
+        ));
+    }
+    let mut found = locate(hook)?;
+    let event = input.event.trim().to_string();
+    let matcher = input.matcher.trim().to_string();
+    // An event this version does not offer is kept as long as it is not changed.
+    if event != found.event && !HOOK_EVENTS.contains(&event.as_str()) {
+        return Err(PlanError::Blocked(format!(
+            "Unsupported hook event '{event}'. Expected one of: {}.",
+            HOOK_EVENTS.join(", ")
+        )));
+    }
+    let before = found.handler_value().clone();
+    let handler = rebuild_handler(&before, input)?;
+    let moved = event != found.event || matcher != found.matcher();
+
+    if !moved && handler == before {
+        return Err(PlanError::NothingToDo("Nothing was changed.".to_string()));
+    }
+    if moved {
+        let old_event = found.event.clone();
+        remove_handler(&mut found.doc, &old_event, found.group, found.handler)
+            .ok_or_else(|| PlanError::NothingToDo(GONE.to_string()))?;
+        insert_handler(&mut found.doc, &event, &matcher, handler)?;
+    } else {
+        let pointer = hook.source.pointer.as_deref().unwrap_or_default();
+        let slot = found
+            .doc
+            .pointer_mut(pointer)
+            .ok_or_else(|| PlanError::NothingToDo(GONE.to_string()))?;
+        *slot = handler;
+    }
+
+    let label = if matcher.is_empty() {
+        event.clone()
+    } else {
+        format!("{event} [{matcher}]")
+    };
+    let path_str = path_string(&found.file);
+    let mut plan = rewrite_plan(
+        &found,
+        format!("Update hook {label}"),
+        format!(
+            "Change hook '{}' in {path_str}. It will run: {}",
+            hook.name,
+            truncate(input.action.trim(), 200)
+        ),
+    )?;
+    plan.warnings.push(
+        "Hooks execute shell commands or requests automatically; review the command carefully before applying."
+            .to_string(),
+    );
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Source;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "agentropy-hooks-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const SETTINGS: &str = r#"{
+  "model": "opus",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "echo checking", "timeout": 10, "async": true }
+        ]
+      }
+    ]
+  },
+  "env": { "B": "2", "A": "1" }
+}
+"#;
+
+    /// The hook as a scan of `SETTINGS` lists it.
+    fn listed(file: &Path) -> Entity {
+        let doc: Value = serde_json::from_str(SETTINGS).unwrap();
+        let handler = &doc["hooks"]["PreToolUse"][0]["hooks"][0];
+        let (kind, action) = handler_summary(handler);
+        Entity {
+            id: "hook:test".to_string(),
+            provider: "claude".to_string(),
+            kind: Kind::Hook,
+            name: "PreToolUse [Bash]".to_string(),
+            description: Some(action.clone()),
+            scope: Scope::User,
+            project: None,
+            source: Source {
+                path: path_string(file),
+                pointer: Some("/hooks/PreToolUse/0/hooks/0".to_string()),
+            },
+            status: crate::model::Status::Active,
+            consumers: Vec::new(),
+            size_bytes: 0,
+            modified_ms: None,
+            sensitive: false,
+            attrs: json!({ "event": "PreToolUse", "matcher": "Bash", "type": kind, "action": action, "timeout": 10 }),
+        }
+    }
+
+    fn written(plan: &ChangePlan) -> Value {
+        let after = plan
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                FileOp::Write { after, .. } => Some(after.as_str()),
+                _ => None,
+            })
+            .expect("the plan writes the settings file");
+        serde_json::from_str(after).unwrap()
+    }
+
+    fn input(event: &str, matcher: &str, action: &str, timeout: Option<u32>) -> HookInput {
+        HookInput {
+            scope: Scope::User,
+            project: None,
+            event: event.to_string(),
+            matcher: matcher.to_string(),
+            handler_type: HookHandlerType::Command,
+            action: action.to_string(),
+            timeout,
+        }
+    }
+
+    #[test]
+    fn a_delete_refuses_when_another_hook_took_the_place() {
+        let dir = scratch("stale");
+        let file = dir.join("settings.json");
+        std::fs::write(&file, SETTINGS).unwrap();
+        let hook = listed(&file);
+
+        // Untouched file: the hook is removed, and the plan says what it runs.
+        let plan = plan_delete(&hook).unwrap();
+        assert!(written(&plan).get("hooks").is_none());
+        assert!(plan.steps[1].contains("echo checking"), "{:?}", plan.steps);
+
+        // Someone puts another hook in front of it, behind agentropy's back.
+        let mut doc: Value = serde_json::from_str(SETTINGS).unwrap();
+        doc["hooks"]["PreToolUse"][0]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({ "type": "command", "command": "echo inserted" }));
+        std::fs::write(&file, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        match plan_delete(&hook) {
+            Err(PlanError::Blocked(reason)) => assert!(reason.contains("Rescan"), "{reason}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        // And the edit form is refused the same way.
+        assert!(get_hook_edit_draft(&hook).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_edit_changes_the_hook_in_place_and_keeps_what_the_form_does_not_show() {
+        let dir = scratch("edit");
+        let file = dir.join("settings.json");
+        std::fs::write(&file, SETTINGS).unwrap();
+        let hook = listed(&file);
+
+        let draft = get_hook_edit_draft(&hook).unwrap();
+        assert_eq!(draft.action, "echo checking");
+        assert_eq!(draft.timeout, Some(10));
+        assert_eq!(draft.matcher, "Bash");
+
+        // Nothing changed: nothing to do.
+        assert!(matches!(
+            plan_update(&hook, &draft),
+            Err(PlanError::NothingToDo(_))
+        ));
+
+        // A new command and no timeout, same event and matcher.
+        let plan = plan_update(&hook, &input("PreToolUse", "Bash", "echo changed", None)).unwrap();
+        let doc = written(&plan);
+        let handler = &doc["hooks"]["PreToolUse"][0]["hooks"][0];
+        assert_eq!(handler["command"], "echo changed");
+        assert_eq!(
+            handler["async"], true,
+            "a field the form does not show stays"
+        );
+        assert!(handler.get("timeout").is_none());
+        // The rest of the file keeps its content and its order.
+        let keys: Vec<&String> = doc.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["model", "hooks", "env"]);
+        let env: Vec<&String> = doc["env"].as_object().unwrap().keys().collect();
+        assert_eq!(env, ["B", "A"]);
+
+        // Another event: the hook moves, and the group it leaves empty goes.
+        let plan = plan_update(&hook, &input("Stop", "", "echo changed", Some(5))).unwrap();
+        let doc = written(&plan);
+        assert!(doc["hooks"].get("PreToolUse").is_none());
+        assert_eq!(
+            doc["hooks"]["Stop"][0]["hooks"][0]["command"],
+            "echo changed"
+        );
+        assert_eq!(doc["hooks"]["Stop"][0]["hooks"][0]["timeout"], 5);
+
+        // Another place is refused: that is what Copy to… is for.
+        let mut elsewhere = input("PreToolUse", "Bash", "echo changed", None);
+        elsewhere.scope = Scope::Project;
+        elsewhere.project = Some("p".to_string());
+        assert!(matches!(
+            plan_update(&hook, &elsewhere),
+            Err(PlanError::Blocked(_))
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hidden_address_is_kept_as_it_is_on_disk() {
+        let dir = scratch("http");
+        let file = dir.join("settings.json");
+        let settings = json!({ "hooks": { "Stop": [ { "hooks": [
+            { "type": "http", "url": "https://me:pw@hooks.example.invalid/done?key=abc" }
+        ] } ] } });
+        std::fs::write(&file, serde_json::to_string_pretty(&settings).unwrap()).unwrap();
+        let (kind, action) = handler_summary(&settings["hooks"]["Stop"][0]["hooks"][0]);
+        let mut hook = listed(&file);
+        hook.name = "Stop".to_string();
+        hook.source.pointer = Some("/hooks/Stop/0/hooks/0".to_string());
+        hook.attrs = json!({ "event": "Stop", "matcher": "", "type": kind, "action": action });
+
+        let mut draft = get_hook_edit_draft(&hook).unwrap();
+        assert!(
+            !draft.action.contains("pw") && !draft.action.contains("abc"),
+            "{}",
+            draft.action
+        );
+
+        // Only the timeout is changed: the address goes back exactly as it was.
+        draft.timeout = Some(30);
+        let doc = written(&plan_update(&hook, &draft).unwrap());
+        let handler = &doc["hooks"]["Stop"][0]["hooks"][0];
+        assert_eq!(
+            handler["url"],
+            "https://me:pw@hooks.example.invalid/done?key=abc"
+        );
+        assert_eq!(handler["timeout"], 30);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

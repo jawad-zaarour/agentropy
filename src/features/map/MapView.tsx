@@ -1,21 +1,34 @@
-import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
-import { ActionButton } from "../../components/ui/Dialog";
-import { Panel } from "../../components/ui/Panel";
-import { StatusTag } from "../../components/ui/Tag";
-import type { Entity, Inventory, Kind, Scope } from "../../lib/api";
-import { KIND_LABEL, SCOPE_LABEL } from "../../lib/format";
+import { ArrowUpRight, Boxes, ChevronRight, FoldVertical, FolderGit2, Globe, List, Minus, Monitor, Plus, Search } from "lucide-react";
+import { type KeyboardEvent, memo, type PointerEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listOf } from "../../app/routes";
+import { useWorkbench, type Workbench } from "../../app/workbench";
+import { IconTile, KindTile, SCOPE_TONE, StatusBadge } from "../../components/ui/Badge";
+import { Button, IconButton } from "../../components/ui/Button";
+import { Card, Eyebrow } from "../../components/ui/Card";
+import { type MenuController, type MenuItem, useMenu } from "../../components/ui/ContextMenu";
+import { Segmented, type SegmentOption } from "../../components/ui/Segmented";
+import type { Inventory, Scope } from "../../lib/api";
+import { formatCount, KIND_LABEL, plural, SCOPE_LABEL } from "../../lib/format";
+import { KIND_META } from "../../lib/kinds";
+import { USAGE_KINDS, type Usage } from "../../lib/usage";
 import { DetailPane } from "../inventory/DetailPane";
+import { addActions, entityActions } from "../inventory/entityActions";
 import { layoutTree, NODE_HEIGHT, type Placed, stepVertical } from "./layout";
 import {
   buildIndex,
   childrenOf,
   findJumpTarget,
   initialExpanded,
+  locateEntity,
   type MapIndex,
   type MapNode,
+  nearestShowing,
   nextLimit,
+  passesLens,
   pathTo,
   rootNode,
+  type UsageLens,
+  usageTally,
   visibleTree,
 } from "./model";
 
@@ -24,31 +37,25 @@ interface MapViewProps {
   /** The item the map is centred on, or null for the whole machine. */
   focusId: string | null;
   onFocus: (entityId: string | null) => void;
-  /** Open the list screen of an item's kind with the item selected. */
-  onShowInList: (entity: Entity) => void;
-  onOpenList: (kind: Kind) => void;
-  onCopyEntity?: (entity: Entity) => void;
-  onSaveMarkdown?: (entity: Entity, newText: string, expectedHash: string) => Promise<void>;
-  reloadToken?: number;
+  usage: Map<string, Usage>;
+  reloadToken: number;
+  /** An item to bring into view: one that was just created, or one sent here from a list. */
+  revealId: string | null;
+  onRevealed: () => void;
 }
 
-// Scope colours follow the legend in docs/design.md: user = primary,
-// project = cyan, plugin = accent. The scope is always written out as well.
-const SCOPE_TEXT: Record<Scope, string> = {
-  managed: "text-dim",
-  user: "text-fg",
-  project: "text-cyan",
-  "project-local": "text-cyan",
-  plugin: "text-accent",
-  builtin: "text-dim",
-};
-const SCOPE_EDGE: Record<Scope, string> = {
-  managed: "border-line",
-  user: "border-fg",
-  project: "border-cyan",
-  "project-local": "border-cyan",
-  plugin: "border-accent",
-  builtin: "border-line",
+const ZOOMS = [50, 67, 80, 100, 125] as const;
+
+// Scope colours match the badges used in lists: Global is neutral, a project
+// is blue, Local is teal, a plugin is violet. The scope is always written out
+// as well.
+const SCOPE_VAR: Record<Scope, string> = {
+  managed: "var(--fg-dim)",
+  user: "var(--fg)",
+  project: "var(--accent)",
+  "project-local": "var(--teal)",
+  plugin: "var(--violet)",
+  builtin: "var(--fg-dim)",
 };
 
 /** What the map looked like the last time each root was shown, so coming back does not start over. */
@@ -58,28 +65,60 @@ interface Remembered {
   selectedId: string;
 }
 const remembered = new Map<string, Remembered>();
+/** The lens is a way of looking at the map, not at one root: it stays when the map is centred elsewhere. */
+let rememberedLens: UsageLens = "all";
+
+const LENS_KINDS = "skills, subagents, MCP servers and plugins";
+
+const LENS_OPTIONS: SegmentOption<UsageLens>[] = [
+  { value: "all", label: "All", title: "Draw every item" },
+  { value: "used", label: "Used", title: `Only the ${LENS_KINDS} that a session transcript shows being used` },
+  {
+    value: "unrecorded",
+    label: "No recorded use",
+    title: `Only the ${LENS_KINDS} that no transcript shows being used. Older transcripts carry no marks, so this is not the same as never used.`,
+  },
+];
 
 /** The shape of a node says what it is: an item, a link to one, or something that is not on this machine. */
 function frameOf(node: MapNode): string {
-  const edge = node.scope ? SCOPE_EDGE[node.scope] : "border-line";
   switch (node.type) {
     case "root":
-      return `border-[3px] border-double ${edge}`;
+      return "border-2 border-fg bg-surface shadow-card";
     case "section":
-      return `border border-l-4 ${edge}`;
+      return "border border-line bg-surface shadow-card";
     case "group":
-      return "border-b border-line";
+      return "border border-transparent bg-raised";
     case "entity":
-      return `border ${edge}`;
+      return "border border-line bg-surface shadow-card";
     case "ref":
-      return `border border-dashed ${edge}`;
+      return "border border-dashed border-line-strong bg-surface";
     case "ghost":
-      return "border border-dotted border-line";
+      return "border border-dotted border-line-strong bg-bg";
     case "more":
-      return "border border-line";
+      return "border border-dashed border-accent/60 bg-accent-soft/50";
     case "note":
-      return "";
+      return "border border-transparent";
   }
+}
+
+/** The menu for a node: what can be done with its item, then what can be added there. */
+function nodeMenu(node: MapNode, index: MapIndex, bench: Workbench, focusId: string | null, onFocus: (id: string) => void): MenuItem[] {
+  const entity = node.entityId === null ? undefined : index.byId.get(node.entityId);
+  const items: MenuItem[] = entity
+    ? entityActions(entity, bench, { place: "map", onFocusMap: entity.id === focusId ? undefined : () => onFocus(entity.id) })
+    : [];
+  if (node.addTarget) {
+    const adds = addActions(node.addTarget, bench, node.addKind ?? undefined);
+    if (items.length === 0) {
+      return adds;
+    }
+    // Keep removal last: additions go before it.
+    const removeAt = items.findIndex((item) => item.tone === "danger");
+    const at = removeAt === -1 ? items.length : removeAt;
+    return [...items.slice(0, at), ...adds.map((item, i) => (i === 0 ? { ...item, separated: true } : { ...item, separated: false })), ...items.slice(at)];
+  }
+  return items;
 }
 
 interface NodeBoxProps {
@@ -87,52 +126,40 @@ interface NodeBoxProps {
   index: MapIndex;
   selected: boolean;
   register: (id: string, element: HTMLDivElement | null) => void;
-  onPick: (spot: Placed) => void;
-  onToggle: (spot: Placed) => void;
+  onPick: (id: string) => void;
+  onToggle: (id: string) => void;
+  onAdd: (id: string, anchor: HTMLElement) => void;
+  onMenu: (id: string, x: number, y: number) => void;
 }
 
-function NodeBox({ spot, index, selected, register, onPick, onToggle }: NodeBoxProps) {
+/** One box on the map. Memoised: moving the selection redraws two boxes, not all of them. */
+const NodeBox = memo(function NodeBox({ spot, index, selected, register, onPick, onToggle, onAdd, onMenu }: NodeBoxProps) {
   const { node, expanded } = spot.item;
   const entity = node.entityId === null ? undefined : index.byId.get(node.entityId);
-  const tone = node.scope ? SCOPE_TEXT[node.scope] : "text-dim";
   // Projects, sessions and plugins have only one possible scope; the tag says it already.
   const scopeWord =
-    entity && entity.kind !== "project" && entity.kind !== "session" && entity.kind !== "plugin"
-      ? SCOPE_LABEL[entity.scope]
-      : null;
+    entity && entity.kind !== "project" && entity.kind !== "session" && entity.kind !== "plugin" ? SCOPE_LABEL[entity.scope] : null;
+  const compact = node.type === "group" || node.type === "more" || node.type === "note";
+  const scopeVar = node.scope ? SCOPE_VAR[node.scope] : "var(--line-strong)";
 
-  let body: React.ReactNode;
-  if (node.type === "group" || node.type === "more") {
-    body = (
-      <div className="flex min-w-0 flex-1 items-center gap-2 px-2">
-        <span className={`truncate text-xs font-semibold tracking-wide ${node.type === "more" ? "text-accent" : ""}`}>
-          {node.type === "more" ? `[${node.label}]` : node.label}
-        </span>
-        {node.note && <span className="ml-auto shrink-0 text-xs text-dim">{node.note}</span>}
-      </div>
-    );
-  } else if (node.type === "note") {
-    body = <div className="min-w-0 flex-1 px-2 font-sans text-xs leading-4 text-dim">{node.label}</div>;
-  } else {
-    body = (
-      // The name comes first for screen readers and is drawn second.
-      <div className="flex min-w-0 flex-1 flex-col-reverse justify-center px-2">
-        <div className={`truncate text-[13px] leading-5 font-semibold ${node.type === "ghost" ? "text-dim" : ""}`}>{node.label}</div>
-        <div className="flex items-baseline gap-x-1.5 overflow-hidden text-xs leading-4 whitespace-nowrap">
-          {node.type === "ref" && (
-            <span className={tone}>
-              <span aria-hidden="true">→</span>
-              <span className="sr-only">link to</span>
-            </span>
-          )}
-          {node.tag && <span className={tone}>[{node.tag}]</span>}
-          {scopeWord && <span className={tone}>{scopeWord}</span>}
-          {entity && entity.status !== "active" && <StatusTag status={entity.status} />}
-          {node.note && <span className="ml-auto truncate pl-1 text-dim">{node.note}</span>}
-        </div>
-      </div>
-    );
+  let icon: React.ReactNode = null;
+  if (node.type === "root" && entity === undefined) {
+    icon = <IconTile icon={Monitor} size="sm" />;
+  } else if (node.type === "ref") {
+    icon = <IconTile icon={ArrowUpRight} size="sm" tone={node.scope ? SCOPE_TONE[node.scope] : "neutral"} />;
+  } else if (node.kind && !compact) {
+    icon = <KindTile kind={node.kind} scope={node.type === "ghost" ? undefined : (node.scope ?? undefined)} size="sm" />;
+  } else if (node.kind && node.type === "group") {
+    const Icon = KIND_META[node.kind].icon;
+    icon = <Icon size={13} aria-hidden="true" className="shrink-0 text-dim" />;
+  } else if (node.type === "section") {
+    // Global and "not placed" are places, not kinds of item.
+    icon = <IconTile icon={node.scope === "user" ? Globe : Boxes} size="sm" />;
+  } else if (node.type === "group") {
+    icon = <Globe size={13} aria-hidden="true" className="shrink-0 text-dim" />;
   }
+
+  const meta = [node.type === "ref" ? "Link" : null, node.tag, scopeWord].filter(Boolean).join(" · ");
 
   return (
     <div
@@ -148,60 +175,131 @@ function NodeBox({ spot, index, selected, register, onPick, onToggle }: NodeBoxP
       aria-selected={selected}
       tabIndex={selected ? 0 : -1}
       title={entity && entity.kind === "project" ? entity.source.path : node.label}
-      onClick={() => onPick(spot)}
-      className={`absolute flex scroll-m-6 cursor-pointer items-stretch bg-bg ${frameOf(node)} ${
-        selected ? "bg-raised shadow-[inset_0_0_0_1px_var(--fg)]" : "hover:bg-raised"
-      }`}
-      style={{ left: spot.x, top: spot.y, width: spot.width, height: NODE_HEIGHT }}
+      onClick={() => onPick(node.id)}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        onMenu(node.id, event.clientX, event.clientY);
+      }}
+      data-node={node.type}
+      className={`absolute flex scroll-m-8 cursor-pointer items-center gap-2 rounded-lg pr-1 pl-2 transition-[background-color,border-color] duration-150 ${frameOf(
+        node,
+      )} ${selected ? "bg-accent-soft outline-2 outline-offset-1 outline-accent" : "hover:border-line-strong"}`}
+      style={{
+        left: spot.x,
+        top: spot.y,
+        width: spot.width,
+        height: NODE_HEIGHT,
+        // A branch carries the colour of its scope on its left edge.
+        boxShadow: node.type === "section" ? `inset 3px 0 0 ${scopeVar}` : undefined,
+      }}
     >
-      {/* Marks the selected node without relying on colour. */}
-      <span aria-hidden="true" className="flex w-3 shrink-0 items-center justify-end text-accent">
-        {selected ? ">" : ""}
-      </span>
-      {body}
+      {icon}
+      {compact ? (
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span
+            className={`truncate text-xs ${
+              node.type === "more" ? "font-medium text-accent" : node.type === "note" ? "text-dim" : "font-semibold"
+            }`}
+          >
+            {node.label}
+          </span>
+          {node.note && <span className="shrink-0 rounded-[5px] bg-fg/[0.07] px-1.5 text-[11px] leading-[18px] text-dim">{node.note}</span>}
+        </div>
+      ) : (
+        // The name comes first for screen readers and is drawn first.
+        <div className="min-w-0 flex-1 leading-tight">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className={`truncate text-[13px] ${node.type === "ghost" ? "text-dim" : "font-semibold"}`}>{node.label}</span>
+            {entity && <StatusBadge status={entity.status} />}
+          </div>
+          <div className="flex min-w-0 items-baseline gap-x-1.5 text-[11px] whitespace-nowrap text-dim">
+            {meta && <span className="shrink-0">{meta}</span>}
+            {(node.note || node.usage) && (
+              <span className="ml-auto truncate pl-1">
+                {node.note}
+                {node.note && node.usage && " · "}
+                {node.usage && (
+                  // Written out, as in the lists: the number of sessions whose transcripts show a use.
+                  <span
+                    data-usage=""
+                    title={`Used in ${plural(node.usage.sessions, "session")}, ${formatCount(node.usage.uses)} ${
+                      node.usage.uses === 1 ? "time" : "times"
+                    } in all. Read from session transcripts.`}
+                  >
+                    <span className="sr-only">used in </span>
+                    {plural(node.usage.sessions, "session")}
+                  </span>
+                )}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+      {node.addTarget && (
+        // For the mouse. With the keyboard: press A on the node, or use the side panel.
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-hidden="true"
+          title="Add here"
+          onClick={(event) => {
+            event.stopPropagation();
+            onAdd(node.id, event.currentTarget);
+          }}
+          className="grid h-6 w-6 shrink-0 place-items-center rounded-md text-dim hover:bg-primary hover:text-on-primary"
+        >
+          <Plus size={14} />
+        </button>
+      )}
       {node.expandable && (
         // Mouse handle only. With the keyboard: arrow keys or Enter.
         <span
           aria-hidden="true"
           onClick={(event) => {
             event.stopPropagation();
-            onToggle(spot);
+            onToggle(node.id);
           }}
-          className="flex w-7 shrink-0 items-center justify-center border-l border-line text-dim hover:bg-fg hover:text-bg"
+          className="grid h-6 w-6 shrink-0 place-items-center rounded-md text-dim hover:bg-fg/10 hover:text-fg"
         >
-          {expanded ? "−" : "+"}
+          <ChevronRight size={14} className={`transition-transform duration-150 ${expanded ? "rotate-90" : ""}`} />
         </span>
       )}
     </div>
   );
-}
+});
 
 function Legend() {
-  const sample = "inline-block border px-1";
+  const swatch = "inline-block h-2 w-2 rounded-[3px]";
+  const sample = "inline-flex h-5 items-center rounded-md px-1.5";
   return (
-    <ul aria-label="Legend" className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-dim">
+    <ul aria-label="Legend" className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-dim">
+      <li className="flex items-center gap-1.5">
+        <span aria-hidden="true" className={swatch} style={{ background: SCOPE_VAR.user }} />
+        Global
+      </li>
+      <li className="flex items-center gap-1.5">
+        <span aria-hidden="true" className={swatch} style={{ background: SCOPE_VAR.project }} />
+        Project
+      </li>
+      <li className="flex items-center gap-1.5">
+        <span aria-hidden="true" className={swatch} style={{ background: SCOPE_VAR["project-local"] }} />
+        Local
+      </li>
+      <li className="flex items-center gap-1.5">
+        <span aria-hidden="true" className={swatch} style={{ background: SCOPE_VAR.plugin }} />
+        Plugin
+      </li>
       <li>
-        SCOPE:{" "}
-        <span className="text-fg">
-          <span aria-hidden="true">■ </span>GLOBAL (ALL PROJECTS)
-        </span>{" "}
-        <span className="text-cyan">
-          <span aria-hidden="true">■ </span>PROJECT-ONLY
-        </span>{" "}
-        <span className="text-accent">
-          <span aria-hidden="true">■ </span>PLUGIN
+        <span className={`${sample} border border-line bg-surface text-fg`}>Lives here</span>
+      </li>
+      <li>
+        <span className={`${sample} gap-1 border border-dashed border-line-strong text-fg`}>
+          <ArrowUpRight size={11} aria-hidden="true" />
+          Link
         </span>
       </li>
       <li>
-        <span className={`${sample} border-fg text-fg`}>OWNED HERE</span>
-      </li>
-      <li>
-        <span className={`${sample} border-dashed border-fg text-fg`}>
-          <span aria-hidden="true">→ </span>SHARED / USED LINK
-        </span>
-      </li>
-      <li>
-        <span className={`${sample} border-dotted border-line`}>EXTERNAL / BUILT-IN</span>
+        <span className={`${sample} border border-dotted border-line-strong`}>Not on this machine</span>
       </li>
     </ul>
   );
@@ -209,38 +307,69 @@ function Legend() {
 
 interface AboutProps {
   spot: Placed;
-  onOpenList: (kind: Kind) => void;
-  onToggle: (spot: Placed) => void;
+  menu: MenuController;
+  onToggle: (id: string) => void;
   className: string;
 }
 
 /** The side panel for a node that is not an item: a branch, a group, a remark. */
-function About({ spot, onOpenList, onToggle, className }: AboutProps) {
+function About({ spot, menu, onToggle, className }: AboutProps) {
+  const bench = useWorkbench();
   const { node, expanded } = spot.item;
+  const { addTarget } = node;
   return (
-    <Panel title="About" className={className} scrollFocus>
-      <div className="border-b border-line p-3">
-        <h3 className="text-base font-semibold break-words">{node.label}</h3>
-        {node.note && <p className="mt-1 text-xs text-dim">{node.type === "group" ? `${node.note} IN THIS GROUP` : node.note}</p>}
-        {node.help && <p className="mt-2 font-sans text-sm">{node.help}</p>}
-        <div className="mt-3 flex flex-wrap items-center gap-3">
-          {node.expandable && <ActionButton onClick={() => onToggle(spot)}>{expanded ? "CLOSE THIS BRANCH" : "OPEN THIS BRANCH"}</ActionButton>}
-          {node.type === "more" && <ActionButton onClick={() => onToggle(spot)}>SHOW MORE</ActionButton>}
+    <Card label={`About ${node.label}`} className={className} scrollFocus>
+      <div className="border-b border-line p-4">
+        <h2 className="text-[15px] font-semibold break-words">{node.label}</h2>
+        {node.note && <p className="mt-0.5 text-xs text-dim">{node.type === "group" ? `${node.note} in this group` : node.note}</p>}
+        {node.help && <p className="mt-2.5 text-[13px] text-dim">{node.help}</p>}
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          {addTarget && (
+            <Button
+              size="sm"
+              variant="primary"
+              icon={Plus}
+              aria-haspopup="menu"
+              onClick={(event) => menu.openBelow(event.currentTarget, `Add to ${node.label}`, addActions(addTarget, bench, node.addKind ?? undefined))}
+            >
+              Add here
+            </Button>
+          )}
+          {node.expandable && (
+            <Button size="sm" onClick={() => onToggle(node.id)}>
+              {expanded ? "Close this branch" : "Open this branch"}
+            </Button>
+          )}
+          {node.type === "more" && (
+            <Button size="sm" onClick={() => onToggle(node.id)}>
+              Show more
+            </Button>
+          )}
           {node.listKind && (
-            <ActionButton onClick={() => onOpenList(node.listKind as Kind)}>OPEN THE {KIND_LABEL[node.listKind]} LIST</ActionButton>
+            <Button size="sm" icon={List} onClick={() => bench.navigate(listOf(node.listKind!))}>
+              Open the {KIND_LABEL[node.listKind].toLowerCase()} list
+            </Button>
           )}
         </div>
       </div>
-      <div className="p-3 font-sans text-sm text-dim">
-        <h4 className="mb-2 font-mono text-xs tracking-widest">HOW TO READ THE MAP</h4>
-        <ul className="list-disc space-y-1 pl-5">
-          <li>It reads left to right: this machine, then projects, then what each project holds.</li>
+      <div className="p-4 text-[13px] text-dim">
+        <Eyebrow className="mb-2">Reading the map</Eyebrow>
+        <ul className="list-disc space-y-1.5 pl-5">
+          <li>It reads left to right: this machine, its projects, then what each project holds.</li>
           <li>Open a session to see the skills, MCP servers and subagents it used.</li>
           <li>A dashed box is a link. Open it to follow the link the other way, for example to every session that used a skill.</li>
-          <li>Select an item and choose FOCUS MAP HERE to put it at the centre.</li>
+          <li>
+            A skill, subagent, MCP server or plugin says how many sessions used it, when their transcripts record it. Above the map you can keep
+            only those, or only the ones with no recorded use.
+          </li>
+          <li>
+            Use <Plus size={12} aria-hidden="true" className="inline align-[-2px]" />
+            <span className="sr-only">the plus button</span> on Global, a project or one of its groups to add something right there.
+          </li>
+          <li>Right-click any box for everything you can do with it.</li>
         </ul>
       </div>
-    </Panel>
+    </Card>
   );
 }
 
@@ -249,24 +378,19 @@ interface TreeProps extends MapViewProps {
   root: MapNode;
 }
 
-function MapTree({
-  index,
-  root,
-  focusId,
-  onFocus,
-  onShowInList,
-  onOpenList,
-  onCopyEntity,
-  onSaveMarkdown,
-  reloadToken,
-}: TreeProps) {
+function MapTree({ index, root, focusId, onFocus, usage, reloadToken, revealId, onRevealed }: TreeProps) {
+  const bench = useWorkbench();
+  const menu = useMenu();
   const start = remembered.get(root.id);
   const [expanded, setExpanded] = useState<Set<string>>(() => start?.expanded ?? initialExpanded(root));
   const [limits, setLimits] = useState<Map<string, number>>(() => start?.limits ?? new Map());
   const [selectedId, setSelectedId] = useState<string>(() => start?.selectedId ?? root.id);
   const [jumpQuery, setJumpQuery] = useState("");
-  const [zoom, setZoom] = useState<75 | 100>(100);
+  const [jumpMissed, setJumpMissed] = useState(false);
+  const [zoom, setZoom] = useState<number>(100);
+  const [lens, setLens] = useState<UsageLens>(() => rememberedLens);
   const screenRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const treeRef = useRef<HTMLDivElement>(null);
   const elements = useRef(new Map<string, HTMLDivElement>());
   /** True while the keyboard focus is somewhere on this screen (or was, until its element went away). */
@@ -274,10 +398,12 @@ function MapTree({
   /** A node that was just opened: its children are scrolled into view once they exist. */
   const reveal = useRef<string | null>(null);
 
-  const visible = useMemo(() => visibleTree(index, root, expanded, limits), [index, root, expanded, limits]);
+  const visible = useMemo(() => visibleTree(index, root, expanded, limits, lens), [index, root, expanded, limits, lens]);
   const layout = useMemo(() => layoutTree(visible), [visible]);
-  // A rescan or a closed branch can take the selected node away; fall back to the root.
-  const current = layout.byId.get(selectedId) ?? layout.placed[0];
+  const tally = useMemo(() => usageTally(index, lens), [index, lens]);
+  // A rescan, a closed branch or the lens can take the selected node away;
+  // fall back to the closest node above it that is still drawn.
+  const current = layout.byId.get(selectedId) ?? layout.byId.get(nearestShowing(visible, selectedId) ?? root.id) ?? layout.placed[0];
   const currentId = current.item.node.id;
   const path = useMemo(() => pathTo(visible, currentId), [visible, currentId]);
   const onPath = useMemo(() => new Set(path.map((item) => item.node.id)), [path]);
@@ -285,6 +411,10 @@ function MapTree({
   useEffect(() => {
     remembered.set(root.id, { expanded, limits, selectedId: currentId });
   }, [root.id, expanded, limits, currentId]);
+
+  useEffect(() => {
+    rememberedLens = lens;
+  }, [lens]);
 
   // Arriving from another screen's button leaves the keyboard focus nowhere; put it on the map.
   useEffect(() => {
@@ -307,7 +437,7 @@ function MapTree({
     element.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [currentId]);
 
-  // A node or button that held the focus can disappear (the last "+N MORE", a
+  // A node or button that held the focus can disappear (the last "+N more", a
   // side panel that changes). The focus then falls to nowhere; bring it back to
   // the selected node so the keyboard keeps working.
   useEffect(() => {
@@ -326,13 +456,58 @@ function MapTree({
     }
   }, [layout]);
 
-  function register(id: string, element: HTMLDivElement | null) {
+  /** Open the path to an item and select it. Returns false when it has no place on this map. */
+  const showEntity = useCallback(
+    (entityId: string): boolean => {
+      const found = locateEntity(index, root, entityId);
+      if (!found) {
+        return false;
+      }
+      const wanted = index.byId.get(entityId);
+      if (wanted && !passesLens(index, wanted, lens)) {
+        // The lens would leave the item out: draw everything again rather than point at nothing.
+        setLens("all");
+      }
+      setExpanded((before) => {
+        const next = new Set(before);
+        for (const id of found.expandIds) {
+          next.add(id);
+        }
+        return next;
+      });
+      const { groupId } = found;
+      if (groupId !== null) {
+        // The item may be past the first few of a long group: draw the whole group.
+        setLimits((before) => new Map(before).set(groupId, Number.MAX_SAFE_INTEGER));
+      }
+      setSelectedId(found.targetId);
+      return true;
+    },
+    [index, root, lens],
+  );
+
+  // An item was created, or sent here from a list: bring it into view once the scan knows it.
+  useEffect(() => {
+    if (revealId === null) {
+      return;
+    }
+    if (showEntity(revealId)) {
+      // A project is shown opened, so what it holds is in view straight away.
+      const target = locateEntity(index, root, revealId);
+      if (target && index.byId.get(revealId)?.kind === "project") {
+        setExpanded((before) => new Set(before).add(target.targetId));
+      }
+    }
+    onRevealed();
+  }, [revealId, showEntity, index, root, onRevealed]);
+
+  const register = useCallback((id: string, element: HTMLDivElement | null) => {
     if (element) {
       elements.current.set(id, element);
     } else {
       elements.current.delete(id);
     }
-  }
+  }, []);
 
   function open(id: string) {
     reveal.current = id;
@@ -360,7 +535,7 @@ function MapTree({
     const parentId = parent.item.node.id;
     const limit = nextLimit(limits.get(parentId));
     const before = parent.item.childIds.length - 1;
-    const after = childrenOf(index, parent.item.node, limit);
+    const after = childrenOf(index, parent.item.node, limit, lens);
     setLimits(new Map(limits).set(parentId, limit));
     setSelectedId((after[before] ?? after[after.length - 1]).id);
   }
@@ -390,11 +565,46 @@ function MapTree({
     }
   }
 
+  function openNodeMenu(spot: Placed, x: number, y: number) {
+    const { node } = spot.item;
+    setSelectedId(node.id);
+    menu.openAt(x, y, `Actions for ${node.label}`, nodeMenu(node, index, bench, focusId, onFocus));
+  }
+
+  function openAddMenu(spot: Placed, anchor: HTMLElement) {
+    const { node } = spot.item;
+    setSelectedId(node.id);
+    if (node.addTarget) {
+      menu.openBelow(anchor, `Add to ${node.label}`, addActions(node.addTarget, bench, node.addKind ?? undefined));
+    }
+  }
+
+  // The boxes are memoised, so they get handlers that never change and that
+  // look the node up when they are called.
+  const live = useRef({ layout, pick, toggle, openNodeMenu, openAddMenu });
+  useEffect(() => {
+    live.current = { layout, pick, toggle, openNodeMenu, openAddMenu };
+  });
+  const withSpot = useCallback((id: string, run: (spot: Placed) => void) => {
+    const spot = live.current.layout.byId.get(id);
+    if (spot) {
+      run(spot);
+    }
+  }, []);
+  const onPick = useCallback((id: string) => withSpot(id, (spot) => live.current.pick(spot)), [withSpot]);
+  const onToggle = useCallback((id: string) => withSpot(id, (spot) => live.current.toggle(spot)), [withSpot]);
+  const onAdd = useCallback((id: string, anchor: HTMLElement) => withSpot(id, (spot) => live.current.openAddMenu(spot, anchor)), [withSpot]);
+  const onMenu = useCallback((id: string, x: number, y: number) => withSpot(id, (spot) => live.current.openNodeMenu(spot, x, y)), [withSpot]);
+
+  const entity = current.item.node.entityId === null ? undefined : index.byId.get(current.item.node.entityId);
+  const project = entity?.project ? index.projectByKey.get(entity.project) : undefined;
+
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (event.altKey || event.ctrlKey || event.metaKey) {
       return;
     }
     const { node, expanded: isOpen, childIds, parentId } = current.item;
+    const element = elements.current.get(node.id);
     let next: string | null = null;
     switch (event.key) {
       case "ArrowRight":
@@ -433,6 +643,29 @@ function MapTree({
           onFocus(node.entityId);
         }
         break;
+      case "a":
+      case "A":
+        if (node.addTarget && element) {
+          openAddMenu(current, element);
+        }
+        break;
+      case "Delete":
+        if (entity && KIND_META[entity.kind].remove) {
+          bench.remove(entity);
+        }
+        break;
+      case "ContextMenu":
+        if (element) {
+          const box = element.getBoundingClientRect();
+          openNodeMenu(current, box.left + 24, box.bottom - 4);
+        }
+        break;
+      case "F10":
+        if (!event.shiftKey || !element) {
+          return;
+        }
+        openNodeMenu(current, element.getBoundingClientRect().left + 24, element.getBoundingClientRect().bottom - 4);
+        break;
       default:
         return;
     }
@@ -442,31 +675,17 @@ function MapTree({
     }
   }
 
-  const entity = current.item.node.entityId === null ? undefined : index.byId.get(current.item.node.entityId);
-  const project = entity?.project ? index.projectByKey.get(entity.project) : undefined;
-  const sideClass = "min-h-0 flex-[2] xl:max-w-[28rem]";
-  const canCopy =
-    entity !== undefined &&
-    (entity.kind === "skill" ||
-      entity.kind === "mcp-server" ||
-      entity.kind === "agent" ||
-      entity.kind === "memory");
-
   function handleJump(query: string) {
     setJumpQuery(query);
     if (!query.trim()) {
+      setJumpMissed(false);
       return;
     }
     const found = findJumpTarget(index, root, query);
+    setJumpMissed(found === null);
     if (found) {
-      setExpanded((prev) => {
-        const next = new Set(prev);
-        for (const id of found.expandIds) {
-          next.add(id);
-        }
-        return next;
-      });
-      setSelectedId(found.targetId);
+      const entityId = found.targetId.slice(found.targetId.lastIndexOf("/e:") + 3);
+      showEntity(entityId);
     }
   }
 
@@ -482,6 +701,38 @@ function MapTree({
     });
   }
 
+  function stepZoom(direction: 1 | -1) {
+    const at = ZOOMS.findIndex((value) => value === zoom);
+    const next = ZOOMS[Math.min(ZOOMS.length - 1, Math.max(0, (at === -1 ? 3 : at) + direction))];
+    setZoom(next);
+  }
+
+  // Drag the background to move around, as on any map.
+  const drag = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
+  function onPointerDown(event: PointerEvent<HTMLDivElement>) {
+    const scroller = scrollRef.current;
+    if (!scroller || event.button !== 0 || (event.target as HTMLElement).closest("[role=treeitem]")) {
+      return;
+    }
+    drag.current = { x: event.clientX, y: event.clientY, left: scroller.scrollLeft, top: scroller.scrollTop };
+    scroller.setPointerCapture(event.pointerId);
+  }
+  function onPointerMove(event: PointerEvent<HTMLDivElement>) {
+    const scroller = scrollRef.current;
+    if (!scroller || !drag.current) {
+      return;
+    }
+    scroller.scrollLeft = drag.current.left - (event.clientX - drag.current.x);
+    scroller.scrollTop = drag.current.top - (event.clientY - drag.current.y);
+  }
+  function onPointerUp() {
+    drag.current = null;
+  }
+
+  const sideClass = "min-h-0 flex-[2] lg:max-w-[30rem]";
+  const scale = zoom / 100;
+  const addTarget = current.item.node.addTarget;
+
   return (
     <div
       ref={screenRef}
@@ -493,19 +744,15 @@ function MapTree({
           engaged.current = false;
         }
       }}
-      className="flex min-h-0 flex-1 flex-col gap-3 p-3 xl:flex-row"
+      className="flex min-h-0 flex-1 flex-col gap-4 p-4 lg:flex-row"
     >
-      <Panel title="Map" className="min-h-0 flex-[5]">
-        <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-line px-3 py-1.5 text-xs">
-          <nav aria-label="Path to the selected node" className="min-w-0 flex-1">
-            <ol className="flex flex-wrap items-center gap-x-1 text-sm">
+      <Card label="Map" className="min-h-0 flex-[5]">
+        <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-4 py-2.5">
+          <nav aria-label="Path to the selected node" className="min-w-0 flex-1 basis-64">
+            <ol className="flex flex-wrap items-center gap-x-1 text-[13px]">
               {path.map((item, position) => (
                 <li key={item.node.id} className="flex min-w-0 items-center gap-x-1">
-                  {position > 0 && (
-                    <span aria-hidden="true" className="text-dim">
-                      ›
-                    </span>
-                  )}
+                  {position > 0 && <ChevronRight size={12} aria-hidden="true" className="shrink-0 text-dim" />}
                   {position === path.length - 1 ? (
                     <span aria-current="location" className="max-w-[16rem] truncate font-semibold">
                       {item.node.label}
@@ -514,7 +761,7 @@ function MapTree({
                     <button
                       type="button"
                       onClick={() => setSelectedId(item.node.id)}
-                      className="min-h-6 max-w-[12rem] truncate px-0.5 text-dim hover:bg-raised hover:text-fg"
+                      className="max-w-[12rem] truncate rounded-sm text-dim hover:text-fg"
                     >
                       {item.node.label}
                     </button>
@@ -525,82 +772,107 @@ function MapTree({
           </nav>
 
           {root.spec.t === "root" && (
-            <label className="flex items-center gap-1.5 border border-line bg-raised px-2 py-0.5">
-              <span className="text-dim">JUMP&gt;</span>
+            <label
+              className={`flex h-7 w-52 items-center gap-2 rounded-md border bg-surface px-2 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent ${
+                jumpMissed ? "border-warn" : "border-line-strong"
+              }`}
+            >
+              <Search size={13} aria-hidden="true" className="shrink-0 text-dim" />
               <input
                 type="search"
                 value={jumpQuery}
-                onChange={(e) => handleJump(e.target.value)}
-                placeholder="project, skill, mcp…"
+                onChange={(event) => handleJump(event.target.value)}
+                placeholder="Jump to an item"
+                aria-label="Jump to a project, skill or MCP server by name"
                 spellCheck={false}
-                className="w-36 bg-transparent text-xs text-fg placeholder:text-dim focus:outline-none"
+                autoComplete="off"
+                className="min-w-0 flex-1 bg-transparent text-xs text-fg placeholder:text-dim focus:outline-none"
               />
+              {jumpMissed && <span className="shrink-0 text-[11px] text-warn">No match</span>}
             </label>
           )}
 
-          <div className="flex items-center gap-1" role="group" aria-label="Map zoom">
-            {([100, 75] as const).map((pct) => (
-              <button
-                key={pct}
-                type="button"
-                onClick={() => setZoom(pct)}
-                className={`border px-1.5 py-0.5 ${zoom === pct ? "border-fg bg-fg font-semibold text-bg" : "border-line text-dim hover:text-fg"}`}
-              >
-                {pct}%
-              </button>
-            ))}
+          <div role="group" aria-label="Map zoom" className="flex items-center gap-0.5 rounded-lg bg-raised p-0.5">
+            <IconButton icon={Minus} label="Zoom out" size="sm" disabled={zoom === ZOOMS[0]} onClick={() => stepZoom(-1)} className="h-6 w-6" />
+            <button
+              type="button"
+              onClick={() => setZoom(100)}
+              title="Reset zoom"
+              className="h-6 w-11 rounded-md text-center text-[11px] text-dim hover:text-fg"
+            >
+              {zoom}%
+            </button>
+            <IconButton
+              icon={Plus}
+              label="Zoom in"
+              size="sm"
+              disabled={zoom === ZOOMS[ZOOMS.length - 1]}
+              onClick={() => stepZoom(1)}
+              className="h-6 w-6"
+            />
           </div>
 
           {focusId !== null && (
-            <button type="button" className="border border-line px-1.5 py-0.5 hover:bg-raised" onClick={() => onFocus(null)}>
-              WHOLE MACHINE
-            </button>
+            <Button size="sm" icon={Monitor} onClick={() => onFocus(null)}>
+              Whole machine
+            </Button>
           )}
           {root.spec.t === "root" && (
-            <button type="button" className="border border-line px-1.5 py-0.5 hover:bg-raised" onClick={expandProjects}>
-              OPEN PROJECTS
-            </button>
+            <Button size="sm" icon={FolderGit2} onClick={expandProjects}>
+              Open projects
+            </Button>
           )}
-          <button
-            type="button"
-            className="border border-line px-1.5 py-0.5 hover:bg-raised"
+          <Button
+            size="sm"
+            icon={FoldVertical}
             onClick={() => {
               setExpanded(new Set([root.id]));
               setSelectedId(root.id);
             }}
           >
-            CLOSE ALL
-          </button>
+            Collapse all
+          </Button>
+          <div className="flex items-center gap-2">
+            <Segmented label={`Draw ${LENS_KINDS} by their recorded use`} value={lens} onChange={setLens} options={LENS_OPTIONS} size="sm" />
+            {/* Says what the lens left, and announces it when the choice changes. */}
+            <p
+              role="status"
+              title={lens === "all" ? undefined : `Of the ${LENS_KINDS} on this machine, how many are drawn`}
+              className="text-[11px] whitespace-nowrap text-dim"
+            >
+              {lens !== "all" && (
+                <>
+                  {formatCount(tally.shown)} of {formatCount(tally.total)}
+                  <span className="sr-only">
+                    {" "}
+                    {LENS_KINDS} are drawn: those with {lens === "used" ? "recorded use" : "no recorded use"}
+                  </span>
+                </>
+              )}
+            </p>
+          </div>
         </div>
-        <div className="shrink-0 border-b border-line px-3 py-1">
+        <div className="shrink-0 border-b border-line px-4 py-2">
           <Legend />
         </div>
-        <div className="min-h-0 flex-1 overflow-auto">
-          <div
-            style={{
-              width: layout.width * (zoom / 100),
-              height: layout.height * (zoom / 100),
-            }}
-            className="min-h-full min-w-full"
-          >
+        <div
+          ref={scrollRef}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerUp}
+          onPointerCancel={onPointerUp}
+          className="plot-screen min-h-0 flex-1 cursor-grab overflow-auto bg-bg active:cursor-grabbing"
+        >
+          <div style={{ width: layout.width * scale, height: layout.height * scale }} className="min-h-full min-w-full">
             <div
               ref={treeRef}
               role="tree"
               aria-label={focusId === null ? "Map of this machine" : `Map around ${root.label}`}
               onKeyDown={onKeyDown}
-              className="plot-screen relative origin-top-left"
-              style={{
-                width: layout.width,
-                height: layout.height,
-                transform: zoom === 100 ? undefined : `scale(${zoom / 100})`,
-              }}
+              className="relative origin-top-left"
+              style={{ width: layout.width, height: layout.height, transform: zoom === 100 ? undefined : `scale(${scale})` }}
             >
-              <svg
-                aria-hidden="true"
-                width={layout.width}
-                height={layout.height}
-                className="pointer-events-none absolute top-0 left-0"
-              >
+              <svg aria-hidden="true" width={layout.width} height={layout.height} className="pointer-events-none absolute top-0 left-0">
                 {layout.wires.map((wire) => (
                   <path key={wire.childId} d={wire.d} className="trace" />
                 ))}
@@ -618,14 +890,16 @@ function MapTree({
                   index={index}
                   selected={spot.item.node.id === currentId}
                   register={register}
-                  onPick={pick}
-                  onToggle={toggle}
+                  onPick={onPick}
+                  onToggle={onToggle}
+                  onAdd={onAdd}
+                  onMenu={onMenu}
                 />
               ))}
             </div>
           </div>
         </div>
-      </Panel>
+      </Card>
 
       {entity ? (
         <DetailPane
@@ -633,21 +907,32 @@ function MapTree({
           projectName={project?.name ?? null}
           className={sideClass}
           reloadToken={reloadToken}
-          onSaveMarkdown={onSaveMarkdown}
-          actions={
-            <>
-              {entity.id !== focusId && <ActionButton onClick={() => onFocus(entity.id)}>FOCUS MAP HERE</ActionButton>}
-              <ActionButton onClick={() => onShowInList(entity)}>SHOW IN LIST</ActionButton>
-              {canCopy && onCopyEntity && (
-                <ActionButton onClick={() => onCopyEntity(entity)}>COPY TO…</ActionButton>
-              )}
-              {current.item.node.help && <span className="basis-full font-sans text-xs text-dim">{current.item.node.help}</span>}
-            </>
+          onSaveMarkdown={bench.saveMarkdown}
+          actions={entityActions(entity, bench, {
+            place: "map",
+            onFocusMap: entity.id === focusId ? undefined : () => onFocus(entity.id),
+          })}
+          extraActions={
+            addTarget ? (
+              <Button
+                size="sm"
+                icon={Plus}
+                aria-haspopup="menu"
+                onClick={(event) =>
+                  menu.openBelow(event.currentTarget, `Add to ${entity.name}`, addActions(addTarget, bench, current.item.node.addKind ?? undefined))
+                }
+              >
+                Add here
+              </Button>
+            ) : undefined
           }
+          note={current.item.node.help}
+          usage={USAGE_KINDS.has(entity.kind) ? (usage.get(entity.id) ?? null) : undefined}
         />
       ) : (
-        <About spot={current} onOpenList={onOpenList} onToggle={toggle} className={sideClass} />
+        <About spot={current} menu={menu} onToggle={onToggle} className={sideClass} />
       )}
+      {menu.element}
     </div>
   );
 }
@@ -655,9 +940,10 @@ function MapTree({
 /**
  * The map: how the pieces on this machine hang together, opened one branch at
  * a time. It is a tree for assistive technology too: one tab stop, arrow keys
- * to move, Enter to open or close.
+ * to move, Enter to open or close. Items can be added, edited and removed
+ * right where they are drawn.
  */
-export function MapView(props: MapViewProps) {
+export default function MapView(props: MapViewProps) {
   const index = useMemo(() => buildIndex(props.inventory), [props.inventory]);
   const root = useMemo(() => rootNode(index, props.focusId), [index, props.focusId]);
   // A new root is a new tree: its own open branches and selection. If the

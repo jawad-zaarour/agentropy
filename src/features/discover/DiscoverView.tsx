@@ -1,0 +1,647 @@
+import {
+  CircleCheck,
+  Compass,
+  Download,
+  ExternalLink,
+  FileText,
+  FolderOpen,
+  MousePointerClick,
+  PackageCheck,
+  RefreshCw,
+  Search,
+  SearchX,
+  Star,
+  WifiOff,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { useWorkbench } from "../../app/workbench";
+import { Badge, KindTile } from "../../components/ui/Badge";
+import { Button, IconButton } from "../../components/ui/Button";
+import { Card, EmptyState, Eyebrow, TickBar } from "../../components/ui/Card";
+import { Checkbox, Input } from "../../components/ui/Field";
+import { Segmented, type SegmentOption } from "../../components/ui/Segmented";
+import {
+  type CatalogCompanionFile,
+  type CatalogItem,
+  type CatalogKind,
+  type Entity,
+  errorText,
+  openExternalUrl,
+  type Scope,
+  type SkillExtraFile,
+} from "../../lib/api";
+import { formatBytes, formatCompact, formatCount, plural } from "../../lib/format";
+import { CATALOG_KINDS, type CreateTarget } from "../../lib/kinds";
+import { revealLabel } from "../../lib/platform";
+import { extractProjects, toSlug } from "../create/builders";
+import { ScopePicker } from "../create/ScopePicker";
+import { Markdown } from "../editors/Markdown";
+import {
+  CATALOG_LABEL,
+  type CatalogSort,
+  countsStars,
+  destinationPath,
+  EXAMPLE_TOPICS,
+  indexInstalled,
+  installedAt,
+  LOCAL_KIND,
+  sortItems,
+  sourceName,
+} from "./catalog";
+import { useCatalogDetail, useCatalogResults, useCompanionText } from "./useCatalog";
+
+interface DiscoverViewProps {
+  kind: CatalogKind;
+  onKind: (kind: CatalogKind) => void;
+  entities: Entity[];
+  /** Where installs go by default: set when the catalog was opened from a project. */
+  target: CreateTarget | null;
+}
+
+const KIND_TABS: SegmentOption<CatalogKind>[] = CATALOG_KINDS.map((kind) => ({ value: kind, label: CATALOG_LABEL[kind].many }));
+
+const SORTS: SegmentOption<CatalogSort>[] = [
+  { value: "match", label: "Best match" },
+  { value: "installs", label: "Most installed" },
+];
+
+type Tab = "readme" | "files";
+
+function CountLabel({ item }: { item: CatalogItem }) {
+  if (item.installs === null || item.installs <= 0) {
+    return null;
+  }
+  const stars = countsStars(item);
+  const Icon = stars ? Star : Download;
+  return (
+    <span
+      className="inline-flex shrink-0 items-center gap-1 text-[11px] text-dim"
+      title={stars ? `${formatCount(item.installs)} stars on the repository` : `${formatCount(item.installs)} installs`}
+    >
+      <Icon size={11} aria-hidden="true" />
+      {formatCompact(item.installs)}
+      <span className="sr-only">{stars ? " stars" : " installs"}</span>
+    </span>
+  );
+}
+
+function ResultRow({ item, selected, installed, onSelect }: { item: CatalogItem; selected: boolean; installed: boolean; onSelect: () => void }) {
+  return (
+    <button
+      type="button"
+      role="option"
+      aria-selected={selected}
+      onClick={onSelect}
+      className={`flex w-full items-start gap-3 border-b border-line/60 px-4 py-3 text-left transition-colors duration-150 ${
+        selected ? "bg-accent-soft/60 shadow-[inset_2px_0_0_var(--accent)]" : "hover:bg-raised/70"
+      }`}
+    >
+      <KindTile kind={LOCAL_KIND[item.kind]} />
+      <span className="min-w-0 flex-1">
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="truncate text-[13px] font-semibold">{item.name}</span>
+          {installed && (
+            <Badge tone="success" icon={CircleCheck}>
+              Installed
+            </Badge>
+          )}
+          <span className="ml-auto flex shrink-0 items-center gap-2">
+            <CountLabel item={item} />
+            <Badge tone="outline">{sourceName(item)}</Badge>
+          </span>
+        </span>
+        <span className="mt-0.5 block truncate text-xs text-dim">
+          {item.author}
+          {item.category && item.category !== item.author ? ` · ${item.category}` : ""}
+        </span>
+        {item.description && <span className="mt-1 line-clamp-2 block text-xs">{item.description}</span>}
+      </span>
+    </button>
+  );
+}
+
+function ResultSkeleton() {
+  return (
+    <div aria-hidden="true" className="space-y-px">
+      {[0, 1, 2, 3, 4].map((row) => (
+        <div key={row} className="flex items-start gap-3 border-b border-line/60 px-4 py-3">
+          <div className="skeleton h-8 w-8 rounded-lg" />
+          <div className="flex-1 space-y-2">
+            <div className="skeleton h-3.5 w-2/5" />
+            <div className="skeleton h-3 w-3/5" />
+            <div className="skeleton h-3 w-4/5" />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+interface InstallProgress {
+  done: number;
+  total: number;
+  file: string;
+}
+
+interface DetailProps {
+  item: CatalogItem;
+  entities: Entity[];
+  installed: Map<string, Entity[]>;
+  target: CreateTarget | null;
+}
+
+/** One catalog entry in full: what it is, what is in it, and where to install it. */
+function CatalogDetailPanel({ item, entities, installed, target }: DetailProps) {
+  const bench = useWorkbench();
+  const projects = useMemo(() => extractProjects(entities), [entities]);
+  const { detail, loading, error } = useCatalogDetail(item);
+
+  const [tab, setTab] = useState<Tab>("readme");
+  const [openFile, setOpenFile] = useState<CatalogCompanionFile | null>(null);
+  const [raw, setRaw] = useState(false);
+  const fileText = useCompanionText(openFile);
+
+  const [scope, setScope] = useState<Scope>(target?.scope ?? "user");
+  const [project, setProject] = useState<string>(target?.project ?? projects[0]?.key ?? "");
+  const [name, setName] = useState(item.slug);
+  const [matcher, setMatcher] = useState<string | null>(null);
+  const [withFiles, setWithFiles] = useState(true);
+  const [progress, setProgress] = useState<InstallProgress | null>(null);
+  const [installError, setInstallError] = useState<string | null>(null);
+
+  const isHook = item.kind === "hook";
+  const one = CATALOG_LABEL[item.kind].one;
+  const markdown = detail?.content ?? item.content ?? null;
+  const files = useMemo(() => detail?.companionFiles ?? [], [detail]);
+  const hook = detail?.hookPreset ?? item.hookPreset ?? null;
+  const sourceUrl = detail?.sourceUrl ?? item.sourceUrl ?? null;
+  const description = detail?.description || item.description;
+  const effectiveMatcher = matcher ?? hook?.matcher ?? "";
+  // Hooks have no "local only" for skills and subagents: fall back to the shared project scope.
+  const effectiveScope: Scope = !isHook && scope === "project-local" ? "project" : scope;
+
+  const slug = toSlug(name);
+  const destination: CreateTarget = { scope: effectiveScope, project: effectiveScope === "user" ? null : project };
+  const existing = isHook ? null : installedAt(installed, slug, destination);
+  const elsewhere = isHook ? [] : (installed.get(slug.toLowerCase()) ?? []).filter((entity) => entity !== existing);
+  const totalBytes = files.reduce((sum, file) => sum + (file.sizeBytes ?? 0), 0);
+
+  const ready =
+    !loading &&
+    progress === null &&
+    (effectiveScope === "user" || project !== "") &&
+    (isHook ? hook !== null : slug.length > 0 && markdown !== null);
+
+  async function openSource(url: string) {
+    try {
+      await openExternalUrl(url);
+    } catch (failure) {
+      bench.notify({ tone: "error", text: errorText(failure) });
+    }
+  }
+
+  async function downloadFiles(): Promise<SkillExtraFile[]> {
+    const extra: SkillExtraFile[] = [];
+    for (let index = 0; index < files.length; index += 1) {
+      const file = files[index];
+      setProgress({ done: index, total: files.length, file: file.relativePath });
+      extra.push({ relativePath: file.relativePath, content: await fileText.load(file) });
+    }
+    setProgress({ done: files.length, total: files.length, file: "" });
+    return extra;
+  }
+
+  async function install() {
+    if (!ready) {
+      return;
+    }
+    setInstallError(null);
+    const overwrite = existing !== null;
+    if (item.kind === "hook" && hook) {
+      const trimmed = effectiveMatcher.trim();
+      bench.submitChange("Install hook", trimmed ? `${hook.event} [${trimmed}]` : hook.event, {
+        change: "create-hook",
+        input: { ...hook, scope: effectiveScope, project: destination.project, matcher: trimmed },
+      });
+      return;
+    }
+    if (markdown === null) {
+      return;
+    }
+    if (item.kind === "agent") {
+      bench.submitChange("Install subagent", slug, {
+        change: "create-agent",
+        scope: effectiveScope,
+        project: destination.project,
+        slug,
+        content: markdown,
+        overwrite,
+      });
+      return;
+    }
+    let extraFiles: SkillExtraFile[] = [];
+    if (withFiles && files.length > 0) {
+      try {
+        extraFiles = await downloadFiles();
+      } catch (failure) {
+        setInstallError(`Could not download the skill's files: ${errorText(failure)}`);
+        setProgress(null);
+        return;
+      }
+    }
+    setProgress(null);
+    bench.submitChange("Install skill", slug, {
+      change: "create-skill",
+      scope: effectiveScope,
+      project: destination.project,
+      slug,
+      content: markdown,
+      extraFiles,
+      overwrite,
+    });
+  }
+
+  const tabs: SegmentOption<Tab>[] = [
+    { value: "readme", label: isHook ? "Definition" : item.kind === "skill" ? "SKILL.md" : "Instructions", icon: FileText },
+    ...(files.length > 0 ? [{ value: "files" as const, label: `Files (${files.length + 1})`, icon: FolderOpen }] : []),
+  ];
+  const shownText = tab === "files" && openFile ? fileText.text : markdown;
+  const shownIsMarkdown = !(tab === "files" && openFile) || openFile.relativePath.toLowerCase().endsWith(".md");
+
+  return (
+    <Card label={`Catalog entry ${item.name}`} className="min-h-0 flex-[6]">
+      <div className="shrink-0 border-b border-line p-4">
+        <div className="flex items-start gap-3">
+          <KindTile kind={LOCAL_KIND[item.kind]} size="lg" />
+          <div className="min-w-0 flex-1">
+            <h2 className="text-[15px] leading-snug font-semibold break-words">{item.name}</h2>
+            <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-dim">
+              <span className="break-all">{item.author}</span>
+              {item.category && <span>· {item.category}</span>}
+              <CountLabel item={item} />
+              <Badge tone="outline">{sourceName(item)}</Badge>
+            </p>
+          </div>
+          {sourceUrl && (
+            <Button size="sm" icon={ExternalLink} onClick={() => void openSource(sourceUrl)} title={`Open ${sourceUrl} in your browser`}>
+              Source
+            </Button>
+          )}
+        </div>
+        {description && <p className="mt-3 text-[13px]">{description}</p>}
+      </div>
+
+      <div className="flex min-h-0 flex-1 flex-col">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 pt-3">
+          <Segmented
+            label="What to show"
+            value={tab}
+            onChange={(next) => {
+              setTab(next);
+              setOpenFile(null);
+            }}
+            options={tabs}
+            size="sm"
+          />
+          {!isHook && (
+            <Checkbox checked={raw} onChange={setRaw}>
+              <span className="text-xs text-dim">Show source</span>
+            </Checkbox>
+          )}
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-auto px-4 py-3" tabIndex={0} role="group" aria-label="Preview">
+          {loading ? (
+            <div role="status" aria-label={`Fetching the ${one}`} className="space-y-2">
+              <div className="skeleton h-4 w-2/5" />
+              <div className="skeleton h-3 w-full" />
+              <div className="skeleton h-3 w-11/12" />
+              <div className="skeleton h-3 w-3/5" />
+            </div>
+          ) : error ? (
+            <p role="alert" className="rounded-md bg-danger-soft px-3 py-2.5 text-[13px] text-danger">
+              Could not fetch this {one}: {error}
+            </p>
+          ) : isHook && hook ? (
+            <div className="space-y-3">
+              <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-[13px]">
+                <dt className="text-xs leading-5 text-dim">Runs on</dt>
+                <dd>{hook.event}</dd>
+                <dt className="text-xs leading-5 text-dim">Handler</dt>
+                <dd>{hook.handlerType}</dd>
+                <dt className="text-xs leading-5 text-dim">Timeout</dt>
+                <dd>{hook.timeout ? `${hook.timeout} s` : "Claude Code's default"}</dd>
+              </dl>
+              <div>
+                <Eyebrow className="mb-1.5">{hook.handlerType === "http" ? "Calls" : hook.handlerType === "command" ? "Runs this command" : "Prompt"}</Eyebrow>
+                <pre className="overflow-x-auto rounded-lg border border-line bg-raised p-3 text-[12.5px] leading-relaxed break-all whitespace-pre-wrap">
+                  {hook.action}
+                </pre>
+                <p className="mt-1.5 text-xs text-dim">Read the command before installing: a hook runs on your machine with your permissions.</p>
+              </div>
+            </div>
+          ) : tab === "files" && !openFile ? (
+            <ul className="divide-y divide-line/60 rounded-lg border border-line">
+              <li>
+                <button type="button" onClick={() => setTab("readme")} className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-[13px] hover:bg-raised/70">
+                  <FileText size={14} aria-hidden="true" className="shrink-0 text-dim" />
+                  <span className="min-w-0 flex-1 truncate font-medium">SKILL.md</span>
+                </button>
+              </li>
+              {files.map((file) => (
+                <li key={file.relativePath}>
+                  <button
+                    type="button"
+                    onClick={() => setOpenFile(file)}
+                    className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-[13px] hover:bg-raised/70"
+                  >
+                    <FileText size={14} aria-hidden="true" className="shrink-0 text-dim" />
+                    <span className="min-w-0 flex-1 truncate">{file.relativePath}</span>
+                    {file.sizeBytes !== null && <span className="shrink-0 text-xs text-dim">{formatBytes(file.sizeBytes)}</span>}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <>
+              {tab === "files" && openFile && (
+                <p className="mb-3 flex items-center gap-2 text-xs">
+                  <button type="button" onClick={() => setOpenFile(null)} className="text-accent underline underline-offset-2">
+                    All files
+                  </button>
+                  <span className="text-dim">/</span>
+                  <span className="min-w-0 truncate font-medium">{openFile.relativePath}</span>
+                </p>
+              )}
+              {tab === "files" && fileText.loading ? (
+                <div role="status" aria-label="Fetching the file" className="space-y-2">
+                  <div className="skeleton h-3 w-full" />
+                  <div className="skeleton h-3 w-4/5" />
+                </div>
+              ) : tab === "files" && fileText.error ? (
+                <p role="alert" className="rounded-md bg-danger-soft px-3 py-2.5 text-[13px] text-danger">
+                  {fileText.error}
+                </p>
+              ) : shownText !== null ? (
+                shownIsMarkdown && !raw ? (
+                  <Markdown text={shownText} />
+                ) : (
+                  <pre className="overflow-x-auto rounded-lg border border-line bg-raised p-3 text-[12.5px] leading-relaxed whitespace-pre-wrap">{shownText}</pre>
+                )
+              ) : (
+                <p className="text-[13px] text-dim">This entry has no preview.</p>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Where it goes and the button that sends it there: kept short, so the preview above has the room. */}
+      <div className="shrink-0 space-y-2.5 border-t border-line bg-bg p-4">
+        {existing && (
+          <div className="flex items-center gap-2 rounded-lg bg-success-soft px-3 py-1.5 text-xs">
+            <PackageCheck size={14} aria-hidden="true" className="shrink-0 text-success" />
+            <span className="min-w-0 flex-1 truncate" title={existing.source.path}>
+              <span className="font-medium text-success">Installed here.</span> {existing.source.path}
+            </span>
+            <IconButton icon={FolderOpen} size="sm" label={revealLabel()} onClick={() => bench.reveal(existing.id)} />
+            <Button size="sm" onClick={() => bench.showInList(existing)}>
+              Open
+            </Button>
+          </div>
+        )}
+        {!existing && elsewhere.length > 0 && (
+          <p className="text-xs text-dim">
+            A {one} with this name is already installed in {plural(elsewhere.length, "other place")}. Installing here adds a separate copy.
+          </p>
+        )}
+
+        <ScopePicker
+          compact
+          label="Install to"
+          scope={effectiveScope}
+          onScope={setScope}
+          project={project}
+          onProject={setProject}
+          projects={projects}
+          allowProjectLocal={isHook}
+          paths={{
+            user: destinationPath(item.kind, "user", slug),
+            project: destinationPath(item.kind, "project", slug),
+            "project-local": destinationPath(item.kind, "project-local", slug),
+          }}
+        />
+
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          {isHook ? (
+            <label className="flex min-w-48 flex-1 items-center gap-2">
+              <span className="shrink-0 text-xs font-medium text-dim" title="A regular expression. Empty means every tool.">
+                For tools matching
+              </span>
+              <Input value={effectiveMatcher} onChange={(event) => setMatcher(event.target.value)} placeholder="Every tool" className="h-7 text-xs" />
+            </label>
+          ) : (
+            <label className="flex min-w-48 flex-1 items-center gap-2">
+              <span className="shrink-0 text-xs font-medium text-dim">Install as</span>
+              <Input value={name} onChange={(event) => setName(event.target.value)} aria-invalid={slug.length === 0} className="h-7 text-xs" />
+            </label>
+          )}
+          <Button variant="primary" icon={Download} disabled={!ready} loading={progress !== null} onClick={() => void install()}>
+            {progress ? "Downloading…" : existing ? `Reinstall ${one}…` : `Install ${one}…`}
+          </Button>
+        </div>
+        {!isHook && slug.length === 0 && (
+          <p role="alert" className="text-xs text-danger">
+            A name needs at least one letter or digit.
+          </p>
+        )}
+
+        {item.kind === "skill" && files.length > 0 && (
+          <Checkbox checked={withFiles} onChange={setWithFiles}>
+            <span className="text-xs">
+              {files.length === 1 ? "Include the file that comes with it" : `Include the ${files.length} files that come with it`}
+              <span className="text-dim"> ({formatBytes(totalBytes)})</span>
+            </span>
+          </Checkbox>
+        )}
+        {progress && progress.total > 0 && (
+          <div role="status" className="space-y-1">
+            <TickBar value={progress.done / progress.total} />
+            <p className="truncate text-xs text-dim">
+              Downloading {Math.min(progress.done + 1, progress.total)} of {progress.total}
+              {progress.file ? `: ${progress.file}` : ""}
+            </p>
+          </div>
+        )}
+        {installError && (
+          <p role="alert" className="rounded-md bg-danger-soft px-3 py-2 text-xs text-danger">
+            {installError}
+          </p>
+        )}
+        <p className="text-xs text-dim">
+          {existing ? "Reinstalling keeps the current copy in the trash for 30 days. " : ""}
+          Nothing is written until you have reviewed the plan.
+        </p>
+      </div>
+    </Card>
+  );
+}
+
+/**
+ * The community catalog: browse what is popular, search the open registries
+ * (and GitHub on request), read an entry in full, and install it into Global
+ * or a project.
+ */
+export default function DiscoverView({ kind, onKind, entities, target }: DiscoverViewProps) {
+  const [query, setQuery] = useState("");
+  const [includeGithub, setIncludeGithub] = useState(false);
+  const [sort, setSort] = useState<CatalogSort>("match");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const results = useCatalogResults(kind, query, includeGithub);
+  const labels = CATALOG_LABEL[kind];
+
+  const items = useMemo(() => sortItems(results.items, sort), [results.items, sort]);
+  const installed = useMemo(() => indexInstalled(entities, kind), [entities, kind]);
+  const selected = items.find((item) => item.id === selectedId) ?? null;
+
+  // Keep something selected, so the right-hand side is never empty while there are results.
+  useEffect(() => {
+    if (items.length > 0 && !items.some((item) => item.id === selectedId)) {
+      setSelectedId(items[0].id);
+    }
+  }, [items, selectedId]);
+
+  const searching = results.mode === "search";
+  const heading = results.loading
+    ? searching
+      ? "Searching…"
+      : `Loading popular ${labels.many.toLowerCase()}…`
+    : searching
+      ? plural(items.length, "result")
+      : `Popular ${labels.many.toLowerCase()}`;
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-4 p-4 lg:flex-row">
+      <Card label="Catalog" className="min-h-0 flex-[5]">
+        <div className="shrink-0 space-y-3 border-b border-line p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <Segmented
+              label="Kind of item"
+              value={kind}
+              onChange={(next) => {
+                setSelectedId(null);
+                onKind(next);
+              }}
+              options={KIND_TABS}
+            />
+            <Checkbox checked={includeGithub} onChange={setIncludeGithub}>
+              <span className="text-xs" title="Slower, and GitHub allows about 60 anonymous requests an hour">
+                Also search GitHub repositories
+              </span>
+            </Checkbox>
+          </div>
+
+          <label className="flex h-9 items-center gap-2.5 rounded-lg border border-line-strong bg-surface px-3 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent">
+            <Search size={15} aria-hidden="true" className="shrink-0 text-dim" />
+            <input
+              type="search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder={`Search ${labels.many.toLowerCase()}, or paste owner/repo`}
+              aria-label={`Search ${labels.many.toLowerCase()}`}
+              spellCheck={false}
+              autoComplete="off"
+              autoFocus
+              className="min-w-0 flex-1 bg-transparent text-[13px] text-fg placeholder:text-dim focus:outline-none"
+            />
+            {results.loading && <RefreshCw size={13} aria-hidden="true" className="shrink-0 animate-spin text-dim" />}
+            {query !== "" && <IconButton icon={X} label="Clear search" size="sm" onClick={() => setQuery("")} className="-mr-1.5 h-6 w-6" />}
+          </label>
+
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <span className="text-dim">Try</span>
+            {EXAMPLE_TOPICS[kind].map((topic) => (
+              <button
+                key={topic}
+                type="button"
+                onClick={() => setQuery(topic)}
+                className="h-6 rounded-md border border-line bg-surface px-2 text-fg transition-colors duration-150 hover:border-line-strong"
+              >
+                {topic}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2">
+          <p className="text-xs font-medium" aria-live="polite">
+            {heading}
+          </p>
+          {searching && items.length > 1 && <Segmented label="Order results by" value={sort} onChange={setSort} options={SORTS} size="sm" />}
+        </div>
+
+        {results.error && (
+          <div role="alert" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-warn-soft px-4 py-2 text-xs text-warn">
+            <WifiOff size={13} aria-hidden="true" className="shrink-0" />
+            <span className="min-w-0 flex-1 break-words">{results.error}</span>
+            <Button size="sm" icon={RefreshCw} onClick={results.retry}>
+              Try again
+            </Button>
+          </div>
+        )}
+
+        <div role="listbox" aria-label={`${labels.many} in the catalog`} className="min-h-0 flex-1 overflow-auto">
+          {results.loading && items.length === 0 ? (
+            <ResultSkeleton />
+          ) : items.length === 0 ? (
+            results.error ? (
+              <EmptyState icon={WifiOff} title="The catalog could not be reached">
+                Check your connection and try again. Everything else in agentropy works offline.
+              </EmptyState>
+            ) : (
+              <EmptyState
+                icon={SearchX}
+                title={`No ${labels.many.toLowerCase()} match “${query.trim()}”`}
+                action={
+                  includeGithub ? undefined : (
+                    <Button size="sm" onClick={() => setIncludeGithub(true)}>
+                      Search GitHub too
+                    </Button>
+                  )
+                }
+              >
+                Try a broader word, or paste a repository as owner/repo to list what it offers.
+              </EmptyState>
+            )
+          ) : (
+            items.map((item) => (
+              <ResultRow
+                key={item.id}
+                item={item}
+                selected={item.id === selectedId}
+                installed={item.kind !== "hook" && installed.has(item.slug.toLowerCase())}
+                onSelect={() => setSelectedId(item.id)}
+              />
+            ))
+          )}
+        </div>
+
+        <p className="shrink-0 border-t border-line px-4 py-2 text-[11px] text-dim">
+          Online: lists come from aitmpl.com and skills.sh{includeGithub ? ", and GitHub" : ""}; files from GitHub. Nothing about your machine is sent.
+        </p>
+      </Card>
+
+      {selected ? (
+        // A new entry starts with its own name, tab and target.
+        <CatalogDetailPanel key={selected.id} item={selected} entities={entities} installed={installed} target={target} />
+      ) : (
+        <Card label="Catalog entry" className="min-h-0 flex-[6]">
+          <EmptyState icon={results.loading ? Compass : MousePointerClick} title={results.loading ? "Fetching the catalog" : "Pick an entry"}>
+            Select a {labels.one} to read it in full and choose where to install it.
+          </EmptyState>
+        </Card>
+      )}
+    </div>
+  );
+}

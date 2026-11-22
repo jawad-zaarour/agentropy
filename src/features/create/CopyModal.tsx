@@ -1,110 +1,105 @@
 import { useMemo, useState } from "react";
-import { ActionButton, Dialog } from "../../components/ui/Dialog";
-import type { Change, Entity, Scope } from "../../lib/api";
-import { KIND_TAG } from "../../lib/format";
-import { extractProjects } from "./builders";
+import { Dialog } from "../../components/ui/Dialog";
+import { Field, Input } from "../../components/ui/Field";
+import type { Entity } from "../../lib/api";
+import { KIND_ONE } from "../../lib/format";
+import { extractProjects, findCopyClash, ruleNameProblem, serverNameProblem, slugProblem } from "./builders";
+import { DialogActions, ReplaceNotice, type SubmitChange, useTarget } from "./parts";
 import { ScopePicker } from "./ScopePicker";
 
 interface CopyModalProps {
   entity: Entity;
   entities: Entity[];
   onClose: () => void;
-  onSubmit: (title: string, subject: string, change: Change) => void;
+  onSubmit: SubmitChange;
 }
 
-/**
- * Copy a Skill, MCP Server, Agent, or Rule from its current scope/project
- * to another Project or to Global (User) scope.
- */
+const SETTINGS_PATHS = { user: "~/.claude/settings.json", project: ".claude/settings.json", "project-local": ".claude/settings.local.json" };
+const MCP_PATHS = { user: "~/.claude.json", project: ".mcp.json", "project-local": "~/.claude.json (this project's entry)" };
+
+/** Copy a skill, subagent, hook, rule or MCP server to another project, or to Global. */
 export function CopyModal({ entity, entities, onClose, onSubmit }: CopyModalProps) {
+  // A project item cannot be copied onto itself.
   const projects = useMemo(
-    () => extractProjects(entities).filter((p) => p.key !== entity.project || entity.scope !== "project"),
+    () => extractProjects(entities).filter((option) => option.key !== entity.project || entity.scope !== "project"),
     [entities, entity],
   );
-  const [scope, setScope] = useState<Scope>(entity.scope === "user" ? "project" : "user");
-  const [project, setProject] = useState<string>(projects[0]?.key ?? "");
+  // The usual direction: Global items go to a project, project items go Global.
+  const { scope, setScope, project, setProject, target, valid } = useTarget(
+    entity.scope === "user" ? { scope: "project", project: projects[0]?.key ?? null } : { scope: "user", project: null },
+    projects,
+  );
   const [newName, setNewName] = useState("");
-  const [overwrite, setOverwrite] = useState(false);
+  const [replaceId, setReplaceId] = useState<string | null>(null);
 
   const isMcp = entity.kind === "mcp-server";
   const isHook = entity.kind === "hook";
-  const canSubmit = scope === "user" || project !== "";
+  const one = KIND_ONE[entity.kind];
+  // A copy's name is taken as it is typed, so it has to be one the core accepts.
+  const badName = isHook
+    ? null
+    : isMcp
+      ? serverNameProblem(newName)
+      : entity.kind === "memory"
+        ? entity.attrs.rule === true
+          ? ruleNameProblem(newName)
+          : null
+        : slugProblem(newName);
+  const projectPath = projects.find((option) => option.key === project)?.path ?? null;
+  const existing = badName === null ? findCopyClash(entities, entity, newName, target, projectPath) : null;
+  // The agreement to replace is for one item. Change the name or the place, and it has to be given again.
+  const replace = existing !== null && replaceId === existing.id;
+  const canSubmit = valid && badName === null && (existing === null || replace);
 
-  function handleSubmit() {
+  function submit() {
     if (!canSubmit) {
       return;
     }
-    onSubmit(`Copy ${KIND_TAG[entity.kind].toLowerCase()}`, entity.name, {
+    onSubmit(`Copy ${one}`, entity.name, {
       change: "copy-item",
       entityId: entity.id,
       targetScope: scope,
-      targetProject: scope === "user" ? null : project,
+      targetProject: target.project,
       newName: !isHook && newName.trim() ? newName.trim() : null,
-      overwrite,
+      overwrite: existing !== null,
     });
   }
 
   return (
-    <Dialog title={`Copy ${KIND_TAG[entity.kind]}: ${entity.name}`} onClose={onClose}>
-      <div className="space-y-3 text-xs">
-        <p className="font-sans text-sm text-dim">
-          Copy <strong className="font-mono text-fg">{entity.name}</strong> from{" "}
-          <span className="font-mono text-fg">{entity.source.path}</span> to another scope or project.
-          {isMcp && " Secret env vars and headers are copied safely inside the core without being shown."}
-        </p>
-
+    <Dialog
+      title={`Copy ${one} ${entity.name}`}
+      description={<span className="break-all">From {entity.source.path}</span>}
+      size="sm"
+      onClose={onClose}
+      footer={
+        <DialogActions onCancel={onClose} onSubmit={submit} disabled={!canSubmit}>
+          Review and copy…
+        </DialogActions>
+      }
+    >
+      <div className="space-y-4">
         <ScopePicker
+          label="Copy to"
           scope={scope}
           onScope={setScope}
           project={project}
           onProject={setProject}
           projects={projects}
           allowProjectLocal={isMcp || isHook}
-          labels={
-            isMcp
-              ? {
-                  user: "ALL PROJECTS (USER ~/.claude.json)",
-                  project: "TARGET PROJECT (SHARED .mcp.json)",
-                  projectLocal: "TARGET PROJECT (LOCAL PRIVATE)",
-                }
-              : isHook
-                ? {
-                    user: "ALL PROJECTS (~/.claude/settings.json)",
-                    project: "PROJECT SHARED (.claude/settings.json)",
-                    projectLocal: "PROJECT LOCAL (.claude/settings.local.json)",
-                  }
-                : undefined
-          }
+          paths={isMcp ? MCP_PATHS : isHook ? SETTINGS_PATHS : undefined}
         />
+        {isMcp && <p className="text-xs text-dim">Secret values (environment variables, headers) are copied without being shown.</p>}
 
         {!isHook && (
           <>
-            <label className="block">
-              <span className="mb-1 block text-dim">
-                NEW NAME AT DESTINATION (OPTIONAL — LEAVE BLANK TO KEEP "{entity.name}")
-              </span>
-              <input
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                placeholder={entity.name}
-                spellCheck={false}
-                className="w-full border border-line bg-raised px-2 py-1 text-sm text-fg"
-              />
-            </label>
-
-            <label className="flex cursor-pointer items-center gap-2">
-              <input type="checkbox" checked={overwrite} onChange={(e) => setOverwrite(e.target.checked)} />
-              <span>Overwrite if an item with that name already exists at destination (backs up to Trash)</span>
-            </label>
+            <Field label="Name at the destination" error={badName} hint="Leave empty to keep the name.">
+              {(id, describedBy) => (
+                <Input id={id} aria-describedby={describedBy} value={newName} onChange={(event) => setNewName(event.target.value)} placeholder={entity.name} />
+              )}
+            </Field>
+            <ReplaceNotice existing={existing} what={one} confirmed={replace} onConfirm={(agreed) => setReplaceId(agreed ? (existing?.id ?? null) : null)} />
           </>
         )}
-
-        <div className="flex justify-end gap-3 pt-2">
-          <ActionButton onClick={onClose}>CANCEL</ActionButton>
-          <ActionButton disabled={!canSubmit} onClick={handleSubmit}>
-            REVIEW &amp; COPY
-          </ActionButton>
-        </div>
       </div>
     </Dialog>
   );

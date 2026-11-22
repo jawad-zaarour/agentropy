@@ -1,267 +1,323 @@
-import { useMemo, useState } from "react";
-import { ActionButton, Dialog } from "../../components/ui/Dialog";
-import type { Change, Entity, HookHandlerType, Scope } from "../../lib/api";
+import { KeyRound } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Button } from "../../components/ui/Button";
+import { Dialog } from "../../components/ui/Dialog";
+import { Field, Input, Select, Textarea } from "../../components/ui/Field";
+import { Segmented, type SegmentOption } from "../../components/ui/Segmented";
+import { type Entity, errorText, getHookEditDraft, type HookHandlerType, type HookInput } from "../../lib/api";
+import type { CreateTarget } from "../../lib/kinds";
+import { MASK } from "../../lib/mask";
 import { extractProjects } from "./builders";
+import { COMMON_EVENTS, HOOK_EVENTS, hookEvent } from "./hookEvents";
+import { CatalogHint, DialogActions, MoreOptions, type SubmitChange, useTarget } from "./parts";
 import { ScopePicker } from "./ScopePicker";
 
 interface HookModalProps {
   entities: Entity[];
-  initialProject?: string | null;
-  onOpenCatalog?: () => void;
+  /** Present when changing an existing hook; null when adding a new one. */
+  editingEntity: Entity | null;
+  /** Where a new hook goes by default: the place the dialog was opened from. */
+  target?: CreateTarget;
+  onOpenCatalog: () => void;
   onClose: () => void;
-  onSubmit: (title: string, subject: string, change: Change) => void;
+  onSubmit: SubmitChange;
 }
 
-const HOOK_EVENTS: { event: string; summary: string; usesMatcher: boolean }[] = [
-  { event: "PreToolUse", summary: "Runs before Claude executes a tool call (can approve, deny, or inspect input).", usesMatcher: true },
-  { event: "PostToolUse", summary: "Runs immediately after a tool call succeeds (ideal for formatters & linters).", usesMatcher: true },
-  { event: "PostToolUseFailure", summary: "Runs when a tool call fails.", usesMatcher: true },
-  { event: "PermissionRequest", summary: "Runs when Claude asks permission to run a tool.", usesMatcher: true },
-  { event: "UserPromptSubmit", summary: "Runs when you submit a prompt, before Claude processes it.", usesMatcher: false },
-  { event: "Stop", summary: "Runs when Claude finishes responding (e.g. verify tests pass before stopping).", usesMatcher: false },
-  { event: "SessionStart", summary: "Runs when a session starts or resumes (inject git/context info).", usesMatcher: true },
-  { event: "SessionEnd", summary: "Runs when a session terminates.", usesMatcher: true },
-  { event: "SubagentStart", summary: "Runs when a subagent is spawned.", usesMatcher: true },
-  { event: "SubagentStop", summary: "Runs when a subagent finishes.", usesMatcher: true },
-  { event: "Notification", summary: "Runs when Claude Code sends a desktop/status notification.", usesMatcher: true },
-  { event: "PreCompact", summary: "Runs right before conversation context compaction.", usesMatcher: true },
-];
-
-const MATCHER_PRESETS = [
-  { label: "ALL (*)", value: "" },
+const MATCHER_PRESETS: { label: string; value: string }[] = [
+  { label: "Every tool", value: "" },
   { label: "Bash", value: "Bash" },
   { label: "Edit|Write", value: "Edit|Write" },
   { label: "Read|Edit|Write", value: "Read|Edit|Write" },
-  { label: "MCP Tools", value: "mcp__.*" },
+  { label: "MCP tools", value: "mcp__.*" },
 ];
 
-const HANDLER_TYPES: { value: HookHandlerType; label: string; fieldLabel: string; placeholder: string }[] = [
-  {
-    value: "command",
-    label: "COMMAND (SHELL)",
-    fieldLabel: "SHELL COMMAND *",
-    placeholder: "e.g. npx prettier --write .",
-  },
-  {
-    value: "agent",
-    label: "AGENT VERIFIER",
-    fieldLabel: "VERIFICATION PROMPT *",
-    placeholder: "Verify that unit tests pass for any modified files before concluding.",
-  },
-  {
-    value: "prompt",
-    label: "LLM PROMPT",
-    fieldLabel: "EVALUATION PROMPT *",
-    placeholder: "Check whether the response satisfies all user acceptance criteria.",
-  },
-  {
-    value: "http",
-    label: "HTTP WEBHOOK",
-    fieldLabel: "WEBHOOK URL *",
-    placeholder: "https://localhost:8080/hooks/claude",
-  },
+const HANDLERS: (SegmentOption<HookHandlerType> & { field: string; placeholder: string })[] = [
+  { value: "command", label: "Shell command", field: "Command", placeholder: "npx prettier --write ." },
+  { value: "agent", label: "Agent check", field: "What the agent verifies", placeholder: "Verify that unit tests pass for every modified file before concluding." },
+  { value: "prompt", label: "LLM prompt", field: "Prompt", placeholder: "Check whether the answer meets all of the user's acceptance criteria." },
+  { value: "http", label: "HTTP webhook", field: "Webhook URL", placeholder: "https://localhost:8080/hooks/claude" },
 ];
 
-export function HookModal({ entities, initialProject = null, onOpenCatalog, onClose, onSubmit }: HookModalProps) {
+/** Where an edited hook stays, and what to do instead of moving it. */
+const STAYS = "A hook stays in its settings file. To put it somewhere else, use Copy to… and then remove this one.";
+
+const SETTINGS_PATHS = { user: "~/.claude/settings.json", project: ".claude/settings.json", "project-local": ".claude/settings.local.json" };
+
+/** The label a hook has in the lists: its event, and its matcher when it has one. */
+function hookLabel(event: string, matcher: string): string {
+  return matcher ? `${event} [${matcher}]` : event;
+}
+
+/**
+ * Add a hook, or change one: a command of yours that runs at a set moment of
+ * a session. A changed hook stays in its settings file, and keeps the fields
+ * this form does not show.
+ */
+export function HookModal({ entities, editingEntity, target: initial, onOpenCatalog, onClose, onSubmit }: HookModalProps) {
+  const isEdit = editingEntity !== null;
   const projects = useMemo(() => extractProjects(entities), [entities]);
-  const [scope, setScope] = useState<Scope>(initialProject ? "project" : "user");
-  const [project, setProject] = useState<string>(initialProject ?? projects[0]?.key ?? "");
+  const { scope, setScope, project, setProject, target, valid } = useTarget(
+    editingEntity ? { scope: editingEntity.scope, project: editingEntity.project } : initial,
+    projects,
+  );
+  const [loading, setLoading] = useState(isEdit);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  /** The hook as it is on disk, in edit mode: what the form started from. */
+  const [draft, setDraft] = useState<HookInput | null>(null);
   const [event, setEvent] = useState("PreToolUse");
   const [matcher, setMatcher] = useState("Bash");
   const [handlerType, setHandlerType] = useState<HookHandlerType>("command");
   const [action, setAction] = useState("");
   const [timeoutText, setTimeoutText] = useState("15");
 
-  const eventInfo = HOOK_EVENTS.find((item) => item.event === event) ?? HOOK_EVENTS[0];
-  const handlerInfo = HANDLER_TYPES.find((item) => item.value === handlerType) ?? HANDLER_TYPES[0];
+  useEffect(() => {
+    if (!editingEntity) {
+      return;
+    }
+    let cancelled = false;
+    getHookEditDraft(editingEntity.id)
+      .then((loaded) => {
+        if (cancelled) {
+          return;
+        }
+        setDraft(loaded);
+        setScope(loaded.scope);
+        if (loaded.project) {
+          setProject(loaded.project);
+        }
+        setEvent(loaded.event);
+        setMatcher(loaded.matcher);
+        setHandlerType(loaded.handlerType);
+        setAction(loaded.action);
+        setTimeoutText(loaded.timeout === null ? "" : String(loaded.timeout));
+        setLoading(false);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setLoadError(errorText(error));
+          setLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [editingEntity, setScope, setProject]);
 
-  const parsedTimeout = useMemo(() => {
-    const trimmed = timeoutText.trim();
-    if (!trimmed) return null;
-    const n = Number.parseInt(trimmed, 10);
-    return Number.isFinite(n) && n > 0 ? n : null;
+  const eventInfo = hookEvent(event);
+  const handler = HANDLERS.find((item) => item.value === handlerType) ?? HANDLERS[0];
+  const timeout = useMemo(() => {
+    const parsed = Number.parseInt(timeoutText.trim(), 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
   }, [timeoutText]);
 
-  const trimmedMatcher = eventInfo.usesMatcher ? matcher.trim() : "";
-  const canSubmit =
-    action.trim().length > 0 &&
-    (handlerType !== "http" || action.trim().startsWith("http://") || action.trim().startsWith("https://")) &&
-    (scope === "user" || project !== "");
+  // An event that takes no matcher has the field switched off. A hook that
+  // already has one keeps it while it stays on its event: dropping it without
+  // a word would move the hook to another group of its settings file.
+  const keepsMatcher = draft !== null && draft.matcher !== "" && draft.event === event;
+  const usesMatcher = eventInfo.matches !== "nothing" || keepsMatcher;
+  const forTools = eventInfo.matches === "tool";
+  const trimmedAction = action.trim();
+  const trimmedMatcher = usesMatcher ? matcher.trim() : "";
+  const badUrl = handlerType === "http" && trimmedAction !== "" && !/^https?:\/\//.test(trimmedAction);
+  // The core sends the secret parts of an address as the mask, and keeps what is on disk when it gets the mask back.
+  const hasHidden = isEdit && handlerType === "http" && action.includes(MASK);
+  const unchanged =
+    draft !== null &&
+    draft.event === event &&
+    draft.matcher === trimmedMatcher &&
+    draft.handlerType === handlerType &&
+    draft.action.trim() === trimmedAction &&
+    draft.timeout === timeout;
+  const canSubmit = !loading && !loadError && trimmedAction.length > 0 && !badUrl && valid && !unchanged;
 
   const jsonPreview = useMemo(() => {
     const leaf: Record<string, unknown> = { type: handlerType };
-    if (handlerType === "command") leaf.command = action.trim() || "<command>";
-    else if (handlerType === "http") leaf.url = action.trim() || "https://...";
-    else leaf.prompt = action.trim() || "<prompt>";
-    if (parsedTimeout !== null) leaf.timeout = parsedTimeout;
-
-    const group: Record<string, unknown> = {};
-    if (trimmedMatcher) group.matcher = trimmedMatcher;
-    group.hooks = [leaf];
+    if (handlerType === "command") {
+      leaf.command = trimmedAction || "<command>";
+    } else if (handlerType === "http") {
+      leaf.url = trimmedAction || "https://…";
+    } else {
+      leaf.prompt = trimmedAction || "<prompt>";
+    }
+    if (timeout !== null) {
+      leaf.timeout = timeout;
+    }
+    const group: Record<string, unknown> = trimmedMatcher ? { matcher: trimmedMatcher, hooks: [leaf] } : { hooks: [leaf] };
     return JSON.stringify({ hooks: { [event]: [group] } }, null, 2);
-  }, [event, trimmedMatcher, handlerType, action, parsedTimeout]);
+  }, [event, trimmedMatcher, handlerType, trimmedAction, timeout]);
 
-  function handleSubmit() {
-    if (!canSubmit) return;
-    const label = trimmedMatcher ? `${event} [${trimmedMatcher}]` : event;
-    onSubmit("Add hook", label, {
-      change: "create-hook",
-      input: {
-        scope,
-        project: scope === "user" ? null : project,
-        event,
-        matcher: trimmedMatcher,
-        handlerType,
-        action: action.trim(),
-        timeout: parsedTimeout,
-      },
-    });
+  /**
+   * A matcher means something else on another kind of event: a tool's name
+   * says nothing about how a session started. It is cleared when the kind
+   * changes, and comes back with the hook's own event.
+   */
+  function chooseEvent(next: string) {
+    setEvent(next);
+    if (draft !== null && draft.event === next) {
+      setMatcher(draft.matcher);
+    } else if (hookEvent(next).matches !== eventInfo.matches) {
+      setMatcher("");
+    }
   }
 
+  function submit() {
+    if (!canSubmit) {
+      return;
+    }
+    const input: HookInput = { scope, project: target.project, event, matcher: trimmedMatcher, handlerType, action: trimmedAction, timeout };
+    const label = hookLabel(event, trimmedMatcher);
+    if (editingEntity) {
+      onSubmit("Update hook", label, { change: "update-hook", entityId: editingEntity.id, input });
+    } else {
+      onSubmit("Add hook", label, { change: "create-hook", input });
+    }
+  }
+
+  const known = HOOK_EVENTS.some((item) => item.event === event);
+  const option = (item: { event: string }) => (
+    <option key={item.event} value={item.event}>
+      {item.event}
+    </option>
+  );
+
   return (
-    <Dialog title="New Hook" onClose={onClose}>
-      <div className="space-y-3 text-xs">
-        {onOpenCatalog && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border border-line bg-raised px-3 py-2">
-            <span className="font-sans text-xs text-dim">
-              Want to search community hooks on the web or GitHub?
-            </span>
-            <button
-              type="button"
-              onClick={onOpenCatalog}
-              className="border border-fg bg-bg px-2 py-0.5 text-xs font-semibold text-fg hover:bg-fg hover:text-bg"
-            >
-              SEARCH &amp; INSTALL HOOKS…
-            </button>
-          </div>
-        )}
-
-        <ScopePicker
-          scope={scope}
-          onScope={setScope}
-          project={project}
-          onProject={setProject}
-          projects={projects}
-          allowProjectLocal
-          labels={{
-            user: "ALL PROJECTS (~/.claude/settings.json)",
-            project: "PROJECT SHARED (.claude/settings.json)",
-            projectLocal: "PROJECT LOCAL (.claude/settings.local.json)",
-          }}
-        />
-
-        <div className="grid gap-3 sm:grid-cols-2">
-          <label className="block">
-            <span className="mb-1 block text-dim">LIFECYCLE EVENT *</span>
-            <select
-              value={event}
-              onChange={(e) => setEvent(e.target.value)}
-              className="w-full border border-line bg-raised px-2 py-1.5 text-xs text-fg"
-            >
-              {HOOK_EVENTS.map((item) => (
-                <option key={item.event} value={item.event}>
-                  {item.event}
-                </option>
-              ))}
-            </select>
-            <span className="mt-1 block font-sans text-[11px] text-dim">{eventInfo.summary}</span>
-          </label>
-
-          <div className="block">
-            <label className="block">
-              <span className="mb-1 block text-dim">
-                TOOL / EVENT MATCHER REGEX {eventInfo.usesMatcher ? "(EMPTY = ALL)" : "(NOT USED BY THIS EVENT)"}
-              </span>
-              <input
-                value={eventInfo.usesMatcher ? matcher : ""}
-                disabled={!eventInfo.usesMatcher}
-                onChange={(e) => setMatcher(e.target.value)}
-                placeholder="e.g. Bash or Edit|Write"
-                spellCheck={false}
-                className="w-full border border-line bg-raised px-2 py-1 text-sm text-fg disabled:opacity-50"
-              />
-            </label>
-            {eventInfo.usesMatcher && (
-              <div className="mt-1 flex flex-wrap gap-1">
-                {MATCHER_PRESETS.map((preset) => (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    onClick={() => setMatcher(preset.value)}
-                    className={`border px-1.5 py-0.5 text-[11px] ${
-                      matcher === preset.value ? "border-fg bg-fg text-bg font-semibold" : "border-line text-dim hover:text-fg"
-                    }`}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+    <Dialog
+      title={isEdit ? `Edit hook ${editingEntity.name}` : "New hook"}
+      description="A hook runs a command of yours at a set moment, for example before a tool is used."
+      onClose={onClose}
+      footer={
+        loadError ? (
+          <Button onClick={onClose}>Close</Button>
+        ) : (
+          <DialogActions onCancel={onClose} onSubmit={submit} disabled={!canSubmit}>
+            {isEdit ? "Review and update…" : "Review and add…"}
+          </DialogActions>
+        )
+      }
+    >
+      {loading ? (
+        <div role="status" aria-label="Loading the hook" className="space-y-2">
+          <div className="skeleton h-8 w-full" />
+          <div className="skeleton h-8 w-2/3" />
         </div>
+      ) : loadError ? (
+        <p role="alert" className="rounded-md bg-danger-soft px-3 py-2.5 text-[13px] text-danger">
+          {loadError}
+        </p>
+      ) : (
+        <div className="space-y-4">
+          {!isEdit && <CatalogHint what="hook" onOpen={onOpenCatalog} />}
+          <ScopePicker
+            scope={scope}
+            onScope={setScope}
+            project={project}
+            onProject={setProject}
+            projects={projects}
+            allowProjectLocal
+            paths={SETTINGS_PATHS}
+            label={isEdit ? "Saved in" : "Save to"}
+            locked={isEdit ? STAYS : undefined}
+          />
 
-        <div className="grid gap-3 sm:grid-cols-3">
-          <div className="sm:col-span-2">
-            <span className="mb-1 block text-dim">HANDLER TYPE</span>
-            <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label="Hook handler type">
-              {HANDLER_TYPES.map((item) => {
-                const active = handlerType === item.value;
-                return (
-                  <button
-                    key={item.value}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    onClick={() => setHandlerType(item.value)}
-                    className={`border px-2 py-1 ${
-                      active ? "border-fg bg-fg font-semibold text-bg" : "border-line bg-raised text-dim hover:text-fg"
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                );
-              })}
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="When it runs" required hint={eventInfo.summary}>
+              {(id, describedBy) => (
+                <Select id={id} aria-describedby={describedBy} value={event} onChange={(change) => chooseEvent(change.target.value)}>
+                  {/* An event this version does not know is kept as it is, and offered so it can stay chosen. */}
+                  {!known && option({ event })}
+                  <optgroup label="Most used">{HOOK_EVENTS.slice(0, COMMON_EVENTS).map(option)}</optgroup>
+                  <optgroup label="Every other event">{HOOK_EVENTS.slice(COMMON_EVENTS).map(option)}</optgroup>
+                </Select>
+              )}
+            </Field>
+
+            <div>
+              <Field
+                label={forTools ? "For tools matching" : "Only when matching"}
+                hint={
+                  !usesMatcher
+                    ? "This event has nothing to match: it runs every time."
+                    : forTools
+                      ? "A regular expression on the tool's name. Empty means every tool."
+                      : "A regular expression on what the event reports. Empty means every time."
+                }
+              >
+                {(id, describedBy) => (
+                  <Input
+                    id={id}
+                    aria-describedby={describedBy}
+                    value={usesMatcher ? matcher : ""}
+                    disabled={!usesMatcher}
+                    onChange={(change) => setMatcher(change.target.value)}
+                    placeholder={forTools ? "Every tool" : "Every time"}
+                  />
+                )}
+              </Field>
+              {forTools && (
+                <div className="mt-1.5 flex flex-wrap gap-1">
+                  {MATCHER_PRESETS.map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      aria-pressed={matcher === preset.value}
+                      onClick={() => setMatcher(preset.value)}
+                      className={`h-6 rounded-md border px-2 text-[11px] transition-colors duration-150 ${
+                        matcher === preset.value ? "border-primary bg-primary text-on-primary" : "border-line text-dim hover:text-fg"
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 
-          <label className="block">
-            <span className="mb-1 block text-dim">TIMEOUT SECONDS (OPTIONAL)</span>
-            <input
-              value={timeoutText}
-              onChange={(e) => setTimeoutText(e.target.value)}
-              inputMode="numeric"
-              placeholder="15"
-              className="w-full border border-line bg-raised px-2 py-1 text-xs text-fg"
-            />
-          </label>
-        </div>
+          <div>
+            <p className="mb-1 text-xs font-medium text-dim">What it does</p>
+            <Segmented label="What the hook does" value={handlerType} onChange={setHandlerType} options={HANDLERS} size="sm" />
+          </div>
 
-        <label className="block">
-          <span className="mb-1 block text-dim">{handlerInfo.fieldLabel}</span>
-          <textarea
-            value={action}
-            onChange={(e) => setAction(e.target.value)}
-            rows={3}
-            spellCheck={false}
-            placeholder={handlerInfo.placeholder}
-            className="w-full border border-line bg-raised p-2 font-mono text-[13px] text-fg"
-          />
-        </label>
+          <Field label={handler.field} required error={badUrl ? "A webhook address starts with http:// or https://." : null}>
+            {(id, describedBy) => (
+              <Textarea
+                id={id}
+                aria-describedby={describedBy}
+                value={action}
+                onChange={(change) => setAction(change.target.value)}
+                rows={3}
+                placeholder={handler.placeholder}
+              />
+            )}
+          </Field>
 
-        <div>
-          <span className="mb-1 block text-dim">SETTINGS.JSON MERGE PREVIEW (EXISTING KEYS PRESERVED)</span>
-          <pre className="max-h-36 overflow-auto border border-line bg-raised p-2 font-mono text-[11px] text-dim">
-            {jsonPreview}
-          </pre>
-        </div>
+          {hasHidden && (
+            <p className="flex items-start gap-2 rounded-md bg-raised px-2.5 py-2 text-xs text-dim">
+              <KeyRound size={13} aria-hidden="true" className="mt-0.5 shrink-0" />
+              <span>
+                Hidden values (<code className="text-fg">{MASK}</code>) stay as they are on disk. Type over one to replace it.
+              </span>
+            </p>
+          )}
 
-        <div className="flex justify-end gap-3 pt-2">
-          <ActionButton onClick={onClose}>CANCEL</ActionButton>
-          <ActionButton disabled={!canSubmit} onClick={handleSubmit}>
-            REVIEW &amp; ADD HOOK
-          </ActionButton>
+          <MoreOptions summary="Timeout and the settings entry">
+            <Field label="Timeout in seconds" hint="Leave empty for Claude Code's default." className="max-w-48">
+              {(id, describedBy) => (
+                <Input id={id} aria-describedby={describedBy} value={timeoutText} onChange={(change) => setTimeoutText(change.target.value)} inputMode="numeric" />
+              )}
+            </Field>
+            <div>
+              <p className="mb-1 text-xs font-medium text-dim">{isEdit ? "The hook as it will stand in the settings file" : "What is merged into the settings file"}</p>
+              <pre className="max-h-40 overflow-auto rounded-md border border-line bg-raised p-2.5 text-xs">{jsonPreview}</pre>
+              <p className="mt-1 text-xs text-dim">
+                {isEdit ? "Fields of this hook that the form does not show are kept, and so is every other key in the file." : "Every other key in the file stays as it is."}
+              </p>
+            </div>
+          </MoreOptions>
+
+          {isEdit && unchanged && <p className="text-xs text-dim">Nothing is changed yet.</p>}
         </div>
-      </div>
+      )}
     </Dialog>
   );
 }

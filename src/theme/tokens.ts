@@ -1,89 +1,176 @@
-// The two WebTUI / Monospace Web themes. This file is the single source of
-// truth for colour: `applyTheme` copies the values into CSS variables, and
+// The light and dark themes. This file is the single source of truth for
+// colour: `applyTheme` copies the values into CSS variables, and
 // `contrast.test.ts` checks every text/background pair against WCAG thresholds.
 
-export type ThemeName = "dark" | "paper";
+export type ThemeName = "light" | "dark";
+/** What the user picked. `system` follows the operating system. */
+export type ThemeMode = ThemeName | "system";
 
 export interface ThemeTokens {
-  /** Screen background. Near-black, never pure #000 in dark mode. */
+  /** The window behind everything. Never pure black in the dark theme. */
   bg: string;
-  /** Background of selected rows and raised strips. */
-  bgRaised: string;
+  /** The navigation sidebar and the status bar. */
+  sidebar: string;
+  /** Cards, dialogs and menus. */
+  surface: string;
+  /** Inputs, code blocks, the track of a segmented control, hovered rows. */
+  raised: string;
   /** Primary text. */
   fg: string;
-  /** Secondary text: labels, hints, inactive entries. */
+  /** Secondary text: labels, hints, metadata. */
   fgDim: string;
-  /** Highlights, warnings, the focus ring. */
+  /** Hairline dividers and card edges. Decoration only, so it may be faint. */
+  line: string;
+  /** Edges that identify a control (inputs, checkboxes). At least 3:1. */
+  lineStrong: string;
+  /** The main action and the selected navigation entry. */
+  primary: string;
+  /** Text on `primary`. */
+  onPrimary: string;
+  /** Links, the focus ring, project scope. */
   accent: string;
-  /** Third colour: project scope, links, a second data series. */
-  cyan: string;
-  /** Reserved for errors and destructive actions. Always paired with a text label. */
+  accentSoft: string;
+  success: string;
+  successSoft: string;
+  warn: string;
+  warnSoft: string;
+  /** Errors and destructive actions. Always paired with a text label. */
   danger: string;
-  /** 1px panel borders and dividers. */
-  border: string;
+  dangerSoft: string;
+  /** Plugin scope. */
+  violet: string;
+  violetSoft: string;
+  /** Project-local scope. */
+  teal: string;
+  tealSoft: string;
 }
 
 export const THEMES: Record<ThemeName, ThemeTokens> = {
-  // WebTUI neutral dark: crisp monospace contrast without phosphor tint or CRT scanlines.
-  dark: {
-    bg: "#111315",
-    bgRaised: "#191D21",
-    fg: "#E6EDF3",
-    fgDim: "#9DA7B3",
-    accent: "#F0B429",
-    cyan: "#56D4DD",
-    danger: "#FF7B72",
-    border: "#65707C",
+  light: {
+    bg: "#FAFAFA",
+    sidebar: "#F3F3F2",
+    surface: "#FFFFFF",
+    raised: "#F0F0EF",
+    fg: "#0A0A0A",
+    fgDim: "#5C5C59",
+    line: "#E6E6E4",
+    lineStrong: "#858582",
+    primary: "#0A0A0A",
+    onPrimary: "#FFFFFF",
+    accent: "#1D4ED8",
+    accentSoft: "#E6EDFE",
+    success: "#166534",
+    successSoft: "#E1F4E7",
+    warn: "#8A4B00",
+    warnSoft: "#FAEFD9",
+    danger: "#B42318",
+    dangerSoft: "#FCE7E5",
+    violet: "#6D28D9",
+    violetSoft: "#EFE8FE",
+    teal: "#0F6B64",
+    tealSoft: "#DBF3F0",
   },
-  // Monospace Web paper: dark ink on off-white, for bright rooms and screen sharing.
-  paper: {
-    bg: "#F4F1E8",
-    bgRaised: "#EBE7DB",
-    fg: "#141A16",
-    fgDim: "#3D4D42",
-    accent: "#8A4B00",
-    cyan: "#005F73",
-    danger: "#A4161A",
-    border: "#6B7870",
+  dark: {
+    bg: "#0A0A0B",
+    sidebar: "#0F0F10",
+    surface: "#141415",
+    raised: "#1E1E20",
+    fg: "#EDEDED",
+    fgDim: "#A3A3A8",
+    line: "#27272A",
+    lineStrong: "#77777D",
+    primary: "#EDEDED",
+    onPrimary: "#0A0A0B",
+    accent: "#84ADFF",
+    accentSoft: "#162544",
+    success: "#4ADE80",
+    successSoft: "#0F2A1B",
+    warn: "#FBBF24",
+    warnSoft: "#33260A",
+    danger: "#FF8A80",
+    dangerSoft: "#3A1614",
+    violet: "#C4B5FD",
+    violetSoft: "#2A1F4D",
+    teal: "#5EEAD4",
+    tealSoft: "#0E2F2B",
   },
 };
 
-export const THEME_NAMES: ThemeName[] = ["dark", "paper"];
+export const THEME_NAMES: ThemeName[] = ["light", "dark"];
+export const THEME_MODES: ThemeMode[] = ["light", "dark", "system"];
 
 const CSS_VARIABLES: Record<keyof ThemeTokens, string> = {
   bg: "--bg",
-  bgRaised: "--bg-raised",
+  sidebar: "--sidebar",
+  surface: "--surface",
+  raised: "--raised",
   fg: "--fg",
   fgDim: "--fg-dim",
+  line: "--line",
+  lineStrong: "--line-strong",
+  primary: "--primary",
+  onPrimary: "--on-primary",
   accent: "--accent",
-  cyan: "--cyan",
+  accentSoft: "--accent-soft",
+  success: "--success",
+  successSoft: "--success-soft",
+  warn: "--warn",
+  warnSoft: "--warn-soft",
   danger: "--danger",
-  border: "--border",
+  dangerSoft: "--danger-soft",
+  violet: "--violet",
+  violetSoft: "--violet-soft",
+  teal: "--teal",
+  tealSoft: "--teal-soft",
 };
 
 const THEME_KEY = "agentropy.theme";
+const DARK_QUERY = "(prefers-color-scheme: dark)";
 
-export function isThemeName(value: unknown): value is ThemeName {
-  return typeof value === "string" && (THEME_NAMES as string[]).includes(value);
+export function isThemeMode(value: unknown): value is ThemeMode {
+  return typeof value === "string" && (THEME_MODES as string[]).includes(value);
 }
 
-export function applyTheme(name: ThemeName): void {
+function systemPrefersDark(): boolean {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia(DARK_QUERY).matches;
+}
+
+/** The theme a mode shows right now. */
+export function resolveTheme(mode: ThemeMode, prefersDark: boolean = systemPrefersDark()): ThemeName {
+  if (mode === "system") {
+    return prefersDark ? "dark" : "light";
+  }
+  return mode;
+}
+
+export function applyTheme(mode: ThemeMode): void {
+  const name = resolveTheme(mode);
   const root = document.documentElement;
   const tokens = THEMES[name];
   for (const key of Object.keys(CSS_VARIABLES) as (keyof ThemeTokens)[]) {
     root.style.setProperty(CSS_VARIABLES[key], tokens[key]);
   }
   root.dataset.theme = name;
-  root.style.colorScheme = name === "paper" ? "light" : "dark";
+  root.style.colorScheme = name;
 }
 
-export function loadTheme(): ThemeName {
+/** Call `onChange` whenever the operating system switches between light and dark. */
+export function watchSystemTheme(onChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => {};
+  }
+  const query = window.matchMedia(DARK_QUERY);
+  query.addEventListener("change", onChange);
+  return () => query.removeEventListener("change", onChange);
+}
+
+export function loadTheme(): ThemeMode {
   const saved = safeGet(THEME_KEY);
-  return isThemeName(saved) ? saved : "dark";
+  return isThemeMode(saved) ? saved : "system";
 }
 
-export function saveTheme(name: ThemeName): void {
-  safeSet(THEME_KEY, name);
+export function saveTheme(mode: ThemeMode): void {
+  safeSet(THEME_KEY, mode);
 }
 
 function safeGet(key: string): string | null {

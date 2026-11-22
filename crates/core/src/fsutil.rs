@@ -1,15 +1,31 @@
 //! Small file-system helpers. All of them only read, and none follow symlinks
 //! while walking, so a link cycle cannot hang a scan.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::{LazyLock, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirStats {
     pub bytes: u64,
     pub files: u64,
+    /// When anything under the path last changed: the latest modification
+    /// time of its files and folders. A folder's own time moves when a file
+    /// in it is added, removed or renamed.
+    pub newest: Option<SystemTime>,
+}
+
+impl DirStats {
+    fn saw(&mut self, modified: std::io::Result<SystemTime>) {
+        if let Ok(modified) = modified
+            && self.newest.is_none_or(|newest| modified > newest)
+        {
+            self.newest = Some(modified);
+        }
+    }
 }
 
 /// Total size and file count under `path` (a file counts as itself).
@@ -21,8 +37,12 @@ pub fn dir_stats(path: &Path) -> DirStats {
         Ok(meta) if meta.is_file() => {
             stats.bytes = meta.len();
             stats.files = 1;
+            stats.saw(meta.modified());
         }
-        Ok(meta) if meta.is_dir() => walk(path, &mut stats),
+        Ok(meta) if meta.is_dir() => {
+            stats.saw(meta.modified());
+            walk(path, &mut stats);
+        }
         _ => {}
     }
     stats
@@ -39,9 +59,13 @@ fn walk(dir: &Path, stats: &mut DirStats) {
         if file_type.is_symlink() {
             continue;
         }
+        let meta = entry.metadata();
+        if let Ok(meta) = &meta {
+            stats.saw(meta.modified());
+        }
         if file_type.is_dir() {
             walk(&entry.path(), stats);
-        } else if let Ok(meta) = entry.metadata() {
+        } else if let Ok(meta) = meta {
             stats.bytes += meta.len();
             stats.files += 1;
         }
@@ -86,6 +110,10 @@ fn copy_dir(source: &Path, target: &Path, stats: &mut DirStats) -> io::Result<()
 /// Move a file or a folder. A plain rename when both ends are on the same
 /// volume; otherwise a copy that is checked for completeness before the
 /// source is removed.
+///
+/// A failed move loses nothing. Either the source is whole again and nothing
+/// is left at `target`, or, when the source could not be made whole, `target`
+/// still holds the complete copy.
 pub fn move_tree(source: &Path, target: &Path) -> io::Result<DirStats> {
     let before = dir_stats(source);
     if let Some(parent) = target.parent() {
@@ -94,15 +122,56 @@ pub fn move_tree(source: &Path, target: &Path) -> io::Result<DirStats> {
     if fs::rename(source, target).is_ok() {
         return Ok(before);
     }
-    let copied = copy_tree(source, target)?;
+    let copied = match copy_tree(source, target) {
+        Ok(copied) => copied,
+        Err(error) => {
+            // The source is untouched: drop the unfinished copy.
+            let _ = remove_tree(target);
+            return Err(error);
+        }
+    };
     if copied.bytes != before.bytes || copied.files != before.files {
         let _ = remove_tree(target);
         return Err(io::Error::other(
             "the files changed while they were being moved",
         ));
     }
-    remove_tree(source)?;
+    if let Err(error) = remove_tree(source) {
+        // Removing a folder is not all-or-nothing: a file that another program
+        // holds open, or a terminal standing in the folder, stops it part way
+        // with some files already gone. The copy is complete, so put back what
+        // is missing. Only then is the copy no longer needed.
+        if restore_missing(target, source).is_ok() {
+            let _ = remove_tree(target);
+        }
+        return Err(error);
+    }
     Ok(copied)
+}
+
+/// Copy back whatever is under `from` but no longer under `to`. What is still
+/// at `to` is left alone: it may be the very file another program holds open.
+fn restore_missing(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::metadata(from)?.is_file() {
+        if !to.exists() {
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(from, to)?;
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let destination = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            restore_missing(&entry.path(), &destination)?;
+        } else if !destination.exists() {
+            fs::copy(entry.path(), &destination)?;
+        }
+    }
+    Ok(())
 }
 
 /// Remove a file or a whole folder.
@@ -200,9 +269,76 @@ pub fn normalize_lf(text: &str) -> String {
 }
 
 /// Content hash combining FNV-1a and byte length on LF-normalised text.
+///
+/// A byte-order mark at the start is not part of the text: some readers drop
+/// it and some keep it, and both must arrive at the same hash for a file.
 pub fn content_hash(text: &str) -> String {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let normalized = normalize_lf(text);
     format!("{}-{}", fnv1a(&normalized), normalized.len())
+}
+
+/// Whether a file or folder name means the same thing on every system.
+///
+/// Windows drops dots and spaces at the end of a name, so `SKILL.md.` lands
+/// on `SKILL.md`; it reserves device names such as `NUL` and `COM1`, with any
+/// extension; and it refuses a handful of characters. A name that fails here
+/// is not written, on any system, so that what was reviewed is what lands.
+pub fn is_portable_name(name: &str) -> bool {
+    if name.is_empty() || name.ends_with(['.', ' ']) || name.starts_with(' ') {
+        return false;
+    }
+    if name.chars().any(|c| {
+        c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\' | '/')
+    }) {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end()
+        .to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.ends_with(|c: char| c.is_ascii_digit() && c != '0'));
+    !device
+}
+
+/// Hashes worked out by an earlier scan, by folder, with what the folder
+/// looked like then.
+static HASHED_BEFORE: LazyLock<Mutex<HashMap<PathBuf, HashedFolder>>> =
+    LazyLock::new(Default::default);
+
+/// What a folder looked like when it was hashed, and the hash.
+type HashedFolder = (DirStats, Option<String>);
+
+/// [`dir_content_hash`] for a scan, which hashes the same folders again and
+/// again. Hashing reads every file; this reads them only when the folder
+/// changed: a different size, file count or latest modification time.
+///
+/// It is a shortcut for display and grouping. Anything that removes files on
+/// the strength of a hash works it out afresh with [`dir_content_hash`].
+pub fn dir_content_hash_for_scan(dir: &Path, stats: &DirStats) -> Option<String> {
+    if stats.newest.is_some() {
+        let hashed = HASHED_BEFORE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((seen, hash)) = hashed.get(dir)
+            && seen == stats
+        {
+            return hash.clone();
+        }
+    }
+    let hash = dir_content_hash(dir);
+    // Only what stood still while it was read is remembered.
+    if stats.newest.is_some() && dir_stats(dir) == *stats {
+        let mut hashed = HASHED_BEFORE.lock().unwrap_or_else(|p| p.into_inner());
+        if hashed.len() >= 50_000 {
+            hashed.clear();
+        }
+        hashed.insert(dir.to_path_buf(), (*stats, hash.clone()));
+    }
+    hash
 }
 
 /// Deterministic hash of every non-hidden regular file inside a directory,
@@ -292,5 +428,151 @@ mod tests {
     fn content_hash_normalises_line_endings() {
         assert_eq!(content_hash("a\r\nb\r\n"), content_hash("a\nb\n"));
         assert_ne!(content_hash("a\nb"), content_hash("a\nc"));
+        // A byte-order mark is not content.
+        assert_eq!(content_hash("\u{feff}a\nb\n"), content_hash("a\nb\n"));
+    }
+
+    #[test]
+    fn a_scan_hashes_a_folder_again_only_when_it_changed() {
+        let dir = scratch("hash-memory");
+        std::fs::write(dir.join("SKILL.md"), "one").unwrap();
+        let first = dir_content_hash_for_scan(&dir, &dir_stats(&dir));
+        assert_eq!(first, dir_content_hash(&dir));
+        assert_eq!(dir_content_hash_for_scan(&dir, &dir_stats(&dir)), first);
+
+        // A change of content, even of the same length, is seen: the file's time moves.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("SKILL.md"), "two").unwrap();
+        let second = dir_content_hash_for_scan(&dir, &dir_stats(&dir));
+        assert_ne!(second, first);
+        assert_eq!(second, dir_content_hash(&dir));
+
+        // So is a rename, which changes no file: the folder's own time moves.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::rename(dir.join("SKILL.md"), dir.join("OTHER.md")).unwrap();
+        let third = dir_content_hash_for_scan(&dir, &dir_stats(&dir));
+        assert_ne!(third, second);
+        assert_eq!(third, dir_content_hash(&dir));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn names_that_windows_would_change_are_not_portable() {
+        for good in [
+            "SKILL.md",
+            "notes.txt",
+            ".hidden",
+            "a b.md",
+            "com10.txt",
+            "console.md",
+        ] {
+            assert!(is_portable_name(good), "{good}");
+        }
+        for bad in [
+            "",
+            "SKILL.md.",
+            "SKILL.md ",
+            " lead.md",
+            "a:b",
+            "what?.md",
+            "NUL",
+            "nul.txt",
+            "COM1",
+            "lpt9.md",
+            "aux",
+            "a\\b",
+            "a/b",
+            "tab\there",
+        ] {
+            assert!(!is_portable_name(bad), "{bad:?}");
+        }
+    }
+
+    const SKILL_FILES: [&str; 5] = [
+        "SKILL.md",
+        "a-first.txt",
+        "m-held.txt",
+        "z-last.txt",
+        "references/notes.md",
+    ];
+
+    /// An empty folder of this test's own under the system temp folder.
+    fn scratch(name: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("agentropy-fsutil-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// A skill folder with several files and a subfolder.
+    fn skill_folder(root: &Path) -> PathBuf {
+        let skill = root.join("skill");
+        fs::create_dir_all(skill.join("references")).unwrap();
+        for name in SKILL_FILES {
+            fs::write(skill.join(name), format!("content of {name}")).unwrap();
+        }
+        skill
+    }
+
+    #[test]
+    fn restore_missing_puts_back_only_what_is_gone() {
+        let root = scratch("restore");
+        let copy = skill_folder(&root);
+        let original = root.join("original");
+        fs::create_dir_all(&original).unwrap();
+        fs::write(original.join("m-held.txt"), "still here").unwrap();
+
+        restore_missing(&copy, &original).unwrap();
+
+        for name in SKILL_FILES {
+            let expected = if name == "m-held.txt" {
+                "still here".to_string()
+            } else {
+                format!("content of {name}")
+            };
+            assert_eq!(
+                fs::read_to_string(original.join(name)).unwrap(),
+                expected,
+                "{name}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Windows will not rename a folder, or delete a file, that another
+    /// program holds open. The move then falls back to copy-and-remove, and
+    /// the removal stops part way with some files already gone.
+    #[cfg(windows)]
+    #[test]
+    fn a_move_stopped_by_a_file_held_open_loses_nothing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ: u32 = 1;
+
+        let root = scratch("held");
+        let source = skill_folder(&root);
+        let target = root.join("trash").join("skill");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ)
+            .open(source.join("m-held.txt"))
+            .unwrap();
+
+        let outcome = move_tree(&source, &target);
+        drop(held);
+
+        assert!(
+            outcome.is_err(),
+            "a folder with a held file cannot be moved"
+        );
+        for name in SKILL_FILES {
+            assert_eq!(
+                fs::read_to_string(source.join(name)).unwrap(),
+                format!("content of {name}"),
+                "{name} is still in place"
+            );
+        }
+        assert!(!target.exists(), "no copy is left once the source is whole");
+        let _ = fs::remove_dir_all(&root);
     }
 }

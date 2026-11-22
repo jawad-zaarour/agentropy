@@ -58,15 +58,43 @@ export function splitFrontmatter(raw: string): ParsedMarkdown {
   return { frontmatter, body };
 }
 
-function unquote(value: string): string {
-  if (value.length >= 2) {
-    const first = value[0];
-    const last = value[value.length - 1];
-    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-      return value.slice(1, -1);
-    }
+/**
+ * The text of a scalar: quotes removed, and what they escape undone. YAML
+ * escapes with a backslash inside double quotes, and doubles a single quote
+ * inside single quotes; a plain scalar is taken as it is. This is the same
+ * reading as `unquote` in the core's `frontmatter.rs`.
+ */
+export function unquote(value: string): string {
+  if (value.length < 2) {
+    return value;
   }
-  return value;
+  const first = value[0];
+  const last = value[value.length - 1];
+  const inner = value.slice(1, -1);
+  if (first === "'" && last === "'") {
+    return inner.replace(/''/g, "'");
+  }
+  if (first !== '"' || last !== '"') {
+    return value;
+  }
+  let text = "";
+  for (let i = 0; i < inner.length; i += 1) {
+    const char = inner[i];
+    if (char !== "\\") {
+      text += char;
+      continue;
+    }
+    i += 1;
+    if (i >= inner.length) {
+      // A lone backslash at the end stays a backslash.
+      text += "\\";
+      break;
+    }
+    const escaped = inner[i];
+    // An escaped quote, backslash or slash, and anything unknown: the character itself.
+    text += escaped === "n" ? "\n" : escaped === "t" ? "\t" : escaped === "r" ? "\r" : escaped;
+  }
+  return text;
 }
 
 export function countLines(text: string): number {

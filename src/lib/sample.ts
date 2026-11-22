@@ -25,7 +25,12 @@ import type {
   TrashEntry,
 } from "./api";
 import type { Edge } from "./bindings/Edge";
+import type { HookHandlerType } from "./bindings/HookHandlerType";
+import type { HookInput } from "./bindings/HookInput";
+import type { SessionPage } from "./bindings/SessionPage";
+import type { SessionTurn } from "./bindings/SessionTurn";
 import type { ToolCommand } from "./bindings/ToolCommand";
+import { MASK, maskArgs, maskUrl, unmaskArgs, unmaskUrl } from "./mask";
 
 const HOME = "C:\\Users\\sample";
 const NOW = Date.UTC(2026, 10, 19, 12, 0);
@@ -57,6 +62,32 @@ function entity(kind: Kind, name: string, extra: Partial<Entity> = {}): Entity {
 const PROJECTS = ["storefront", "billing-api", "docs-site", "ml-notebooks", "infra", "old-prototype"];
 // Sessions are spread unevenly, as on a real machine: a third belong to the first project.
 const SPREAD = [0, 1, 0, 2, 3, 0, 1, 4, 5, 0, 2, 1];
+const SESSIONS = 64;
+/** The project whose folder is gone was last used months ago: days before NOW. */
+const LONG_AGO = [96.3, 99.1, 103.4, 110.2, 118.5];
+
+/**
+ * How many days before NOW each recent session was last active, newest first.
+ * Work comes in bursts on weekdays, rarely at a weekend, and thins out further
+ * back, as on a real machine.
+ */
+function sessionAges(count: number): number[] {
+  const ages: number[] = [];
+  for (let day = 0; ages.length < count; day += 1) {
+    const weekday = new Date(NOW - day * DAY).getUTCDay();
+    const weekend = weekday === 0 || weekday === 6;
+    const busy = [3, 1, 2, 5, 0, 2, 4, 1, 0, 3][day % 10];
+    const sessions = weekend ? Number(day % 14 === 5) : day < 28 ? busy : day % 3 === 0 ? Math.min(busy, 2) : 0;
+    for (let nth = 0; nth < sessions && ages.length < count; nth += 1) {
+      ages.push(day + nth * 0.11);
+    }
+  }
+  return ages;
+}
+
+function megabytes(bytes: number): string {
+  return `${(bytes / 1_048_576).toFixed(1)} MB`;
+}
 
 function buildEntities(): Entity[] {
   serial = 0;
@@ -72,15 +103,16 @@ function buildEntities(): Entity[] {
         description: `C:\\work\\${name}`,
         source: { path: `C:\\work\\${name}`, pointer: null },
         status: gone ? "orphaned" : "active",
-        sizeBytes: (index + 1) * 18_500_000,
+        // Size, session count and last activity are filled in from the sessions below.
+        sizeBytes: 0,
         modifiedMs: null,
         attrs: {
           path: `C:\\work\\${name}`,
           folderExists: !gone,
           knownFrom: ["state", "transcripts"],
-          sessions: 4 + index * 3,
-          transcriptBytes: (index + 1) * 18_500_000,
-          lastActivity: new Date(NOW - index * 3 * DAY).toISOString(),
+          sessions: 0,
+          transcriptBytes: 0,
+          lastActivity: null,
           autoMemory: index % 2 === 0,
         },
       }),
@@ -88,18 +120,27 @@ function buildEntities(): Entity[] {
   });
 
   const titles = ["Fix the login redirect", "Add CSV export", "Refactor the price rules", "Investigate flaky test", "Write the migration", "Review the PR"];
-  for (let i = 0; i < 64; i += 1) {
+  const recent = sessionAges(SESSIONS);
+  let recentUsed = 0;
+  let longAgoUsed = 0;
+  for (let i = 0; i < SESSIONS; i += 1) {
     const project = PROJECTS[SPREAD[i % SPREAD.length]];
+    const age = project === "old-prototype" ? LONG_AGO[longAgoUsed++ % LONG_AGO.length] : recent[recentUsed++];
+    const lastActive = NOW - age * DAY;
+    // Most sessions last under four hours; a few are picked up again the next day.
+    const minutes = 20 + ((i * 53) % 200) + (i % 9 === 4 ? 26 * 60 : 0);
     items.push(
       entity("session", `${titles[i % titles.length]} #${i + 1}`, {
         scope: "project",
         project: projectKey(project),
         source: { path: `${HOME}\\.claude\\projects\\C--work-${project}\\${i.toString(16).padStart(8, "0")}.jsonl`, pointer: null },
         sizeBytes: 220_000 + i * 97_531,
-        modifiedMs: NOW - i * 0.6 * DAY,
+        modifiedMs: lastActive,
         attrs: {
           sessionId: `${i.toString(16).padStart(8, "0")}-0000-4000-8000-000000000000`,
           cwd: `C:\\work\\${project}`,
+          started: new Date(lastActive - minutes * 60_000).toISOString(),
+          lastActivity: new Date(lastActive).toISOString(),
           userMessages: 6 + (i % 20),
           assistantMessages: 9 + (i % 31),
           records: 120 + i * 7,
@@ -111,9 +152,16 @@ function buildEntities(): Entity[] {
     );
   }
 
+  // A project is what its sessions add up to: how many, how large, and when the last one ended.
   for (const item of items) {
     if (item.kind === "project") {
-      item.attrs.sessions = items.filter((other) => other.kind === "session" && other.project === item.project).length;
+      const sessions = items.filter((other) => other.kind === "session" && other.project === item.project);
+      const bytes = sessions.reduce((sum, session) => sum + session.sizeBytes, 0);
+      const last = sessions.reduce((latest, session) => Math.max(latest, session.modifiedMs ?? 0), 0);
+      item.sizeBytes = bytes;
+      item.attrs.sessions = sessions.length;
+      item.attrs.transcriptBytes = bytes;
+      item.attrs.lastActivity = last > 0 ? new Date(last).toISOString() : null;
     }
   }
 
@@ -127,17 +175,29 @@ function buildEntities(): Entity[] {
     ["figma-to-code", "plugin", "Turns a Figma frame into components."],
     ["diagram", "plugin", "Draws architecture diagrams."],
   ];
-  for (const [name, scope, description] of skills) {
+  const skillFolder = (name: string, project: string | null) =>
+    project === null ? `${HOME}\\.claude\\skills\\${name}` : `C:\\work\\${project}\\.claude\\skills\\${name}`;
+  // A skill's size follows from its content, so identical copies weigh the same wherever they are.
+  const skillBytes = (name: string, description: string) => 1024 * (2 + ((name.length * 7 + description.length) % 9));
+  const addSkill = (name: string, scope: Scope, description: string, project: string | null) => {
+    const folder = skillFolder(name, project);
     items.push(
       entity("skill", name, {
         scope,
         description,
-        project: scope === "project" ? projectKey("storefront") : null,
-        source: { path: `${HOME}\\.claude\\skills\\${name}\\SKILL.md`, pointer: null },
-        attrs: { folder: `${HOME}\\.claude\\skills\\${name}`, files: 3, ...(scope === "plugin" ? { plugin: "design@official" } : {}) },
+        project: project === null ? null : projectKey(project),
+        source: { path: `${folder}\\SKILL.md`, pointer: null },
+        sizeBytes: skillBytes(name, description),
+        attrs: { folder, files: 3, ...(scope === "plugin" ? { plugin: "design@official" } : {}) },
       }),
     );
+  };
+  for (const [name, scope, description] of skills) {
+    addSkill(name, scope, description, scope === "project" ? "storefront" : null);
   }
+  // The same skill copied into a second project, and a same-name skill that has drifted.
+  addSkill("api-conventions", "project", "House rules for REST endpoints in this repo.", "billing-api");
+  addSkill("deploy-checklist", "project", "Pre-deployment checks for the infrastructure repo.", "infra");
 
   items.push(entity("memory", "CLAUDE.md", { description: null, source: { path: `${HOME}\\.claude\\CLAUDE.md`, pointer: null } }));
   for (const project of PROJECTS.slice(0, 4)) {
@@ -150,7 +210,7 @@ function buildEntities(): Entity[] {
   items.push(entity("agent", "researcher", { scope: "project", project: projectKey("docs-site"), description: "Finds and summarises sources." }));
 
   items.push(entity("hook", "PreToolUse [Bash]", { description: "node scripts/check-command.js", sizeBytes: 0, source: { path: `${HOME}\\.claude\\settings.json`, pointer: "/hooks/PreToolUse/0/hooks/0" }, attrs: { event: "PreToolUse", matcher: "Bash", type: "command", action: "node scripts/check-command.js" } }));
-  items.push(entity("hook", "Stop", { scope: "project", project: projectKey("storefront"), description: "npm run lint", sizeBytes: 0, attrs: { event: "Stop", matcher: "", type: "command", action: "npm run lint" } }));
+  items.push(entity("hook", "Stop", { scope: "project", project: projectKey("storefront"), description: "npm run lint", sizeBytes: 0, source: { path: "C:\\work\\storefront\\.claude\\settings.json", pointer: "/hooks/Stop/0/hooks/0" }, attrs: { event: "Stop", matcher: "", type: "command", action: "npm run lint" } }));
 
   const servers: [string, Scope, Status, string][] = [
     ["filesystem", "user", "active", "npx -y @modelcontextprotocol/server-filesystem C:\\work"],
@@ -158,6 +218,12 @@ function buildEntities(): Entity[] {
     ["search", "project", "active", "https://mcp.example.invalid/search"],
     ["legacy-db", "project-local", "disabled", "node legacy-db.js"],
   ];
+  // Where Claude Code keeps a server depends on its scope: the project's own
+  // `.mcp.json` when it is shared, otherwise `~/.claude.json` (under the project's entry for Local).
+  const serverSource = (name: string, scope: Scope) =>
+    scope === "project"
+      ? { path: "C:\\work\\billing-api\\.mcp.json", pointer: `/mcpServers/${name}` }
+      : { path: `${HOME}\\.claude.json`, pointer: scope === "user" ? `/mcpServers/${name}` : `/projects/C:~1work~1billing-api/mcpServers/${name}` };
   for (const [name, scope, status, description] of servers) {
     items.push(
       entity("mcp-server", name, {
@@ -166,7 +232,7 @@ function buildEntities(): Entity[] {
         description,
         sizeBytes: 0,
         project: scope === "user" ? null : projectKey("billing-api"),
-        source: { path: `${HOME}\\.claude.json`, pointer: `/mcpServers/${name}` },
+        source: serverSource(name, scope),
         attrs: { transport: description.startsWith("http") ? "http" : "stdio", envNames: name === "postgres" ? ["DATABASE_URL"] : [], headerNames: [] },
       }),
     );
@@ -210,8 +276,57 @@ function buildEntities(): Entity[] {
       }
     });
 
-  return items;
+  return [...items, ...created].map((item) => {
+    const edit = edits.get(item.id);
+    return edit ? { ...item, ...edit } : item;
+  });
 }
+
+/** Items made by a pretend create, install or copy, so those flows can be followed to the end in a browser. */
+let created: Entity[] = [];
+/** What a pretend edit changed about an item that stays where it is (a hook), by item id. */
+const edits = new Map<string, Partial<Entity>>();
+/** What a hook runs "on disk", secrets included, when that differs from what the lists show. */
+const hookActions = new Map<string, string>();
+
+/** What a sample server holds "on disk", secrets included. The edit form is given the masked form, as in the app. */
+interface ServerOnDisk {
+  command: string | null;
+  args: string[];
+  url: string | null;
+  env: string[];
+  headers: string[];
+}
+
+const SERVERS_ON_DISK: Record<string, ServerOnDisk> = {
+  filesystem: { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "C:\\work"], url: null, env: [], headers: [] },
+  postgres: { command: "uvx", args: ["postgres-mcp", "--api-key", "sample-key-1234"], url: null, env: ["DATABASE_URL"], headers: [] },
+  search: { command: null, args: [], url: "https://mcp.example.invalid/search?key=sample-key", env: [], headers: [] },
+  "legacy-db": { command: "node", args: ["legacy-db.js"], url: null, env: [], headers: [] },
+};
+/** Servers added or edited in this session, by item id. */
+const savedServers = new Map<string, ServerOnDisk>();
+
+function serverOnDisk(item: Entity | undefined): ServerOnDisk {
+  return (
+    (item && (savedServers.get(item.id) ?? SERVERS_ON_DISK[item.name])) ?? {
+      command: "npx",
+      args: ["-y", "@modelcontextprotocol/server-filesystem"],
+      url: null,
+      env: ["API_TOKEN"],
+      headers: [],
+    }
+  );
+}
+
+/** An address as the lists show it: without the user, the query and the fragment. */
+function shownAddress(url: string): string {
+  return url.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@]*@/i, "$1").replace(/[?#].*$/, "");
+}
+
+const HIDDEN_GONE = `A hidden value (${MASK}) has nothing behind it on disk any more. Type the real value in its place.`;
+/** What the editor saved, and what a created item contains, by item id. */
+const bodies = new Map<string, string>();
 
 /** The relations the core would report for these items. */
 function buildEdges(entities: Entity[]): Edge[] {
@@ -246,8 +361,19 @@ interface Hidden {
   projectKey?: string;
   entityId?: string;
 }
-const hidden = new Map<string, Hidden>();
+/** What each change took out of the inventory, by trash entry id. Restoring the entry brings it back. */
+const hidden = new Map<string, Hidden[]>();
+/**
+ * Entries that cannot be put back yet, with the reason the core gives. A copy
+ * kept before a file was replaced is one: the file is still there, and
+ * restoring never overwrites.
+ */
+const blocked = new Map<string, string>();
+const STILL_THERE = "something already exists at this path";
+/** For an entry that holds an earlier text of a file: whose text, and what it says. */
+const keptText = new Map<string, { entityId: string; text: string }>();
 let trash: TrashEntry[] = [];
+let trashSerial = 0;
 let pending: {
   planId: string;
   hide: Hidden;
@@ -258,21 +384,58 @@ let pending: {
   output: string;
   /** Set when the kept copy is a value that the tool puts back. */
   undo?: ToolCommand;
+  /** Set when the copy is of a file that stays where it is, so restoring it is refused. */
+  staysInPlace?: boolean;
 } | null = null;
 let planSerial = 0;
 
 function isHidden(item: Entity): boolean {
-  for (const entry of hidden.values()) {
-    if (entry.entityId === item.id || (entry.projectKey !== undefined && entry.projectKey === item.project)) {
-      return true;
+  for (const entries of hidden.values()) {
+    for (const entry of entries) {
+      if (entry.entityId === item.id || (entry.projectKey !== undefined && entry.projectKey === item.project)) {
+        return true;
+      }
     }
   }
   return false;
 }
 
+interface Kept {
+  original: string;
+  bytes: number;
+  files: number;
+  undo?: ToolCommand;
+}
+
+/** Add an entry to the pretend trash, the way the core does for every copy it keeps. */
+function keepInTrash(summary: string, kept: Kept[]): TrashEntry {
+  const createdMs = Date.now();
+  trashSerial += 1;
+  const entry: TrashEntry = {
+    id: `${createdMs}-sample${trashSerial}`,
+    summary,
+    provider: "claude",
+    createdMs,
+    expiresMs: createdMs + 30 * DAY,
+    bytes: kept.reduce((sum, item) => sum + item.bytes, 0),
+    files: kept.reduce((sum, item) => sum + item.files, 0),
+    items: kept.map((item, index) => ({ original: item.original, stored: `items/${index}/kept`, bytes: item.bytes, files: item.files, undo: item.undo ?? null })),
+    completed: true,
+  };
+  trash = [entry, ...trash];
+  return entry;
+}
+
+function receiptFor(entry: TrashEntry, toolOutput = ""): Receipt {
+  return { trashId: entry.id, keptBytes: entry.bytes, keptFiles: entry.files, toolOutput };
+}
+
 export function sampleInventory(): Inventory {
-  const entities = buildEntities().filter((item) => !isHidden(item));
+  const entities = withSwitches(buildEntities().filter((item) => !isHidden(item)));
   const kinds: Kind[] = ["project", "session", "memory", "skill", "command", "agent", "hook", "mcp-server", "plugin", "setting"];
+  // The transcripts folder holds what the projects hold, no more and no less.
+  const sessions = entities.filter((item) => item.kind === "session");
+  const transcriptBytes = sessions.reduce((sum, session) => sum + session.sizeBytes, 0);
   return {
     providers: [
       {
@@ -309,7 +472,7 @@ export function sampleInventory(): Inventory {
     disk: [
       { surface: "claude-desktop", label: "vm_bundles", path: `${HOME}\\AppData\\Local\\Claude-Data\\claude_sample\\vm_bundles`, bytes: 9_651 * 1_048_576, files: 16 },
       { surface: "claude-code", label: "cli versions (~/.local/share/claude)", path: `${HOME}\\.local\\share\\claude`, bytes: 1_084 * 1_048_576, files: 3 },
-      { surface: "claude-code", label: "projects", path: `${HOME}\\.claude\\projects`, bytes: 473 * 1_048_576, files: 272 },
+      { surface: "claude-code", label: "projects", path: `${HOME}\\.claude\\projects`, bytes: transcriptBytes, files: 16 + sessions.length * 4 },
       { surface: "claude-desktop", label: "Cache", path: `${HOME}\\AppData\\Local\\Claude-Data\\claude_sample\\Cache`, bytes: 283 * 1_048_576, files: 1248 },
       { surface: "claude-code", label: "plugins", path: `${HOME}\\.claude\\plugins`, bytes: 87 * 1_048_576, files: 2386 },
       { surface: "claude-code", label: "file-history", path: `${HOME}\\.claude\\file-history`, bytes: 41 * 1_048_576, files: 2361 },
@@ -493,7 +656,7 @@ export function samplePlanDelete(id: string): PendingPlan {
     const path = project.source.path;
     const summary = `Remove hook ${project.name}`;
     planSerial += 1;
-    pending = { planId: `plan-${planSerial}`, hide: { entityId: project.id }, summary, original: path, bytes: 256, files: 1, output: "" };
+    pending = { planId: `plan-${planSerial}`, hide: { entityId: project.id }, summary, original: path, bytes: 256, files: 1, output: "", staysInPlace: true };
     return {
       planId: pending.planId,
       plan: {
@@ -518,14 +681,15 @@ export function samplePlanDelete(id: string): PendingPlan {
   }
   const path = project.source.path;
   const shared = project.name === "billing-api";
+  const sessionCount = Number(project.attrs.sessions) || 0;
   planSerial += 1;
   pending = {
     planId: `plan-${planSerial}`,
     hide: { projectKey: project.project },
     summary: `Delete Claude Code's records of ${project.name}`,
     original: `${HOME}\\.claude\\projects\\C--work-${project.name}`,
-    bytes: 38_797_312,
-    files: 14,
+    bytes: project.sizeBytes,
+    files: sessionCount * 4 + 2,
     output: `Purged 2 items for ${path}.`,
   };
   return {
@@ -533,7 +697,7 @@ export function samplePlanDelete(id: string): PendingPlan {
     plan: {
       summary: `Delete Claude Code's records of ${project.name}`,
       steps: [
-        `Keep a copy of ${String(project.attrs.sessions)} session(s) and their notes (37.0 MB) in agentropy's trash for 30 days.`,
+        `Keep a copy of ${sessionCount} session(s) and their notes (${megabytes(project.sizeBytes)}) in agentropy's trash for 30 days.`,
         "Ask Claude Code to remove its records of this project: sessions, notes, prompt history and the entry in its project list.",
         `Your project folder (${path}) and the files in it are not touched.`,
       ],
@@ -566,64 +730,239 @@ export function samplePlanDelete(id: string): PendingPlan {
   };
 }
 
+// ---- several deletions in one plan, and the plugin switch --------------------
+
+let pendingMany: { planId: string; summary: string; hides: Hidden[]; kept: Kept[] } | null = null;
+let pendingSwitch: { planId: string; pluginId: string; enabled: boolean; summary: string } | null = null;
+/** Plugins switched in this preview session, by plugin id. */
+const switched = new Map<string, boolean>();
+
+const KIND_WORD: Partial<Record<Kind, [one: string, many: string]>> = {
+  session: ["session", "sessions"],
+  skill: ["skill", "skills"],
+  memory: ["memory file", "memory files"],
+  agent: ["subagent", "subagents"],
+  hook: ["hook", "hooks"],
+  "mcp-server": ["MCP server", "MCP servers"],
+  project: ["project", "projects"],
+};
+
+/** Why the pretend core leaves an item out of a joined plan, like the real one does. */
+function leftOutReason(item: Entity): string | null {
+  if (item.scope === "plugin") {
+    return `it comes with the plugin ${String(item.attrs.plugin ?? "")}, so it cannot be removed on its own.`;
+  }
+  if (item.attrs.syncedFromAccount === true) {
+    return "it is synced from your claude.ai account.";
+  }
+  if (item.attrs.openNow === true) {
+    return "a Claude Code session is open in it. Close it, rescan, and try again.";
+  }
+  if (item.kind === "hook") {
+    return "removing a hook rewrites a settings file, so it is removed on its own.";
+  }
+  if (item.kind === "project" && item.name === "billing-api") {
+    return "it asks for a typed confirmation, so it is removed on its own.";
+  }
+  if (item.kind === "project" && item.name === "storefront") {
+    return "a Claude Code session is open in this project (process 4242).";
+  }
+  if (!KIND_WORD[item.kind]) {
+    return "this kind of item cannot be deleted in this version yet.";
+  }
+  return null;
+}
+
+function samplePlanDeleteMany(ids: string[]): PendingPlan {
+  const all = buildEntities().filter((item) => !isHidden(item));
+  const chosen = [...new Set(ids)].flatMap((id) => all.filter((item) => item.id === id));
+  const taken: Entity[] = [];
+  const leftOut: string[] = [];
+  for (const item of chosen) {
+    const reason = leftOutReason(item);
+    const [one] = KIND_WORD[item.kind] ?? ["item"];
+    if (reason === null) {
+      taken.push(item);
+    } else {
+      leftOut.push(`The ${one} ${item.name} is left out: ${reason}`);
+    }
+  }
+  if (taken.length === 0) {
+    throw new Error(`None of the selected items can be removed. ${leftOut.join(" ")}`.trim());
+  }
+  const kinds = new Set(taken.map((item) => item.kind));
+  const words = kinds.size === 1 ? KIND_WORD[taken[0].kind] : undefined;
+  const what = words ? `${taken.length} ${taken.length === 1 ? words[0] : words[1]}` : `${taken.length} items`;
+  const bytes = taken.reduce((sum, item) => sum + item.sizeBytes, 0);
+  planSerial += 1;
+  pendingMany = {
+    planId: `plan-${planSerial}`,
+    summary: `Delete ${what}`,
+    hides: taken.map((item) => (item.kind === "project" && item.project ? { projectKey: item.project } : { entityId: item.id })),
+    kept: taken.map((item) => ({ original: String(item.attrs.folder ?? item.source.path), bytes: item.sizeBytes, files: 1 })),
+  };
+  return {
+    planId: pendingMany.planId,
+    plan: {
+      summary: pendingMany.summary,
+      steps: [
+        ...taken.map((item) => `Delete ${(KIND_WORD[item.kind] ?? ["item"])[0]} ${item.name}`),
+        `What is removed (${megabytes(bytes)}) is kept in one entry of agentropy's trash for 30 days, and can be put back from there.`,
+      ],
+      ops: taken.map((item) => ({ op: "trash" as const, path: String(item.attrs.folder ?? item.source.path) })),
+      warnings:
+        leftOut.length === 0
+          ? []
+          : [`${leftOut.length} of the selected items stay where they are. The reasons follow.`, ...leftOut],
+      toolPreview: null,
+      reversible: true,
+      confirmWord: null,
+    },
+  };
+}
+
+function samplePlanSwitch(entityId: string, enabled: boolean): PendingPlan {
+  const plugin = buildEntities().find((item) => item.id === entityId);
+  if (!plugin || plugin.kind !== "plugin") {
+    throw new Error("Only plugins can be switched on and off here in this version.");
+  }
+  const pluginId = String(plugin.attrs.pluginId ?? plugin.name);
+  const path = `${HOME}\\.claude\\settings.json`;
+  const summary = `Switch plugin ${plugin.name} ${enabled ? "on" : "off"}`;
+  planSerial += 1;
+  pendingSwitch = { planId: `plan-${planSerial}`, pluginId, enabled, summary };
+  return {
+    planId: pendingSwitch.planId,
+    plan: {
+      summary,
+      steps: [
+        `Keep a backup of ${path} in agentropy's trash for 30 days.`,
+        `Set enabledPlugins["${pluginId}"] to ${enabled} in ${path}. The plugin stays installed.`,
+      ],
+      ops: [
+        { op: "backup", path },
+        { op: "write", path, before_hash: "sample-hash", after: `{\n  "enabledPlugins": {\n    "${pluginId}": ${enabled}\n  }\n}\n` },
+      ],
+      warnings: [
+        enabled
+          ? "Claude Code loads the plugin's skills, subagents, commands, hooks and MCP servers again."
+          : "Claude Code stops loading the plugin's skills, subagents, commands, hooks and MCP servers.",
+        "A session that is already open keeps what it loaded until you run /reload-plugins in it or start a new one.",
+        "A project's own settings (.claude/settings.json, .claude/settings.local.json) come before this file: if one of them names this plugin, it decides for that project.",
+      ],
+      toolPreview: null,
+      reversible: true,
+      confirmWord: null,
+    },
+  };
+}
+
+/** The pretend inventory with the switches of this session applied. */
+function withSwitches(items: Entity[]): Entity[] {
+  if (switched.size === 0) {
+    return items;
+  }
+  return items.map((item) => {
+    const pluginId = item.kind === "plugin" ? item.attrs.pluginId : item.scope === "plugin" ? item.attrs.plugin : undefined;
+    const enabled = typeof pluginId === "string" ? switched.get(pluginId) : undefined;
+    if (enabled === undefined || item.status === "broken") {
+      return item;
+    }
+    return { ...item, status: enabled ? "active" : "disabled" };
+  });
+}
+
 export function sampleApplyPlan(planId: string): Receipt {
+  if (pendingMany && pendingMany.planId === planId) {
+    const { summary, hides, kept } = pendingMany;
+    pendingMany = null;
+    const entry = keepInTrash(summary, kept);
+    hidden.set(entry.id, hides);
+    return receiptFor(entry);
+  }
+  if (pendingSwitch && pendingSwitch.planId === planId) {
+    const { pluginId, enabled, summary } = pendingSwitch;
+    pendingSwitch = null;
+    switched.set(pluginId, enabled);
+    const entry = keepInTrash(summary, [{ original: `${HOME}\\.claude\\settings.json`, bytes: 412, files: 1 }]);
+    blocked.set(entry.id, STILL_THERE);
+    return receiptFor(entry);
+  }
+  if (pendingChange && pendingChange.planId === planId) {
+    return applySampleChange();
+  }
   if (!pending || pending.planId !== planId) {
     throw new Error("This plan is out of date. Start the action again.");
   }
-  const { hide, summary, original, bytes, files, output, undo } = pending;
+  const { hide, summary, original, bytes, files, output, undo, staysInPlace } = pending;
   pending = null;
-  const createdMs = Date.now();
-  const id = `${createdMs}-sample${planSerial}`;
-  hidden.set(id, hide);
-  trash = [
-    {
-      id,
-      summary,
-      provider: "claude",
-      createdMs,
-      expiresMs: createdMs + 30 * DAY,
-      bytes,
-      files,
-      items: [{ original, stored: "items/0/kept", bytes, files, undo: undo ?? null }],
-      completed: true,
-    },
-    ...trash,
-  ];
-  return { trashId: id, keptBytes: bytes, keptFiles: files, toolOutput: output };
+  const entry = keepInTrash(summary, [{ original, bytes, files, undo }]);
+  hidden.set(entry.id, [hide]);
+  if (staysInPlace) {
+    blocked.set(entry.id, STILL_THERE);
+  }
+  return receiptFor(entry, output);
 }
 
 export function sampleListTrash(): TrashEntry[] {
   return trash;
 }
 
-export function sampleRestoreTrash(id: string): RestoreReport {
+/** Put an entry back, as the core does: what was moved returns, and nothing that exists is overwritten. */
+export function sampleRestoreTrash(id: string, replace = false): RestoreReport {
   const entry = trash.find((item) => item.id === id);
   if (!entry) {
     throw new Error("this trash entry does not exist any more");
   }
+  const reason = blocked.get(id);
+  if (reason !== undefined && !replace) {
+    return { restored: [], skipped: entry.items.map((item) => ({ path: item.original, reason })), replacedTrashId: null };
+  }
   trash = trash.filter((item) => item.id !== id);
   hidden.delete(id);
-  return { restored: entry.items.map((item) => item.original), skipped: [] };
+  blocked.delete(id);
+  const earlier = keptText.get(id);
+  keptText.delete(id);
+  // With `replace`, what was in the way is kept in the trash in its turn.
+  let replacedTrashId: string | null = null;
+  if (reason !== undefined) {
+    const aside = keepInTrash(
+      `Replaced when putting back: ${entry.summary}`,
+      entry.items.map((item) => ({ original: item.original, bytes: item.bytes, files: item.files })),
+    );
+    blocked.set(aside.id, STILL_THERE);
+    replacedTrashId = aside.id;
+    if (earlier) {
+      // A save is undone: the earlier text returns, and the text it replaces
+      // is what the new entry holds.
+      keptText.set(aside.id, { entityId: earlier.entityId, text: sampleBody(earlier.entityId).text });
+      bodies.set(earlier.entityId, earlier.text);
+    }
+  }
+  return { restored: entry.items.map((item) => item.original), skipped: [], replacedTrashId };
 }
 
+/** Remove an entry for good. What it took out of the inventory stays out. */
 export function sampleDeleteTrash(id: string): void {
   trash = trash.filter((item) => item.id !== id);
+  blocked.delete(id);
+  keptText.delete(id);
 }
 
 export function sampleBody(id: string): Body {
   const item = buildEntities().find((entity) => entity.id === id);
   if (item?.sensitive) {
-    throw new Error("this item is sensitive, so its content is not shown");
+    throw new Error("This item is sensitive, so its content is not shown.");
   }
   if (id.startsWith("session:")) {
-    throw new Error("The session reader arrives in v0.1. Size, dates and message counts are listed above.");
+    throw new Error("Conversations are not shown here yet. Size, dates and message counts are listed above.");
   }
   if (id.startsWith("project:") || id.startsWith("plugin:")) {
     throw new Error("This item is a folder. Select one of the items inside it to see its content.");
   }
   if (id.startsWith("mcp-server:") || id.startsWith("hook:") || id.startsWith("setting:")) {
     return {
-      text: JSON.stringify({ command: "uvx", args: ["postgres-mcp"], env: { DATABASE_URL: "••••••" } }, null, 2),
+      text: bodies.get(id) ?? JSON.stringify({ command: "uvx", args: ["postgres-mcp"], env: { DATABASE_URL: "••••••" } }, null, 2),
       language: "json",
       truncated: false,
       masked: true,
@@ -633,8 +972,9 @@ export function sampleBody(id: string): Body {
     };
   }
   const editable = item?.scope !== "plugin" && item?.scope !== "managed" && item?.scope !== "builtin";
-  return {
-    text: [
+  const text =
+    bodies.get(id) ??
+    [
       "---",
       `name: ${item?.name ?? "sample"}`,
       `description: ${item?.description ?? "A sample item."}`,
@@ -645,25 +985,286 @@ export function sampleBody(id: string): Body {
       "1. Read the request and the files it names.",
       "2. Make the smallest change that solves it.",
       "3. Report what changed, most important first.",
-    ].join("\n"),
+    ].join("\n");
+  return {
+    text,
     language: "markdown",
     truncated: false,
     masked: false,
-    contentHash: editable ? "sample-hash-1" : null,
+    contentHash: editable ? `sample-hash-${text.length}` : null,
     editable,
-    readonlyReason: editable ? null : "Plugin files are read-only. Copy to a project or user scope to customise.",
+    readonlyReason: editable ? null : "Plugin files are read-only. Copy to a project or to Global to customise.",
   };
 }
 
+let createdSerial = 0;
+
+/** Where a pretend change writes, in the shape the real core reports. */
+function sampleHome(scope: Scope, project: string | null): string {
+  if (scope === "user" || project === null) {
+    return `${HOME}\\.claude`;
+  }
+  return `${project.replace(/^c:\/work\//, "C:\\work\\")}\\.claude`;
+}
+
+/** The item a pretend change would add to the inventory, with its content. Null when it adds none. */
+function draftOf(change: Change): { item: Entity; text: string | null; path: string } | null {
+  createdSerial += 1;
+  const make = (kind: Kind, name: string, scope: Scope, project: string | null, path: string, extra: Partial<Entity> = {}): Entity => ({
+    id: `${kind}:created${createdSerial.toString().padStart(4, "0")}`,
+    provider: "claude",
+    kind,
+    scope,
+    name,
+    description: null,
+    source: { path, pointer: null },
+    project,
+    consumers: ["claude-code"],
+    status: "active",
+    sizeBytes: 0,
+    modifiedMs: Date.now(),
+    sensitive: false,
+    attrs: {},
+    ...extra,
+  });
+  const describe = (text: string) => /^description:\s*"?(.*?)"?\s*$/m.exec(text)?.[1] ?? null;
+
+  switch (change.change) {
+    case "create-skill": {
+      const folder = `${sampleHome(change.scope, change.project)}\\skills\\${change.slug}`;
+      const path = `${folder}\\SKILL.md`;
+      return {
+        path: folder,
+        text: change.content,
+        item: make("skill", change.slug, change.scope, change.project, path, {
+          description: describe(change.content),
+          sizeBytes: change.content.length + change.extraFiles.reduce((sum, file) => sum + file.content.length, 0),
+          attrs: { folder, files: 1 + change.extraFiles.length },
+        }),
+      };
+    }
+    case "create-agent": {
+      const path = `${sampleHome(change.scope, change.project)}\\agents\\${change.slug}.md`;
+      return {
+        path,
+        text: change.content,
+        item: make("agent", change.slug, change.scope, change.project, path, { description: describe(change.content), sizeBytes: change.content.length }),
+      };
+    }
+    case "create-rule": {
+      const home = sampleHome(change.scope, change.project);
+      const file =
+        change.target === "modular-rule"
+          ? `${home}\\rules\\${change.relativeName.replace(/\.md$/i, "")}.md`
+          : `${change.scope === "user" ? home : home.replace(/\\\.claude$/, "")}\\${change.target === "claude-local-md" ? "CLAUDE.local.md" : "CLAUDE.md"}`;
+      return {
+        path: file,
+        text: change.content,
+        item: make("memory", file.split("\\").pop() ?? "rule.md", change.scope, change.project, file, {
+          sizeBytes: change.content.length,
+          attrs: change.target === "modular-rule" ? { rule: true } : {},
+        }),
+      };
+    }
+    case "create-hook": {
+      const { input } = change;
+      const file = `${sampleHome(input.scope, input.project)}\\${input.scope === "project-local" ? "settings.local.json" : "settings.json"}`;
+      // As in the app: the lists show a webhook's address without what could be a secret.
+      const shown = input.handlerType === "http" ? shownAddress(input.action) : input.action;
+      const item = make("hook", input.matcher ? `${input.event} [${input.matcher}]` : input.event, input.scope, input.project, file, {
+        description: shown,
+        source: { path: file, pointer: `/hooks/${input.event}/0/hooks/0` },
+        attrs: { event: input.event, matcher: input.matcher, type: input.handlerType, action: shown, ...(input.timeout ? { timeout: input.timeout } : {}) },
+      });
+      hookActions.set(item.id, input.action);
+      return { path: file, text: null, item };
+    }
+    case "upsert-mcp": {
+      const { input } = change;
+      const file = input.scope === "project" ? `${sampleHome(input.scope, input.project).replace(/\\\.claude$/, "")}\\.mcp.json` : `${HOME}\\.claude.json`;
+      const line = input.transport === "stdio" ? [input.command, ...input.args].join(" ") : (input.url ?? "");
+      return {
+        path: file,
+        text: null,
+        item: make("mcp-server", input.name, input.scope, input.project, file, {
+          description: line,
+          source: { path: file, pointer: `/mcpServers/${input.name}` },
+          attrs: { transport: input.transport, envNames: input.env.map((entry) => entry.key), headerNames: input.headers.map((entry) => entry.key) },
+        }),
+      };
+    }
+    case "copy-item": {
+      const source = buildEntities().find((entity) => entity.id === change.entityId);
+      if (!source) {
+        return null;
+      }
+      const name = change.newName ?? source.name;
+      const file = source.source.path.split("\\").pop() ?? name;
+      const path = `${sampleHome(change.targetScope, change.targetProject)}\\${source.kind}s\\${name}\\${file}`;
+      return {
+        path,
+        text: bodies.get(source.id) ?? null,
+        item: make(source.kind, name, change.targetScope, change.targetProject, path, {
+          description: source.description,
+          sizeBytes: source.sizeBytes,
+          attrs: { ...source.attrs },
+        }),
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+/** A change waiting to be applied in the browser preview. */
+let pendingChange: {
+  planId: string;
+  change: Change;
+  draft: ReturnType<typeof draftOf>;
+  /** For a server: what it will hold on disk, hidden values put back. */
+  server?: ServerOnDisk;
+  /** For an edited hook: its new label, and what it will run on disk. */
+  hook?: { id: string; label: string; action: string };
+} | null = null;
+
 export function samplePlanChange(change: Change): PendingPlan {
+  if (change.change === "delete") {
+    return change.entityIds.length === 1 ? samplePlanDelete(change.entityIds[0]) : samplePlanDeleteMany(change.entityIds);
+  }
+  if (change.change === "set-enabled") {
+    return samplePlanSwitch(change.entityId, change.enabled);
+  }
   planSerial += 1;
+  const planId = `sample-plan-${planSerial}`;
+  const draft = draftOf(change);
+  pendingChange = { planId, change, draft };
+  pending = null;
+
+  if (change.change === "promote-skill") {
+    const all = buildEntities().filter((entity) => !isHidden(entity));
+    const source = all.find((entity) => entity.id === change.sourceEntityId);
+    const copies = all.filter((entity) => change.duplicateEntityIds.includes(entity.id));
+    const global = `${HOME}\\.claude\\skills\\${source?.name ?? "skill"}`;
+    const inGlobal = all.some((entity) => entity.kind === "skill" && entity.scope === "user" && entity.name === source?.name);
+    return {
+      planId,
+      plan: {
+        summary: `Fold ${source?.name ?? "skill"} into Global`,
+        steps: [
+          inGlobal ? `Global already has this skill at ${global}.` : `Copy the skill to ${global}, where every project sees it.`,
+          `Move ${copies.length} project cop${copies.length === 1 ? "y" : "ies"} to agentropy's trash for 30 days.`,
+        ],
+        ops: [
+          ...(inGlobal ? [] : [{ op: "copy-tree" as const, from: String(source?.attrs.folder ?? ""), to: global }]),
+          ...copies.map((copy) => ({ op: "trash" as const, path: String(copy.attrs.folder ?? copy.source.path) })),
+        ],
+        warnings: ["Projects under version control show the removed copy as a change."],
+        toolPreview: null,
+        reversible: true,
+        confirmWord: null,
+      },
+    };
+  }
+
+  if (change.change === "update-hook") {
+    const { input } = change;
+    const hook = buildEntities().find((entity) => entity.id === change.entityId && entity.kind === "hook" && !isHidden(entity));
+    if (!hook) {
+      throw new Error("This item is no longer in the inventory. Rescan and try again.");
+    }
+    // The same refusals as the core, so the dialog can be tried against them.
+    const before = sampleGetHookEditDraft(hook.id);
+    if (input.scope !== hook.scope || input.project !== hook.project) {
+      throw new Error("An edit keeps a hook in its settings file. To put it in another place, use Copy to… and then remove this one.");
+    }
+    const event = input.event.trim();
+    const matcher = input.matcher.trim();
+    const typed = input.action.trim();
+    if (typed === "") {
+      throw new Error("Hook command, URL, or prompt cannot be empty.");
+    }
+    if (input.handlerType === "http" && !/^https?:\/\//.test(typed)) {
+      throw new Error("HTTP hook URL must start with http:// or https://.");
+    }
+    const onDisk = hookActions.get(hook.id) ?? String(hook.attrs.action ?? "");
+    const action = input.handlerType === "http" ? unmaskUrl(typed, before.handlerType === "http" ? onDisk : null) : typed;
+    if (action === null) {
+      throw new Error("The address still holds a hidden value with nothing behind it on disk. Type the real value in its place.");
+    }
+    const timeout = input.timeout !== null && input.timeout > 0 ? input.timeout : null;
+    if (event === before.event && matcher === before.matcher && input.handlerType === before.handlerType && typed === before.action && timeout === before.timeout) {
+      throw new Error("Nothing was changed.");
+    }
+    const label = matcher ? `${event} [${matcher}]` : event;
+    const file = hook.source.path;
+    pendingChange = { planId, change, draft: null, hook: { id: hook.id, label, action } };
+    return {
+      planId,
+      plan: {
+        summary: `Update hook ${label}`,
+        steps: [`Keep a backup of ${file} in agentropy's trash for 30 days.`, `Change hook '${hook.name}' in ${file}. It will run: ${typed.slice(0, 200)}`],
+        ops: [
+          { op: "backup" as const, path: file },
+          { op: "write" as const, path: file, before_hash: "sample", after: "" },
+        ],
+        warnings: [
+          "Hooks execute shell commands or requests automatically; review the command carefully before applying.",
+          "This is the browser preview with sample data. Nothing is written to disk.",
+        ],
+        toolPreview: null,
+        reversible: true,
+        confirmWord: null,
+      },
+    };
+  }
+
+  if (change.change === "upsert-mcp") {
+    const { input } = change;
+    const source = input.sourceEntityId === null ? undefined : buildEntities().find((entity) => entity.id === input.sourceEntityId);
+    // As in the core: an edit changes a server where it is, and a hidden value goes back as it is on disk.
+    if (source && (source.name !== input.name || source.scope !== input.scope || source.project !== input.project)) {
+      throw new Error(
+        "An edit keeps a server where it is and under its name. To put it in another place or under another name, use Copy to… and then remove this one.",
+      );
+    }
+    const before = source ? serverOnDisk(source) : null;
+    const args = unmaskArgs(input.args, before?.args ?? []);
+    const url = input.url === null ? null : unmaskUrl(input.url, before?.url ?? null);
+    if (args === null || (input.url !== null && url === null)) {
+      throw new Error(HIDDEN_GONE);
+    }
+    pendingChange.server = {
+      command: input.command,
+      args,
+      url,
+      env: input.env.map((entry) => entry.key),
+      headers: input.headers.map((entry) => entry.key),
+    };
+  }
+
+  const where = draft?.path ?? "the selected location";
+  const viaTool = change.change === "upsert-mcp";
+  const replacing = ("overwrite" in change && change.overwrite) || (viaTool && change.input.sourceEntityId !== null);
   return {
-    planId: `sample-plan-${planSerial}`,
+    planId,
     plan: {
       summary: `Sample plan (${change.change})`,
-      steps: ["Previewed in browser dev mode. Run inside Tauri desktop to apply to disk."],
-      ops: [],
-      warnings: [],
+      steps: [
+        ...(replacing ? ["Keep the current version in agentropy's trash for 30 days."] : []),
+        viaTool ? `Ask Claude Code to add the server to ${where}.` : `Write ${where}.`,
+        ...(change.change === "create-skill" && change.extraFiles.length > 0 ? [`Write ${change.extraFiles.length} file(s) that come with the skill.`] : []),
+        "Nothing else is changed.",
+      ],
+      ops: [
+        ...(replacing ? [{ op: "backup" as const, path: where }] : []),
+        ...(viaTool
+          ? [{ op: "run-tool" as const, program: "claude", args: ["mcp", "add-json", change.input.name, "{…}"], cwd: null }]
+          : [{ op: "write" as const, path: where, before_hash: null, after: "" }]),
+        ...(change.change === "create-skill"
+          ? change.extraFiles.map((file) => ({ op: "write" as const, path: `${where}\\${file.relativePath.replace(/\//g, "\\")}`, before_hash: null, after: "" }))
+          : []),
+      ],
+      warnings: ["This is the browser preview with sample data. Nothing is written to disk."],
       toolPreview: null,
       reversible: true,
       confirmWord: null,
@@ -671,38 +1272,249 @@ export function samplePlanChange(change: Change): PendingPlan {
   };
 }
 
-export function sampleSaveMarkdown(): Receipt {
-  return { trashId: "sample-backup", keptBytes: 512, keptFiles: 1, toolOutput: "" };
+/** Carry out a pretend create, copy or promotion: the inventory changes, the disk does not. */
+function applySampleChange(): Receipt {
+  const { change, draft, server: pendingServer, hook: pendingHook } = pendingChange!;
+  pendingChange = null;
+  if (change.change === "promote-skill") {
+    const all = buildEntities().filter((entity) => !isHidden(entity));
+    const source = all.find((entity) => entity.id === change.sourceEntityId);
+    const copies = all.filter((entity) => change.duplicateEntityIds.includes(entity.id));
+    // The project copies go to the trash, each with its real size, and can be put back from there.
+    const entry = keepInTrash(
+      `Promote skill ${source?.name ?? "skill"} to global and remove ${copies.length} duplicate(s)`,
+      copies.map((copy) => ({ original: String(copy.attrs.folder ?? copy.source.path), bytes: copy.sizeBytes, files: Number(copy.attrs.files) || 1 })),
+    );
+    hidden.set(
+      entry.id,
+      copies.map((copy) => ({ entityId: copy.id })),
+    );
+    if (source && !all.some((entity) => entity.kind === "skill" && entity.scope === "user" && entity.name === source.name)) {
+      const folder = `${HOME}\\.claude\\skills\\${source.name}`;
+      created = [
+        ...created,
+        { ...source, id: `skill:promoted${planSerial}`, scope: "user", project: null, source: { path: `${folder}\\SKILL.md`, pointer: null }, attrs: { folder, files: 3 } },
+      ];
+    }
+    return receiptFor(entry);
+  }
+  if (change.change === "update-hook" && pendingHook) {
+    const { input } = change;
+    const old = buildEntities().find((entity) => entity.id === pendingHook.id);
+    const shown = input.handlerType === "http" ? shownAddress(pendingHook.action) : pendingHook.action;
+    // The timeout is set again below, or left out when the form has none.
+    const kept = Object.fromEntries(Object.entries((old?.attrs ?? {}) as Record<string, unknown>).filter(([key]) => key !== "timeout"));
+    hookActions.set(pendingHook.id, pendingHook.action);
+    edits.set(pendingHook.id, {
+      name: pendingHook.label,
+      description: shown,
+      attrs: {
+        ...kept,
+        event: input.event.trim(),
+        matcher: input.matcher.trim(),
+        type: input.handlerType,
+        action: shown,
+        ...(input.timeout !== null && input.timeout > 0 ? { timeout: input.timeout } : {}),
+      },
+    });
+    // The settings file as it was is kept. It cannot be restored over the file that is there now.
+    const entry = keepInTrash(`Update hook ${pendingHook.label}`, [{ original: old?.source.path ?? "settings.json", bytes: 612, files: 1 }]);
+    blocked.set(entry.id, STILL_THERE);
+    return receiptFor(entry);
+  }
+  if (!draft) {
+    return { trashId: null, keptBytes: 0, keptFiles: 0, toolOutput: "" };
+  }
+  if (pendingServer) {
+    savedServers.set(draft.item.id, pendingServer);
+  }
+  // Replacing: the item that was there gives way to the new one, and a copy of it is kept.
+  const sameSlot = (item: Entity) =>
+    item.kind === draft.item.kind && item.name === draft.item.name && item.scope === draft.item.scope && item.project === draft.item.project;
+  const edited = change.change === "upsert-mcp" ? change.input.sourceEntityId : null;
+  const replaced = buildEntities().filter((item) => !isHidden(item) && (item.id === edited || sameSlot(item)));
+  created = [...created.filter((item) => !replaced.includes(item)), draft.item];
+  if (draft.text !== null) {
+    bodies.set(draft.item.id, draft.text);
+  }
+  if (replaced.length === 0) {
+    return { trashId: null, keptBytes: 0, keptFiles: 0, toolOutput: "" };
+  }
+  const server = draft.item.kind === "mcp-server";
+  const entry = keepInTrash(
+    `Update ${server ? "MCP server " : ""}${draft.item.name}`,
+    replaced.map((old) =>
+      server
+        ? {
+            original: `MCP server ${old.name} (in ${old.source.path})`,
+            bytes: 148,
+            files: 1,
+            undo: { program: `${HOME}\\.local\\bin\\claude.exe`, args: ["mcp", "add-json", old.name, "{value}"], cwd: null },
+          }
+        : { original: draft.path, bytes: Math.max(old.sizeBytes, 1), files: Number(old.attrs.files) || 1 },
+    ),
+  );
+  // What was replaced is gone from the inventory, and its copy cannot go back over the new version.
+  hidden.set(
+    entry.id,
+    replaced.map((old) => ({ entityId: old.id })),
+  );
+  blocked.set(entry.id, server ? "a server with this name already exists" : STILL_THERE);
+  return receiptFor(entry);
 }
 
+export function sampleSaveMarkdown(entityId: string, newText: string): Receipt {
+  const item = buildEntities().find((entity) => entity.id === entityId);
+  const before = sampleBody(entityId).text;
+  bodies.set(entityId, newText);
+  // The version before the save is kept. A plain restore does not put it over
+  // the file that is there now; a restore that replaces does.
+  const entry = keepInTrash(`Edit ${item?.kind ?? "file"} ${item?.name ?? ""}`.trim(), [
+    { original: item?.source.path ?? entityId, bytes: Math.max(before.length, 1), files: 1 },
+  ]);
+  blocked.set(entry.id, STILL_THERE);
+  keptText.set(entry.id, { entityId, text: before });
+  return receiptFor(entry);
+}
+
+/** Skills that share a name across places. Identical content for one name; drifted content for the other. */
+const IDENTICAL_COPIES = new Set(["api-conventions"]);
+
 export function sampleFindDuplicateSkills(): DuplicateSkillGroup[] {
-  return [];
+  const all = sampleInventory().entities;
+  const projectName = (key: string | null) => all.find((entity) => entity.kind === "project" && entity.project === key)?.name ?? null;
+  const byName = new Map<string, Entity[]>();
+  for (const skill of all) {
+    if (skill.kind === "skill" && (skill.scope === "user" || skill.scope === "project")) {
+      byName.set(skill.name, [...(byName.get(skill.name) ?? []), skill]);
+    }
+  }
+  return [...byName.entries()]
+    .filter(([, members]) => members.length > 1)
+    .map(([name, members]) => {
+      const exact = IDENTICAL_COPIES.has(name);
+      const global = members.find((member) => member.scope === "user") ?? null;
+      // Global first: it is the copy that stays.
+      const ordered = [...members].sort((a, b) => Number(b.scope === "user") - Number(a.scope === "user"));
+      return {
+        id: `dup:${name}`,
+        skillName: name,
+        slug: name,
+        kind: exact ? ("exact" as const) : ("name-conflict" as const),
+        hasGlobal: global !== null,
+        globalEntityId: global?.id ?? null,
+        globalMatches: exact && global !== null,
+        wastedBytes: exact ? ordered.slice(1).reduce((sum, member) => sum + member.sizeBytes, 0) : 0,
+        members: ordered.map((member) => ({
+          entityId: member.id,
+          name: member.name,
+          scope: member.scope,
+          project: member.project,
+          projectName: projectName(member.project),
+          sourcePath: String(member.attrs.folder ?? member.source.path),
+          sizeBytes: member.sizeBytes,
+          contentHash: exact ? "sample-same" : `sample-${member.id}`,
+        })),
+        previewText: sampleBody(ordered[0].id).text,
+      };
+    });
 }
 
 export function sampleDiffSkills(leftId: string, rightId: string): SkillDiff {
+  const all = buildEntities();
+  const label = (id: string) => {
+    const item = all.find((entity) => entity.id === id);
+    return item ? String(item.attrs.folder ?? item.source.path) : id;
+  };
   return {
     leftId,
     rightId,
-    leftLabel: leftId,
-    rightLabel: rightId,
+    leftLabel: label(leftId),
+    rightLabel: label(rightId),
     identical: false,
-    diffLines: ["- # Old", "+ # New"],
+    diffLines: [
+      "  # deploy-checklist",
+      "  ",
+      "  1. Read the request and the files it names.",
+      "- 2. Run the storefront smoke tests.",
+      "+ 2. Run terraform plan and read the diff.",
+      "+ 3. Check the on-call calendar before applying.",
+      "  4. Report what changed, most important first.",
+    ],
   };
 }
 
 export function sampleGetMcpEditDraft(id: string): McpEditDraft {
   const item = buildEntities().find((e) => e.id === id);
+  const disk = serverOnDisk(item);
+  // What reaches the form is masked the way the core masks it: a key in the arguments, the secret parts of an address.
   return {
     entityId: id,
     name: item?.name ?? "sample-mcp",
     scope: item?.scope ?? "user",
     project: item?.project ?? null,
-    transport: "stdio",
-    command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-filesystem"],
-    url: null,
-    envKeys: [{ key: "API_TOKEN", maskedPreview: "••••••" }],
-    headerKeys: [],
+    transport: disk.url === null ? "stdio" : item?.attrs.transport === "sse" ? "sse" : "http",
+    command: disk.command,
+    args: maskArgs(disk.args),
+    url: disk.url === null ? null : maskUrl(disk.url),
+    envKeys: disk.env.map((key) => ({ key, maskedPreview: MASK })),
+    headerKeys: disk.headers.map((key) => ({ key, maskedPreview: MASK })),
+  };
+}
+
+const EDITABLE_HANDLERS: HookHandlerType[] = ["command", "http", "prompt", "agent"];
+
+/** What the edit form of a hook starts from, with the refusals the core makes. */
+export function sampleGetHookEditDraft(id: string): HookInput {
+  const hook = buildEntities().find((entity) => entity.id === id && entity.kind === "hook");
+  if (!hook) {
+    throw new Error("This hook is no longer in the inventory. Rescan and try again.");
+  }
+  if (hook.scope === "plugin") {
+    throw new Error(`This hook comes with the plugin ${String(hook.attrs.plugin ?? "a plugin")} and cannot be changed on its own.`);
+  }
+  if (hook.scope === "managed" || hook.scope === "builtin") {
+    throw new Error("Managed and built-in hooks cannot be changed here.");
+  }
+  const type = String(hook.attrs.type ?? "command") as HookHandlerType;
+  if (!EDITABLE_HANDLERS.includes(type)) {
+    throw new Error(`This hook uses the handler type '${type}', which cannot be edited here yet. Edit it in its settings file.`);
+  }
+  const action = hookActions.get(id) ?? String(hook.attrs.action ?? hook.description ?? "");
+  return {
+    scope: hook.scope,
+    project: hook.project,
+    event: String(hook.attrs.event ?? ""),
+    matcher: String(hook.attrs.matcher ?? ""),
+    handlerType: type,
+    action: type === "http" ? maskUrl(action) : action,
+    timeout: typeof hook.attrs.timeout === "number" ? hook.attrs.timeout : null,
+  };
+}
+
+const TEMPLATES = "davila7/claude-code-templates";
+const TEMPLATES_RAW = `https://raw.githubusercontent.com/${TEMPLATES}/main/cli-tool/components`;
+const TEMPLATES_WEB = `https://github.com/${TEMPLATES}/blob/main/cli-tool/components`;
+
+function registryItem(kind: CatalogKind, path: string, description: string, installs: number): CatalogItem {
+  const folder = { skill: "skills", agent: "agents", hook: "hooks" }[kind];
+  const slug = (path.split("/").pop() ?? path).replace(/\.(md|json)$/, "");
+  const file = kind === "skill" ? `${path}/SKILL.md` : path;
+  return {
+    id: `aitmpl:${folder}:${path}`,
+    kind,
+    name: slug,
+    slug,
+    description,
+    author: TEMPLATES,
+    category: path.split("/")[0],
+    installs,
+    tags: ["aitmpl"],
+    source: "web-registry",
+    sourceUrl: `${TEMPLATES_WEB}/${folder}/${file}`,
+    downloadUrl: `${TEMPLATES_RAW}/${folder}/${file}`,
+    content: null,
+    hookPreset: null,
   };
 }
 
@@ -739,45 +1551,27 @@ const SAMPLE_CATALOG: CatalogItem[] = [
     content: null,
     hookPreset: null,
   },
-  {
-    id: "aitmpl:agents:programming-languages/java-architect.md",
-    kind: "agent",
-    name: "java-architect",
-    slug: "java-architect",
-    description: "Enterprise Java 21+, Spring Boot 3, clean architecture, and JVM performance specialist.",
-    author: "davila7/claude-code-templates",
-    category: "programming-languages",
-    installs: 652,
-    tags: ["aitmpl"],
-    source: "web-registry",
-    sourceUrl: "https://github.com/davila7/claude-code-templates/blob/main/cli-tool/components/agents/programming-languages/java-architect.md",
-    downloadUrl: "https://raw.githubusercontent.com/davila7/claude-code-templates/main/cli-tool/components/agents/programming-languages/java-architect.md",
-    content: null,
-    hookPreset: null,
-  },
-  {
-    id: "aitmpl:hooks:automation/build-on-change.json",
-    kind: "hook",
-    name: "build-on-change",
-    slug: "build-on-change",
-    description: "Automatically runs Maven, Gradle, Cargo, or npm build checks when source files change.",
-    author: "davila7/claude-code-templates",
-    category: "automation",
-    installs: 907,
-    tags: ["aitmpl"],
-    source: "web-registry",
-    sourceUrl: "https://github.com/davila7/claude-code-templates/blob/main/cli-tool/components/hooks/automation/build-on-change.json",
-    downloadUrl: "https://raw.githubusercontent.com/davila7/claude-code-templates/main/cli-tool/components/hooks/automation/build-on-change.json",
-    content: null,
-    hookPreset: null,
-  },
+  registryItem("skill", "development/code-review", "Reviews a diff for bugs, risky changes and missing tests, most serious first.", 18420),
+  registryItem("skill", "development/react-patterns", "React 19 component, hook and state patterns with accessibility checks.", 9120),
+  registryItem("skill", "development/typescript-strict", "Tightens TypeScript: no implicit any, exhaustive unions, typed errors.", 7340),
+  registryItem("skill", "database/postgres-tuning", "Reads EXPLAIN plans and proposes indexes for slow PostgreSQL queries.", 5210),
+  registryItem("skill", "devops/docker-compose", "Writes and reviews Dockerfiles and docker-compose stacks.", 4460),
+  registryItem("skill", "security/dependency-audit", "Audits dependencies for known vulnerabilities and risky licences.", 3980),
+  registryItem("skill", "documentation/release-notes", "Drafts release notes from merged pull requests.", 2870),
+  registryItem("agent", "programming-languages/java-architect.md", "Enterprise Java 21+, Spring Boot 3, clean architecture, and JVM performance specialist.", 652),
+  registryItem("agent", "quality/code-reviewer.md", "Reviews changes for correctness, security and maintainability before a commit.", 4310),
+  registryItem("agent", "security/security-auditor.md", "Audits authentication, input handling and secrets for security problems.", 2950),
+  registryItem("agent", "programming-languages/python-pro.md", "Idiomatic, typed Python 3.12 with async patterns and pytest.", 2210),
+  registryItem("agent", "performance/performance-engineer.md", "Profiles and removes bottlenecks in web and backend code.", 1480),
+  registryItem("agent", "frontend/frontend-developer.md", "Builds accessible React interfaces and reviews layout and state.", 1320),
+  registryItem("hook", "automation/build-on-change.json", "Automatically runs Maven, Gradle, Cargo, or npm build checks when source files change.", 907),
+  registryItem("hook", "formatting/format-on-edit.json", "Runs the project's formatter on every file Claude edits or writes.", 3140),
+  registryItem("hook", "testing/test-before-stop.json", "Runs the test suite before Claude finishes, so it cannot stop on a red build.", 2260),
+  registryItem("hook", "git/protect-main.json", "Blocks git pushes and force pushes to the main branch.", 1870),
+  registryItem("hook", "notifications/desktop-notification.json", "Shows a desktop notification when Claude needs your attention.", 1190),
 ];
 
-export function sampleSearchCatalog(
-  kind: CatalogKind,
-  query: string,
-  includeGithub: boolean,
-): CatalogSearchResult {
+export function sampleSearchCatalog(kind: CatalogKind, query: string, includeGithub: boolean): CatalogSearchResult {
   const q = query.trim().toLowerCase();
   if (!q) {
     return { items: [], onlineError: null };
@@ -795,45 +1589,74 @@ export function sampleSearchCatalog(
   return { items, onlineError: null };
 }
 
+/** The most installed registry entries of a kind, as the catalog lists them before a search. */
+export function samplePopularCatalog(kind: CatalogKind): CatalogSearchResult {
+  const items = SAMPLE_CATALOG.filter((item) => item.kind === kind && item.tags.includes("aitmpl")).sort(
+    (a, b) => (b.installs ?? 0) - (a.installs ?? 0),
+  );
+  return { items, onlineError: null };
+}
+
+const SAMPLE_HOOK_COMMANDS: Record<string, { event: string; matcher: string; action: string; timeout: number | null }> = {
+  "build-on-change": { event: "PostToolUse", matcher: "Edit|Write", action: "mvn compile -q", timeout: 30 },
+  "format-on-edit": { event: "PostToolUse", matcher: "Edit|Write", action: "npx prettier --write \"$CLAUDE_FILE_PATHS\"", timeout: 20 },
+  "test-before-stop": { event: "Stop", matcher: "", action: "npm test --silent", timeout: 120 },
+  "protect-main": { event: "PreToolUse", matcher: "Bash", action: "node .claude/hooks/protect-main.js", timeout: 5 },
+  "desktop-notification": { event: "Notification", matcher: "", action: "notify-send 'Claude Code' 'Needs your attention'", timeout: null },
+};
+
 export function sampleFetchCatalogDetail(item: CatalogItem): CatalogDetail {
   if (item.kind === "hook") {
+    const preset = SAMPLE_HOOK_COMMANDS[item.slug] ?? SAMPLE_HOOK_COMMANDS["build-on-change"];
     return {
       content: JSON.stringify(
-        { hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: "mvn compile -q" }] }] } },
+        { hooks: { [preset.event]: [{ ...(preset.matcher ? { matcher: preset.matcher } : {}), hooks: [{ type: "command", command: preset.action }] }] } },
         null,
         2,
       ),
       description: item.description,
       sourceUrl: item.sourceUrl,
-      hookPreset: {
-        scope: "user",
-        project: null,
-        event: "PostToolUse",
-        matcher: "Edit|Write",
-        handlerType: "command",
-        action: "mvn compile -q",
-        timeout: 30,
-      },
+      hookPreset: { scope: "user", project: null, handlerType: "command", ...preset },
       companionFiles: [],
     };
   }
+  const base = (item.downloadUrl ?? "").replace(/\/SKILL\.md$/, "");
   const companionFiles: CatalogCompanionFile[] =
     item.kind === "skill"
       ? [
-          {
-            relativePath: "references/rest-api.md",
-            downloadUrl: "https://raw.githubusercontent.com/github/awesome-copilot/HEAD/skills/java-springboot/references/rest-api.md",
-            sizeBytes: 9174,
-          },
-          {
-            relativePath: "references/data.md",
-            downloadUrl: "https://raw.githubusercontent.com/github/awesome-copilot/HEAD/skills/java-springboot/references/data.md",
-            sizeBytes: 6013,
-          },
+          { relativePath: "references/checklist.md", downloadUrl: `${base}/references/checklist.md`, sizeBytes: 9174 },
+          { relativePath: "references/examples.md", downloadUrl: `${base}/references/examples.md`, sizeBytes: 6013 },
         ]
       : [];
   return {
-    content: `---\nname: ${item.slug}\ndescription: "${item.description}"\n---\n\n# ${item.name}\n\nLoaded in browser sample mode from ${item.author}.\n`,
+    content: [
+      "---",
+      `name: ${item.slug}`,
+      `description: "${item.description}"`,
+      "---",
+      "",
+      `# ${item.name}`,
+      "",
+      item.description,
+      "",
+      "## When to use",
+      "",
+      "- The task matches the description above.",
+      "- You want the same steps followed every time.",
+      "",
+      "## Steps",
+      "",
+      "1. Read the files the request names.",
+      "2. Apply the checks in `references/checklist.md`.",
+      "3. Report findings, most important first.",
+      "",
+      "```sh",
+      "npm test",
+      "```",
+      "",
+      `_Sample text shown in the browser preview. The real entry comes from ${item.author}._`,
+      "",
+    ].join("\n"),
     description: item.description,
     sourceUrl: item.sourceUrl,
     hookPreset: null,
@@ -842,12 +1665,115 @@ export function sampleFetchCatalogDetail(item: CatalogItem): CatalogDetail {
 }
 
 export function sampleFetchCompanionPreview(downloadUrl: string): string {
-  return `# Companion Reference\n\nPreviewed from \`${downloadUrl}\`.\n`;
+  const file = downloadUrl.split("/").slice(-2).join("/");
+  return `# ${file}\n\nSample content for \`${file}\`, shown in the browser preview.\n\n- First check\n- Second check\n`;
 }
 
 export function sampleFetchSkillCompanions(files: CatalogCompanionFile[]): SkillExtraFile[] {
-  return files.map((f) => ({
-    relativePath: f.relativePath,
-    content: `# ${f.relativePath}\n\nSample companion content.\n`,
-  }));
+  return files.map((f) => ({ relativePath: f.relativePath, content: sampleFetchCompanionPreview(f.downloadUrl) }));
+}
+
+/** One entry of a sample conversation. */
+function turn(role: SessionTurn["role"], text: string, at: number, extra: Partial<SessionTurn> = {}): SessionTurn {
+  return {
+    role,
+    label: null,
+    text,
+    omitted: 0,
+    result: null,
+    resultOmitted: 0,
+    failed: false,
+    timestamp: new Date(at).toISOString(),
+    ...extra,
+  };
+}
+
+/**
+ * A short, made-up conversation for a sample session, in two pages so that
+ * "Load more" can be tried in the preview.
+ */
+export function sampleReadSession(id: string, offset: number): SessionPage {
+  const session = buildEntities().find((item) => item.id === id && item.kind === "session");
+  if (!session) {
+    throw new Error("This session is no longer in the inventory. Rescan and try again.");
+  }
+  const cwd = String(session.attrs.cwd ?? "C:\\work\\app");
+  const started = Date.parse(String(session.attrs.started ?? "")) || NOW - DAY;
+  const minute = 60_000;
+  const topic = session.name.replace(/ #\d+$/, "");
+  const totalBytes = session.sizeBytes;
+  const secondPage = Math.round(totalBytes / 2);
+
+  if (offset < secondPage) {
+    return {
+      turns: [
+        turn("user", `${topic}. Start by finding where it goes wrong.`, started),
+        turn("note", "", started + 4_000, { label: "Thinking" }),
+        turn("assistant", "I will look at the code that handles this first, then run the tests to see what fails.", started + 9_000),
+        turn("tool", "handle|process · path: src", started + 11_000, {
+          label: "Grep",
+          result: "src\\service.ts:42:  export async function handle(request: Request) {\nsrc\\service.ts:88:  function process(items: Item[]) {",
+        }),
+        turn("tool", `${cwd}\\src\\service.ts`, started + 14_000, {
+          label: "Read",
+          result: 'import { db } from "./db";\nimport { log } from "./log";\n\nexport async function handle(request: Request) {\n  const items = await db.query(request.filter);',
+          resultOmitted: 3_214,
+        }),
+        turn("tool", "npm test -- service · description: Run the service tests", started + 31_000, {
+          label: "Bash",
+          result: "FAIL  src/service.test.ts\n  ✕ keeps the order of items (12 ms)\n\nTests: 1 failed, 14 passed, 15 total",
+          failed: true,
+        }),
+        turn(
+          "assistant",
+          "The test that fails is about ordering. `process` sorts the items by id, but the caller expects them in the order they arrived.\n\nTwo ways to fix it:\n\n1. Stop sorting in `process` and sort where a sorted list is needed.\n2. Keep the sort and carry the original position along.\n\nThe first is smaller and matches what the test describes. Shall I go ahead with it?",
+          started + 2 * minute,
+        ),
+        turn("user", "Yes, the first one. Keep the change small.", started + 5 * minute),
+      ],
+      offset: 0,
+      nextOffset: secondPage,
+      totalBytes,
+      masked: false,
+      skippedLines: 0,
+    };
+  }
+
+  return {
+    turns: [
+      turn("tool", `${cwd}\\src\\service.ts`, started + 6 * minute, {
+        label: "Edit",
+        result: "The file was updated: 1 line removed.",
+      }),
+      turn("tool", "https://••••••@registry.example.invalid/api/items?token=••••••", started + 7 * minute, {
+        label: "WebFetch",
+        result: '{"items": 3, "order": "as received"}',
+      }),
+      turn("tool", "npm test -- service · description: Run the service tests", started + 8 * minute, {
+        label: "Bash",
+        result: "PASS  src/service.test.ts\n\nTests: 15 passed, 15 total",
+      }),
+      turn("note", "Keep answers short. The user prefers plain words.", started + 8 * minute + 2_000, { label: "Note added by Claude Code" }),
+      turn(
+        "assistant",
+        "Done. `process` no longer sorts, and all 15 tests pass. Nothing else was changed.",
+        started + 9 * minute,
+      ),
+      turn("user", "/compact", started + 14 * minute),
+      turn("note", "The conversation up to here was summarised to make room.", started + 14 * minute + 5_000, { label: "Compaction" }),
+      turn(
+        "note",
+        `Earlier: ${topic.toLowerCase()}. The cause was a sort in process(); it was removed and the tests pass.`,
+        started + 14 * minute + 6_000,
+        { label: "Summary of the earlier conversation" },
+      ),
+      turn("user", "Thanks. Write a line for the changelog.", started + 16 * minute),
+      turn("assistant", "Fixed: items keep the order they arrived in.", started + 16 * minute + 20_000),
+    ],
+    offset: secondPage,
+    nextOffset: null,
+    totalBytes,
+    masked: true,
+    skippedLines: 0,
+  };
 }

@@ -31,6 +31,7 @@ const MAX_COMPANION_FILES: usize = 40;
 const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_CACHED_TREES: usize = 16;
 const MAX_RESULTS: usize = 50;
+const MAX_POPULAR: usize = 30;
 
 /// Binary or archive extensions excluded from companion text-file discovery.
 const BINARY_EXTENSIONS: &[&str] = &[
@@ -286,6 +287,34 @@ pub fn search_catalog(
     CatalogSearchResult {
         items: ranked,
         online_error,
+    }
+}
+
+/// The most-installed entries of a kind in the open registry index: what the
+/// catalog lists before anything has been typed.
+///
+/// One request per kind, answered from the same 15-minute cache that search
+/// uses. Only `aitmpl.com` publishes a full index with download counts, so it
+/// is the only source here; `skills.sh` and GitHub answer searches.
+pub fn popular_catalog(host: &Host, kind: CatalogKind) -> CatalogSearchResult {
+    match search_aitmpl(host, kind, "") {
+        Ok(mut items) => {
+            items.sort_by(|a, b| {
+                b.installs
+                    .unwrap_or(0)
+                    .cmp(&a.installs.unwrap_or(0))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            items.truncate(MAX_POPULAR);
+            CatalogSearchResult {
+                items,
+                online_error: None,
+            }
+        }
+        Err(err) => CatalogSearchResult {
+            items: Vec::new(),
+            online_error: Some(err),
+        },
     }
 }
 
@@ -700,6 +729,7 @@ fn is_safe_companion_rel_path(rel: &str) -> bool {
             && *seg != "node_modules"
             && !seg.ends_with(".key")
             && !seg.ends_with(".pem")
+            && crate::fsutil::is_portable_name(seg)
     })
 }
 
@@ -722,7 +752,9 @@ fn search_skills_sh(host: &Host, query: &str) -> Result<Vec<CatalogItem>, String
             kind: CatalogKind::Skill,
             name: humanize_slug(&entry.name),
             slug,
-            description: format!("Agent skill from {} (indexed on skills.sh).", entry.source),
+            // skills.sh lists no description. The real one is read from the
+            // skill's own frontmatter when the entry is opened.
+            description: String::new(),
             author: entry.source.clone(),
             category: repo_name.to_string(),
             installs: Some(entry.installs),
@@ -981,7 +1013,7 @@ fn items_from_repo_paths(
                     kind: CatalogKind::Skill,
                     name: humanize_slug(parent),
                     slug,
-                    description: format!("GitHub skill from {owner}/{repo} ({path})."),
+                    description: format!("{path} in {owner}/{repo}"),
                     author: format!("{owner}/{repo}"),
                     category: category.to_string(),
                     installs: None,
@@ -1034,7 +1066,7 @@ fn items_from_repo_paths(
                     kind: CatalogKind::Agent,
                     name: humanize_slug(stem),
                     slug,
-                    description: format!("Subagent from {owner}/{repo} ({path})."),
+                    description: format!("{path} in {owner}/{repo}"),
                     author: format!("{owner}/{repo}"),
                     category: category.to_string(),
                     installs: None,
@@ -1073,7 +1105,7 @@ fn items_from_repo_paths(
                     kind: CatalogKind::Hook,
                     name: humanize_slug(stem),
                     slug,
-                    description: format!("Hook configuration from {owner}/{repo} ({path})."),
+                    description: format!("{path} in {owner}/{repo}"),
                     author: format!("{owner}/{repo}"),
                     category: "github-hook".to_string(),
                     installs: None,
@@ -1387,6 +1419,34 @@ mod tests {
         let res = search_catalog(&host, CatalogKind::Skill, "   ", true);
         assert!(res.items.is_empty());
         assert!(res.online_error.is_none());
+    }
+
+    #[test]
+    fn popular_lists_the_most_installed_first_and_reports_an_offline_index() {
+        let host = Host::fixture("/tmp/h", Os::Linux).with_http(|url| {
+            if url == "https://www.aitmpl.com/api/v1/catalog/agents.json" {
+                Ok(r#"{"components":[
+                    {"name":"code-reviewer","category":"quality","path":"quality/code-reviewer.md","description":"Reviews diffs.","downloads":120},
+                    {"name":"java-architect","category":"languages","path":"languages/java-architect.md","description":"Java 21.","downloads":652},
+                    {"name":"no-path","category":"x","path":"","downloads":9999}
+                ]}"#.to_string())
+            } else {
+                Err(format!("unexpected url: {url}"))
+            }
+        });
+
+        let popular = popular_catalog(&host, CatalogKind::Agent);
+        assert!(popular.online_error.is_none());
+        let slugs: Vec<&str> = popular.items.iter().map(|i| i.slug.as_str()).collect();
+        // Most installed first; an entry with no path cannot be installed, so it is left out.
+        assert_eq!(slugs, ["java-architect", "code-reviewer"]);
+        assert_eq!(popular.items[0].installs, Some(652));
+        assert!(popular.items.iter().all(|i| i.kind == CatalogKind::Agent));
+
+        // The index for another kind is unreachable here: an error, never a panic.
+        let offline = popular_catalog(&host, CatalogKind::Hook);
+        assert!(offline.items.is_empty());
+        assert!(offline.online_error.is_some());
     }
 
     #[test]

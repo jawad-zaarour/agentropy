@@ -1,5 +1,5 @@
-// Grouping a list by where its items belong: one group per project, one for
-// what applies in every project, one per plugin. Pure: no React, no DOM.
+// Grouping a list by where its items belong: one group for what is Global
+// (applies in every project), one per project, one per plugin. Pure: no React, no DOM.
 
 import type { Entity, Inventory } from "../../lib/api";
 
@@ -15,8 +15,8 @@ export interface Group {
 
 export type Grouper = (entity: Entity) => Group;
 
-const EVERY_PROJECT: Group = { key: "user", label: "EVERY PROJECT", detail: "your user folder", rank: 0 };
-const UNPLACED: Group = { key: "other", label: "NOT IN A PROJECT", detail: null, rank: 3 };
+const GLOBAL: Group = { key: "user", label: "Global", detail: "applies in every project", rank: 0 };
+const UNPLACED: Group = { key: "other", label: "Not in a project", detail: null, rank: 3 };
 
 /** Work out the group of any item of this inventory. */
 export function makeGrouper(inventory: Inventory): Grouper {
@@ -32,7 +32,7 @@ export function makeGrouper(inventory: Inventory): Grouper {
     const plugin = edge.rel === "provides" ? byId.get(edge.from) : undefined;
     if (plugin) {
       const id = typeof plugin.attrs.pluginId === "string" ? plugin.attrs.pluginId : null;
-      plugins.set(edge.to, { key: `plugin:${plugin.id}`, label: `PLUGIN ${plugin.name}`, detail: id, rank: 2 });
+      plugins.set(edge.to, { key: `plugin:${plugin.id}`, label: `Plugin: ${plugin.name}`, detail: id, rank: 2 });
     }
   }
 
@@ -49,9 +49,9 @@ export function makeGrouper(inventory: Inventory): Grouper {
     }
     if (entity.scope === "plugin") {
       const id = typeof entity.attrs.plugin === "string" ? entity.attrs.plugin : null;
-      return { key: `plugin:${id ?? "?"}`, label: id ? `PLUGIN ${id}` : "PLUGINS", detail: null, rank: 2 };
+      return { key: `plugin:${id ?? "?"}`, label: id ? `Plugin: ${id}` : "Plugins", detail: null, rank: 2 };
     }
-    return entity.scope === "user" || entity.scope === "managed" ? EVERY_PROJECT : UNPLACED;
+    return entity.scope === "user" || entity.scope === "managed" ? GLOBAL : UNPLACED;
   };
 }
 

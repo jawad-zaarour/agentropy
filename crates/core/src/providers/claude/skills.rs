@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use super::layout::Layout;
 use super::markdown::{is_symlink, resolve_claude_root, validate_slug};
-use crate::fsutil::{dir_content_hash, dir_stats, path_string};
+use crate::fsutil::{dir_content_hash, dir_stats, is_portable_name, path_string};
 use crate::host::Host;
 use crate::model::{Entity, Kind, Scope, SkillExtraFile};
 use crate::safety::{ChangePlan, FileOp, PlanError, TRASH_DAYS};
@@ -44,7 +44,9 @@ fn validate_companion_rel_path(raw: &str) -> Result<PathBuf, PlanError> {
             || *seg == ".."
             || seg.starts_with(".git")
             || seg.starts_with(".env")
-            || seg.chars().any(|c| c.is_control())
+            // `SKILL.md.` is `SKILL.md` on Windows: it would replace the
+            // instructions that were shown for review.
+            || !is_portable_name(seg)
         {
             return Err(PlanError::Blocked(format!(
                 "Unsafe segment '{seg}' in companion file path '{raw}'."
@@ -82,7 +84,7 @@ pub(super) fn plan_create(
     let exists = skill_file.exists() || skill_dir.exists();
     if exists && !req.overwrite {
         return Err(PlanError::Blocked(format!(
-            "Skill '{slug}' already exists at {}. Choose another name or enable overwrite.",
+            "Skill '{slug}' already exists at {}. Choose another name, or agree to replace it.",
             path_string(&skill_dir)
         )));
     }
@@ -209,7 +211,7 @@ pub(super) fn plan_copy(
     let exists = dest_dir.exists();
     if exists && !overwrite {
         return Err(PlanError::Blocked(format!(
-            "Target skill '{slug}' already exists at {}. Choose another name or enable overwrite.",
+            "Target skill '{slug}' already exists at {}. Choose another name, or agree to replace it.",
             path_string(&dest_dir)
         )));
     }
@@ -265,22 +267,49 @@ pub(super) fn plan_promote(
     let src_hash = dir_content_hash(&src_dir).ok_or_else(|| {
         PlanError::Blocked("Could not read source skill folder for verification.".to_string())
     })?;
-    let slug = validate_slug(
-        &src_dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| source.name.clone()),
-        "Skill",
-    )?;
+    // The group of duplicates the user is looking at comes from the last scan.
+    // A source that was edited since then is not the skill that was shown.
+    let scanned_hash = source.attrs.get("contentHash").and_then(|v| v.as_str());
+    if scanned_hash.is_some_and(|hash| hash != src_hash) {
+        return Err(PlanError::Blocked(format!(
+            "The skill in {} was changed after the last scan. Check again before removing copies.",
+            path_string(&src_dir)
+        )));
+    }
 
-    let layout = Layout::resolve(host);
-    let global_dir = layout.config_dir.join("skills").join(&slug);
-    let global_exists = global_dir.exists();
-    let global_same = global_exists && dir_content_hash(&global_dir).as_deref() == Some(&src_hash);
+    // A Global skill that already holds these very files is the copy to keep,
+    // whatever its folder is called. Without this, a project copy under
+    // another folder name would be copied into Global a second time.
+    let global_twin = entities
+        .iter()
+        .filter(|e| {
+            e.kind == Kind::Skill
+                && e.scope == Scope::User
+                && e.attrs.get("syncedFromAccount").and_then(|v| v.as_bool()) != Some(true)
+        })
+        .filter_map(|e| resolve_skill_dir(e).ok())
+        .find(|dir| dir_content_hash(dir).as_deref() == Some(&src_hash));
+
+    let (global_dir, global_exists, global_same) = match global_twin {
+        Some(dir) => (dir, true, true),
+        None => {
+            let slug = validate_slug(
+                &src_dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| source.name.clone()),
+                "Skill",
+            )?;
+            let dir = Layout::resolve(host).config_dir.join("skills").join(&slug);
+            let exists = dir.exists();
+            let same = exists && dir_content_hash(&dir).as_deref() == Some(&src_hash);
+            (dir, exists, same)
+        }
+    };
 
     if global_exists && !global_same && !overwrite_global {
         return Err(PlanError::Blocked(format!(
-            "A different global skill already exists at {}. Enable overwrite to replace it.",
+            "A different Global skill already exists at {}. It is not replaced: compare the two first.",
             path_string(&global_dir)
         )));
     }
@@ -329,6 +358,14 @@ pub(super) fn plan_promote(
         let dup_dir = resolve_skill_dir(dup)?;
         if dup_dir == global_dir {
             continue;
+        }
+        // The list of duplicates comes from the last scan. A copy that was
+        // edited since then is no longer a duplicate, and must not be removed.
+        if dir_content_hash(&dup_dir).as_deref() != Some(&src_hash) {
+            return Err(PlanError::Blocked(format!(
+                "The copy in {} was changed after the last scan and is no longer identical. Check again before removing copies.",
+                path_string(&dup_dir)
+            )));
         }
         ops.push(FileOp::Trash {
             path: path_string(&dup_dir),

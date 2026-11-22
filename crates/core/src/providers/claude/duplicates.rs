@@ -65,6 +65,10 @@ pub fn analyze_duplicate_skills(host: &Host, entities: &[Entity]) -> Vec<Duplica
         });
     }
 
+    // The Global copy leads its group: it is the one that is kept, and it
+    // gives the group its name.
+    entries.sort_by_key(|entry| entry.entity.scope != Scope::User);
+
     let mut by_hash: BTreeMap<String, Vec<&SkillEntry>> = BTreeMap::new();
     for entry in &entries {
         by_hash.entry(entry.hash.clone()).or_default().push(entry);

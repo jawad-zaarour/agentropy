@@ -1,6 +1,8 @@
 //! The Claude provider: the Claude Code CLI and the Claude desktop app.
 
 mod agents;
+mod bulk;
+mod changes;
 mod discard;
 mod duplicates;
 mod forget;
@@ -14,6 +16,8 @@ mod running;
 mod scan;
 mod sessions;
 mod skills;
+mod switches;
+mod transcript;
 
 use std::path::Path;
 
@@ -28,11 +32,33 @@ use crate::provider::Provider;
 use crate::safety::{Change, ChangePlan, OwnedPaths, PlanError};
 
 pub use duplicates::{analyze_duplicate_skills, diff_skills};
+pub use hooks::{HOOK_EVENTS, get_hook_edit_draft};
 use layout::Layout;
 pub use layout::{CLI, DESKTOP, PROVIDER};
 pub use mcp::get_mcp_edit_draft;
+pub use transcript::read_session;
 
 pub struct ClaudeProvider;
+
+/// The plan that removes one item, by its kind.
+fn plan_delete_one(
+    host: &Host,
+    entity: &Entity,
+    entities: &[Entity],
+) -> Result<ChangePlan, PlanError> {
+    match entity.kind {
+        Kind::Project => purge::plan(host, entity, entities),
+        Kind::Session => forget::plan(host, entity),
+        Kind::Skill => discard::plan_skill(host, entity, entities),
+        Kind::Memory => discard::plan_memory(host, entity),
+        Kind::Agent => discard::plan_agent(host, entity, entities),
+        Kind::Hook => hooks::plan_delete(entity),
+        Kind::McpServer => mcp::plan_remove(host, entity, entities),
+        Kind::Command | Kind::Plugin | Kind::Setting => Err(PlanError::Unsupported(
+            "This kind of item cannot be deleted in this version yet.".to_string(),
+        )),
+    }
+}
 
 impl Provider for ClaudeProvider {
     fn info(&self) -> ProviderInfo {
@@ -110,7 +136,7 @@ impl Provider for ClaudeProvider {
                 kind: *kind,
                 read: match kind {
                     Kind::Session => Support::Experimental {
-                        note: "Metadata only for now. The transcript format is internal to Claude Code and can change in any release.".to_string(),
+                        note: "Read a page at a time, with tool calls shortened and thinking left out. The transcript format is internal to Claude Code and can change in any release.".to_string(),
                     },
                     _ => Support::Yes,
                 },
@@ -155,7 +181,7 @@ impl Provider for ClaudeProvider {
         let path = Path::new(&entity.source.path);
         match entity.kind {
             Kind::Session => Err(ReadError::Unsupported(
-                "The session reader arrives in v0.1. Size, dates and message counts are listed above."
+                "A conversation is read a page at a time, with the session reader (read_session), not as one text."
                     .to_string(),
             )),
             Kind::Project | Kind::Plugin => Err(ReadError::Unsupported(
@@ -280,6 +306,13 @@ impl Provider for ClaudeProvider {
                 },
             ),
             Change::CreateHook { input } => hooks::plan_create(host, input, entities),
+            Change::UpdateHook { entity_id, input } => {
+                let entity = find_entity(entity_id)?;
+                if entity.kind != Kind::Hook {
+                    return Err(PlanError::Unsupported("Item is not a hook.".to_string()));
+                }
+                hooks::plan_update(entity, input)
+            }
             Change::EditMarkdown {
                 entity_id,
                 new_text,
@@ -358,23 +391,17 @@ impl Provider for ClaudeProvider {
                 duplicate_entity_ids,
                 *overwrite_global,
             ),
-            Change::Delete { entity_ids } => {
-                let [entity_id] = entity_ids.as_slice() else {
-                    return Err(PlanError::Unsupported(
-                        "Delete one item at a time.".to_string(),
-                    ));
-                };
+            Change::Delete { entity_ids } => match entity_ids.as_slice() {
+                [] => Err(PlanError::NothingToDo("Nothing is selected.".to_string())),
+                [entity_id] => plan_delete_one(host, find_entity(entity_id)?, entities),
+                many => bulk::plan_delete_many(host, many, entities),
+            },
+            Change::SetEnabled { entity_id, enabled } => {
                 let entity = find_entity(entity_id)?;
                 match entity.kind {
-                    Kind::Project => purge::plan(host, entity, entities),
-                    Kind::Session => forget::plan(host, entity),
-                    Kind::Skill => discard::plan_skill(host, entity, entities),
-                    Kind::Memory => discard::plan_memory(host, entity),
-                    Kind::Agent => discard::plan_agent(host, entity, entities),
-                    Kind::Hook => hooks::plan_delete(entity),
-                    Kind::McpServer => mcp::plan_remove(host, entity, entities),
-                    Kind::Command | Kind::Plugin | Kind::Setting => Err(PlanError::Unsupported(
-                        "This kind of item cannot be deleted in this version yet.".to_string(),
+                    Kind::Plugin => switches::plan_plugin(host, entity, *enabled),
+                    _ => Err(PlanError::Unsupported(
+                        "Only plugins can be switched on and off here in this version.".to_string(),
                     )),
                 }
             }
@@ -404,6 +431,10 @@ impl Provider for ClaudeProvider {
 
     fn running(&self, host: &Host) -> Vec<RunningInstance> {
         running::live_sessions(host, &Layout::resolve(host))
+    }
+
+    fn fingerprint(&self, host: &Host, entities: &[Entity]) -> String {
+        changes::fingerprint(host, entities)
     }
 
     fn watch(&self, host: &Host) -> Vec<WatchPath> {

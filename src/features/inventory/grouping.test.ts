@@ -39,15 +39,19 @@ describe("grouping a list by project", () => {
 
   it("puts user items first, then projects, then plugins", () => {
     expect(sketch(groupLines(ofKind("skill"), grouper, new Set()))).toEqual([
-      "# EVERY PROJECT (4)",
+      "# Global (4)",
       "- code-review",
       "- release-notes",
       "- sql-tuning",
       "- test-writer",
+      "# billing-api (1)",
+      "- api-conventions",
+      "# infra (1)",
+      "- deploy-checklist",
       "# storefront (2)",
       "- api-conventions",
       "- deploy-checklist",
-      "# PLUGIN design (2)",
+      "# Plugin: design (2)",
       "- figma-to-code",
       "- diagram",
     ]);
@@ -62,13 +66,13 @@ describe("grouping a list by project", () => {
 
   it("shows only the header of a collapsed group", () => {
     const lines = groupLines(ofKind("skill"), grouper, new Set(["user"]));
-    expect(sketch(lines).slice(0, 3)).toEqual(["# EVERY PROJECT (4)", "# storefront (2)", "- api-conventions"]);
+    expect(sketch(lines).slice(0, 3)).toEqual(["# Global (4)", "# billing-api (1)", "- api-conventions"]);
     expect(lines[0]).toMatchObject({ type: "group", collapsed: true, count: 4 });
   });
 
   it("leaves out groups with nothing in them, and handles an empty list", () => {
     const onlyPlugin = ofKind("skill").filter((entity) => entity.scope === "plugin");
-    expect(sketch(groupLines(onlyPlugin, grouper, new Set()))).toEqual(["# PLUGIN design (2)", "- figma-to-code", "- diagram"]);
+    expect(sketch(groupLines(onlyPlugin, grouper, new Set()))).toEqual(["# Plugin: design (2)", "- figma-to-code", "- diagram"]);
     expect(groupLines([], grouper, new Set())).toEqual([]);
   });
 
@@ -79,9 +83,9 @@ describe("grouping a list by project", () => {
     expect(sketch(groupLines([stray, loose, builtin], grouper, new Set()))).toEqual([
       "# c:/gone (1)",
       `- ${stray.name}`,
-      "# PLUGIN lost@market (1)",
+      "# Plugin: lost@market (1)",
       `- ${loose.name}`,
-      "# NOT IN A PROJECT (1)",
+      "# Not in a project (1)",
       `- ${builtin.name}`,
     ]);
   });

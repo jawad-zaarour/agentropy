@@ -1,3 +1,4 @@
+import { Check, Copy } from "lucide-react";
 import { type ComponentPropsWithoutRef, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -7,20 +8,20 @@ interface MarkdownViewProps {
   text: string;
 }
 
+/** The text of a fenced code block, as react-markdown hands it to `<pre>`. */
+function codeText(children: unknown): string {
+  if (typeof children === "object" && children !== null && "props" in children) {
+    const inner = (children as { props?: { children?: unknown } }).props?.children;
+    return typeof inner === "string" ? inner : "";
+  }
+  return "";
+}
+
 function PreBlock({ children, ...props }: ComponentPropsWithoutRef<"pre">) {
   const [copied, setCopied] = useState(false);
+  const raw = codeText(children);
 
   function copyCode() {
-    const raw =
-      typeof children === "object" &&
-      children !== null &&
-      "props" in children &&
-      typeof (children as { props?: { children?: unknown } }).props?.children === "string"
-        ? ((children as { props: { children: string } }).props.children ?? "")
-        : "";
-    if (!raw) {
-      return;
-    }
     void navigator.clipboard?.writeText(raw.replace(/\n$/, "")).then(() => {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1400);
@@ -28,51 +29,44 @@ function PreBlock({ children, ...props }: ComponentPropsWithoutRef<"pre">) {
   }
 
   return (
-    <div className="relative my-2">
-      <button
-        type="button"
-        onClick={copyCode}
-        className="absolute top-1.5 right-1.5 border border-line bg-bg px-1.5 py-0.5 text-[11px] text-dim hover:bg-fg hover:text-bg"
-      >
-        {copied ? "COPIED" : "COPY"}
-      </button>
+    <div className="group relative my-3">
+      {raw && (
+        <button
+          type="button"
+          onClick={copyCode}
+          aria-label={copied ? "Copied" : "Copy code"}
+          title={copied ? "Copied" : "Copy code"}
+          className="absolute top-1.5 right-1.5 grid h-6 w-6 place-items-center rounded-md border border-line bg-surface text-dim opacity-0 transition-opacity duration-150 group-hover:opacity-100 hover:text-fg focus-visible:opacity-100"
+        >
+          {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+        </button>
+      )}
       <pre {...props}>{children}</pre>
     </div>
   );
 }
 
 /**
- * Safe WebTUI / Monospace Web Markdown preview.
- * YAML frontmatter is rendered as a structured metadata table above the body.
+ * A safe Markdown preview. YAML frontmatter is shown as a properties block
+ * above the body instead of as raw text.
  */
-export function MarkdownView({ text }: MarkdownViewProps) {
+export default function MarkdownView({ text }: MarkdownViewProps) {
   const { frontmatter, body } = splitFrontmatter(text);
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-4">
       {frontmatter.length > 0 && (
-        <table className="w-full border-collapse border border-line text-xs">
-          <thead>
-            <tr className="border-b border-line bg-raised text-left text-dim">
-              <th scope="col" className="w-36 border-r border-line px-2 py-1 font-semibold">
-                FRONTMATTER
-              </th>
-              <th scope="col" className="px-2 py-1 font-normal">
-                VALUE
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {frontmatter.map((entry, idx) => (
-              <tr key={`${entry.key}-${idx}`} className="border-b border-line last:border-b-0">
-                <th scope="row" className="border-r border-line px-2 py-1 text-left align-top text-cyan font-normal">
-                  {entry.key}
-                </th>
-                <td className="px-2 py-1 break-words text-fg">{entry.value || "—"}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <dl
+          aria-label="Frontmatter"
+          className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1.5 rounded-lg border border-line bg-raised/60 px-3 py-2.5 text-xs"
+        >
+          {frontmatter.map((entry, index) => (
+            <div key={`${entry.key}-${index}`} className="contents">
+              <dt className="text-accent">{entry.key}</dt>
+              <dd className="min-w-0 break-words">{entry.value || "—"}</dd>
+            </div>
+          ))}
+        </dl>
       )}
 
       {body.trim().length > 0 ? (
@@ -82,7 +76,7 @@ export function MarkdownView({ text }: MarkdownViewProps) {
           </Markdown>
         </div>
       ) : (
-        <p className="text-xs text-dim">[--] NO MARKDOWN BODY CONTENT.</p>
+        <p className="text-xs text-dim">This file has no text after its frontmatter.</p>
       )}
     </div>
   );

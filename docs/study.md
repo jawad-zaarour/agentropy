@@ -248,6 +248,8 @@ Exact crate choices are confirmed at scaffold time against current versions.
 
 ### 4.1 UI design: early-computing engineering terminal
 
+> **Superseded.** This section records the look the project started with. The interface has since been redesigned; [design.md](design.md) describes the current one.
+
 The app should feel like an engineering console from the DEC VT100 / IBM 5151 era, while behaving like a modern accessible app. Your brief was written for a physics-simulation app, so the physics-specific parts are mapped to their agentropy equivalents below.
 
 **Visual style**

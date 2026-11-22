@@ -58,22 +58,46 @@ pub fn parse(text: &str) -> FrontMatter {
         let rest = rest.trim();
         let value = match rest {
             ">" | "|" | ">-" | "|-" | ">+" | "|+" => String::new(),
-            other => unquote(other).to_string(),
+            other => unquote(other),
         };
         fields.push((key.to_string(), value));
     }
     FrontMatter { fields }
 }
 
-fn unquote(value: &str) -> &str {
+/// The text of a scalar: quotes removed, and what they escape undone. YAML
+/// escapes with a backslash inside double quotes, and doubles a single quote
+/// inside single quotes; a plain scalar is taken as it is.
+fn unquote(value: &str) -> String {
     let bytes = value.as_bytes();
-    if bytes.len() >= 2 {
-        let (first, last) = (bytes[0], bytes[bytes.len() - 1]);
-        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
-            return &value[1..value.len() - 1];
+    if bytes.len() < 2 {
+        return value.to_string();
+    }
+    let (first, last) = (bytes[0], bytes[bytes.len() - 1]);
+    let inner = &value[1..value.len() - 1];
+    if first == b'\'' && last == b'\'' {
+        return inner.replace("''", "'");
+    }
+    if first != b'"' || last != b'"' {
+        return value.to_string();
+    }
+    let mut text = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            text.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => text.push('\n'),
+            Some('t') => text.push('\t'),
+            Some('r') => text.push('\r'),
+            // An escaped quote, backslash or slash, and anything unknown: the character itself.
+            Some(other) => text.push(other),
+            None => text.push('\\'),
         }
     }
-    value
+    text
 }
 
 #[cfg(test)]
@@ -89,6 +113,21 @@ mod tests {
         assert_eq!(fm.get("description"), Some("Reviews a diff for bugs."));
         assert_eq!(fm.get("model"), Some("opus"));
         assert_eq!(fm.get("missing"), None);
+    }
+
+    #[test]
+    fn quoted_values_have_their_escapes_undone() {
+        let fm = parse(concat!(
+            "---\n",
+            r#"description: "Says \"hi\" and C:\\work""#,
+            "\n",
+            "single: 'it''s here'\n",
+            r#"plain: C:\work "as is""#,
+            "\n---\n",
+        ));
+        assert_eq!(fm.get("description"), Some(r#"Says "hi" and C:\work"#));
+        assert_eq!(fm.get("single"), Some("it's here"));
+        assert_eq!(fm.get("plain"), Some(r#"C:\work "as is""#));
     }
 
     #[test]

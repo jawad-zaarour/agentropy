@@ -13,10 +13,12 @@ import type { CatalogSearchResult } from "./bindings/CatalogSearchResult";
 import type { Change } from "./bindings/Change";
 import type { DuplicateSkillGroup } from "./bindings/DuplicateSkillGroup";
 import type { Inventory } from "./bindings/Inventory";
+import type { HookInput } from "./bindings/HookInput";
 import type { McpEditDraft } from "./bindings/McpEditDraft";
 import type { PendingPlan } from "./bindings/PendingPlan";
 import type { Receipt } from "./bindings/Receipt";
 import type { RestoreReport } from "./bindings/RestoreReport";
+import type { SessionPage } from "./bindings/SessionPage";
 import type { SkillDiff } from "./bindings/SkillDiff";
 import type { SkillExtraFile } from "./bindings/SkillExtraFile";
 import type { TrashEntry } from "./bindings/TrashEntry";
@@ -52,12 +54,16 @@ export type { RestoreReport } from "./bindings/RestoreReport";
 export type { RuleTarget } from "./bindings/RuleTarget";
 export type { Scope } from "./bindings/Scope";
 export type { SecretFieldOp } from "./bindings/SecretFieldOp";
+export type { SessionPage } from "./bindings/SessionPage";
+export type { SessionTurn } from "./bindings/SessionTurn";
+export type { TurnRole } from "./bindings/TurnRole";
 export type { SkillDiff } from "./bindings/SkillDiff";
 export type { SkillExtraFile } from "./bindings/SkillExtraFile";
 export type { Status } from "./bindings/Status";
 export type { TrashEntry } from "./bindings/TrashEntry";
 
 const OUTSIDE_APP = "agentropy has to run inside its desktop window to read your files.";
+const NEEDS_DESKTOP = "Opening a folder needs the desktop app. This is the browser preview with sample data.";
 
 type Sample = typeof import("./sample");
 
@@ -81,9 +87,27 @@ export function scan(): Promise<Inventory> {
   return call("scan", {}, (data) => data.sampleInventory());
 }
 
+/**
+ * A short text that changes when something a scan reads was changed on disk.
+ * Cheap: sizes and times only. Compared with the one taken at the last scan
+ * to notice edits made by Claude Code or an editor behind the app's back.
+ */
+export function diskFingerprint(): Promise<string> {
+  return call("disk_fingerprint", {}, () => "sample");
+}
+
 /** Load one item's content. The core masks secrets and refuses sensitive items. */
 export function readEntity(id: string): Promise<Body> {
   return call("read_entity", { id }, (data) => data.sampleBody(id));
+}
+
+/**
+ * One page of a session's conversation, from a byte offset of its transcript
+ * (0 for the start, then each page's `nextOffset`). The core shortens tool
+ * calls and masks what it recognises as a secret.
+ */
+export function readSession(id: string, offset: number): Promise<SessionPage> {
+  return call("read_session", { id, offset }, (data) => data.sampleReadSession(id, offset));
 }
 
 /** Switch editing on or off. It is off at every start. */
@@ -103,7 +127,7 @@ export function planChange(change: Change): Promise<PendingPlan> {
 
 /** Save an edited Markdown item directly with Trash backup and hash check. */
 export function saveMarkdown(entityId: string, newText: string, expectedHash: string): Promise<Receipt> {
-  return call("save_markdown", { entityId, newText, expectedHash }, (data) => data.sampleSaveMarkdown());
+  return call("save_markdown", { entityId, newText, expectedHash }, (data) => data.sampleSaveMarkdown(entityId, newText));
 }
 
 /** Find duplicated and conflicting skills across projects. */
@@ -121,6 +145,15 @@ export function getMcpEditDraft(id: string): Promise<McpEditDraft> {
   return call("get_mcp_edit_draft", { id }, (data) => data.sampleGetMcpEditDraft(id));
 }
 
+/**
+ * What the edit form of a hook starts from: its command or prompt whole, and
+ * an address with its secrets masked. Refused when the settings file changed
+ * since the scan, and for hooks that are not the user's to change.
+ */
+export function getHookEditDraft(id: string): Promise<HookInput> {
+  return call("get_hook_edit_draft", { id }, (data) => data.sampleGetHookEditDraft(id));
+}
+
 /** Search open web registries (`skills.sh`, `aitmpl.com`) and optionally live GitHub repositories. */
 export function searchCatalog(
   kind: CatalogKind,
@@ -130,6 +163,11 @@ export function searchCatalog(
   return call("search_catalog", { kind, query, includeGithub }, (data) =>
     data.sampleSearchCatalog(kind, query, includeGithub),
   );
+}
+
+/** The most-installed items of a kind in the open registry: what the catalog lists before a search. */
+export function popularCatalog(kind: CatalogKind): Promise<CatalogSearchResult> {
+  return call("popular_catalog", { kind }, (data) => data.samplePopularCatalog(kind));
 }
 
 /** Fetch raw Markdown or parsed Hook details for a selected catalog item before installing. */
@@ -162,7 +200,7 @@ export async function revealInExplorer(id: string): Promise<void> {
     await invoke<void>("reveal_in_explorer", { id });
     return;
   }
-  throw new Error("Open in Explorer requires the desktop app window.");
+  throw new Error(NEEDS_DESKTOP);
 }
 
 /** Open a scanned disk-usage folder in the OS file manager. */
@@ -171,7 +209,7 @@ export async function openDiskFolder(path: string): Promise<void> {
     await invoke<void>("open_disk_folder", { path });
     return;
   }
-  throw new Error("Open in Explorer requires the desktop app window.");
+  throw new Error(NEEDS_DESKTOP);
 }
 
 /** Carry out a plan the user was shown, identified by its id. */
@@ -183,9 +221,13 @@ export function listTrash(): Promise<TrashEntry[]> {
   return call("list_trash", {}, (data) => data.sampleListTrash());
 }
 
-/** Put a trash entry back. Never overwrites what is there now. */
-export function restoreTrash(id: string): Promise<RestoreReport> {
-  return call("restore_trash", { id }, (data) => data.sampleRestoreTrash(id));
+/**
+ * Put a trash entry back. Nothing is overwritten: an item whose place is
+ * taken stays in the trash, unless `replace` is set. Then what is in its
+ * place is moved to the trash first, which is how a save is undone.
+ */
+export function restoreTrash(id: string, replace = false): Promise<RestoreReport> {
+  return call("restore_trash", { id, replace }, (data) => data.sampleRestoreTrash(id, replace));
 }
 
 /** Remove a trash entry for good. */

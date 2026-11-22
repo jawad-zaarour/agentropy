@@ -1,6 +1,6 @@
+import { X } from "lucide-react";
 import { type ReactNode, useEffect, useId, useRef } from "react";
-
-const RULE = "─".repeat(300);
+import { IconButton } from "./Button";
 
 /**
  * Where focus goes back to when the last dialog closes. One dialog can replace
@@ -29,10 +29,22 @@ function returnFocus() {
   }, 0);
 }
 
+const WIDTH = {
+  sm: "w-[min(30rem,calc(100vw-2rem))]",
+  md: "w-[min(44rem,calc(100vw-2rem))]",
+  lg: "w-[min(60rem,calc(100vw-2rem))]",
+} as const;
+
 interface DialogProps {
   title: string;
+  /** One line under the title saying what the dialog is for. */
+  description?: ReactNode;
   onClose: () => void;
-  wide?: boolean;
+  size?: keyof typeof WIDTH;
+  /** Buttons pinned to the bottom edge, so they stay in view while the body scrolls. */
+  footer?: ReactNode;
+  /** No header and no padding: the content draws everything. The title is still read out. */
+  bare?: boolean;
   children: ReactNode;
 }
 
@@ -40,7 +52,7 @@ interface DialogProps {
  * A modal dialog built on the native `<dialog>` element, which gives focus
  * trapping and Escape to close. Focus returns to where it was before.
  */
-export function Dialog({ title, onClose, wide = false, children }: DialogProps) {
+export function Dialog({ title, description, onClose, size = "md", footer, bare = false, children }: DialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
 
@@ -59,71 +71,35 @@ export function Dialog({ title, onClose, wide = false, children }: DialogProps) 
   return (
     <dialog
       ref={ref}
-      aria-labelledby={titleId}
+      aria-labelledby={bare ? undefined : titleId}
+      aria-label={bare ? title : undefined}
       onCancel={(event) => {
         event.preventDefault();
         onClose();
       }}
       // `open:flex`, not `flex`: a closed dialog must stay hidden, or its
       // buttons could take focus before it opens.
-      className={`m-auto max-h-[calc(100vh-2rem)] ${wide ? "w-[min(68rem,calc(100vw-2rem))]" : "w-[min(46rem,calc(100vw-2rem))]"} flex-col border border-line bg-bg p-0 text-fg backdrop:bg-black/70 open:flex`}
+      className={`${bare ? "mx-auto mt-[12vh] max-h-[70vh]" : "m-auto max-h-[calc(100vh-2rem)]"} ${WIDTH[size]} animate-pop flex-col overflow-hidden rounded-xl border border-line bg-surface p-0 text-fg shadow-pop open:flex`}
     >
-      <header className="flex shrink-0 items-center gap-2 border-b border-line px-2 py-1 text-dim">
-        <span aria-hidden="true">┌─</span>
-        <h2 id={titleId} className="shrink-0 text-xs font-semibold tracking-widest text-fg uppercase">
-          {title}
-        </h2>
-        <span aria-hidden="true" className="min-w-0 flex-1 overflow-hidden whitespace-nowrap">
-          {RULE}
-        </span>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close dialog"
-          title="Close (Esc)"
-          className="shrink-0 border border-line bg-raised px-2 py-0.5 text-xs font-semibold text-fg hover:bg-fg hover:text-bg"
-        >
-          ✕ CLOSE
-        </button>
-      </header>
-      <div className="min-h-0 flex-1 overflow-auto p-4">{children}</div>
+      {bare ? (
+        children
+      ) : (
+        <>
+          <header className="flex shrink-0 items-start gap-3 border-b border-line px-5 py-3.5">
+            <div className="min-w-0 flex-1">
+              <h2 id={titleId} className="text-sm font-semibold break-words">
+                {title}
+              </h2>
+              {description && <p className="mt-0.5 text-xs text-dim">{description}</p>}
+            </div>
+            <IconButton icon={X} label="Close (Esc)" size="sm" onClick={onClose} className="-mr-1.5" />
+          </header>
+          <div className="min-h-0 flex-1 overflow-auto px-5 py-4">{children}</div>
+        </>
+      )}
+      {footer && (
+        <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line bg-bg px-5 py-3">{footer}</footer>
+      )}
     </dialog>
-  );
-}
-
-interface ActionButtonProps {
-  children: ReactNode;
-  onClick: () => void;
-  disabled?: boolean;
-  /** `danger` marks the button that removes something. */
-  tone?: "plain" | "danger";
-  autoFocus?: boolean;
-}
-
-/** A bordered button, as used in dialogs and action bars. */
-export function ActionButton({ children, onClick, disabled = false, tone = "plain", autoFocus = false }: ActionButtonProps) {
-  const colour = disabled
-    ? "cursor-not-allowed border-line text-dim"
-    : tone === "danger"
-      ? "border-danger text-danger hover:bg-danger hover:text-bg"
-      : "border-line hover:bg-raised";
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      // The real `autofocus` attribute tells a dialog which control gets the
-      // focus when it opens. React's `autoFocus` prop would focus too early.
-      ref={
-        autoFocus
-          ? (element) => {
-              element?.setAttribute("autofocus", "");
-            }
-          : undefined
-      }
-      className={`border px-3 py-1 text-sm font-semibold whitespace-nowrap ${colour}`}
-    >
-      {children}
-    </button>
   );
 }

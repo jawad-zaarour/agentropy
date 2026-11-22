@@ -1,12 +1,9 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 
-// Fonts are bundled with the app: nothing is fetched from the network.
-import "@fontsource/ibm-plex-mono/400.css";
-import "@fontsource/ibm-plex-mono/500.css";
-import "@fontsource/ibm-plex-mono/600.css";
-import "@fontsource/ibm-plex-sans/400.css";
-import "@fontsource/ibm-plex-sans/500.css";
+// The typeface is bundled with the app: nothing is fetched from the network.
+// One variable file covers every weight.
+import "@fontsource-variable/geist-mono/wght.css";
 import "./theme/theme.css";
 
 import App from "./app/App";

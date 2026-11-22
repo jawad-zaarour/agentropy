@@ -1,5 +1,10 @@
+import { FolderGit2, Globe, Laptop } from "lucide-react";
+import { Field, Select } from "../../components/ui/Field";
+import { Segmented, type SegmentOption } from "../../components/ui/Segmented";
 import type { Scope } from "../../lib/api";
 import type { ProjectOption } from "./builders";
+
+type PickableScope = "user" | "project" | "project-local";
 
 interface ScopePickerProps {
   scope: Scope;
@@ -7,17 +12,32 @@ interface ScopePickerProps {
   project: string;
   onProject: (key: string) => void;
   projects: ProjectOption[];
+  /** Offer "Local": one project, on this machine only. */
   allowProjectLocal?: boolean;
-  labels?: {
-    user?: string;
-    project?: string;
-    projectLocal?: string;
-  };
+  /** The file or folder each choice writes to, shown under the choice. */
+  paths?: Partial<Record<PickableScope, string>>;
+  /** The words before the choices. */
+  label?: string;
+  /** One row instead of a box, for places where height is short. */
+  compact?: boolean;
+  /**
+   * Why the place cannot be changed, when it cannot: an edit keeps an item
+   * where it is. The choice stays readable; the other choices are switched off.
+   */
+  locked?: string;
 }
 
+const HINT: Record<PickableScope, string> = {
+  user: "Global: available in every project on this machine.",
+  project: "Lives in the project folder, shared with everyone who works on it.",
+  "project-local": "Applies to one project and stays on this machine.",
+};
+
+const NO_PROJECT = "No project folder was found in the last scan. Run Claude Code in a folder first, or choose Global.";
+
 /**
- * Reusable scope + project selector explaining clearly whether an item applies
- * to every project (`user`) or only one chosen repository (`project` / `project-local`).
+ * Where a new item goes: Global (every project) or one chosen project. The
+ * choice is explained in a sentence, with the path it writes to.
  */
 export function ScopePicker({
   scope,
@@ -26,74 +46,111 @@ export function ScopePicker({
   onProject,
   projects,
   allowProjectLocal = false,
-  labels,
+  paths,
+  label = "Save to",
+  compact = false,
+  locked,
 }: ScopePickerProps) {
-  const userLabel = labels?.user ?? "ALL PROJECTS (GLOBAL ~/.claude)";
-  const projLabel = labels?.project ?? "SPECIFIC PROJECT (.claude)";
-  const localLabel = labels?.projectLocal ?? "SPECIFIC PROJECT (LOCAL PRIVATE)";
+  const isLocked = locked !== undefined;
+  const options: SegmentOption<Scope>[] = (
+    [
+      { value: "user", label: "Global", icon: Globe, title: HINT.user },
+      { value: "project", label: "Project", icon: FolderGit2, title: HINT.project },
+      ...(allowProjectLocal ? [{ value: "project-local" as const, label: "Project, local only", icon: Laptop, title: HINT["project-local"] }] : []),
+    ] satisfies SegmentOption<Scope>[]
+  ).map((option) => (isLocked && option.value !== scope ? { ...option, disabled: true, title: locked } : option));
+  const key: PickableScope = scope === "project" || scope === "project-local" ? scope : "user";
+  const path = paths?.[key];
+  const needsProject = scope !== "user";
 
-  const options: { value: Scope; label: string; hint: string }[] = [
-    { value: "user", label: userLabel, hint: "Available across every project on this machine." },
-    { value: "project", label: projLabel, hint: "Lives inside the project folder (shared via git)." },
-  ];
-  if (allowProjectLocal) {
-    options.push({
-      value: "project-local",
-      label: localLabel,
-      hint: "Applies only to the selected project, stored privately on this machine.",
-    });
+  function choose(next: Scope) {
+    if (isLocked) {
+      return;
+    }
+    onScope(next);
+    if (next !== "user" && !project && projects.length > 0) {
+      onProject(projects[0].key);
+    }
   }
 
-  const activeHint = options.find((o) => o.value === scope)?.hint;
+  const choices = <Segmented label={isLocked ? "Where it is" : "Where it goes"} value={scope} onChange={choose} options={options} size="sm" />;
+  const projectOptions = projects.map((option) => (
+    <option key={option.key} value={option.key}>
+      {option.name} — {option.path}
+    </option>
+  ));
+  // A locked picker shows the project it is given even when that project's folder is gone from the list.
+  const projectKnown = projects.some((option) => option.key === project);
+  const lockedProject = isLocked && needsProject && !projectKnown && project !== "" && (
+    <option key={project} value={project}>
+      {project}
+    </option>
+  );
+  const noProject = needsProject && projects.length === 0 && !isLocked && (
+    <p role="alert" className="rounded-md bg-warn-soft px-3 py-2 text-xs text-warn">
+      {NO_PROJECT}
+    </p>
+  );
+  const lockedNote = isLocked && <p className="text-xs text-dim">{locked}</p>;
+  const showProject = needsProject && (projects.length > 0 || isLocked);
+
+  if (compact) {
+    return (
+      <div className="space-y-1.5">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          <span className="shrink-0 text-xs font-medium text-dim">{label}</span>
+          {choices}
+          {showProject && (
+            <Select
+              aria-label="Project"
+              value={project}
+              disabled={isLocked}
+              onChange={(event) => onProject(event.target.value)}
+              className="h-7 min-w-40 flex-1 text-xs"
+            >
+              {projectOptions}
+              {lockedProject}
+            </Select>
+          )}
+        </div>
+        {noProject}
+        {path && (
+          <p className="truncate text-xs text-dim" title={`${HINT[key]} Writes to ${path}`}>
+            Writes to <code className="text-fg">{path}</code>
+          </p>
+        )}
+        {lockedNote}
+      </div>
+    );
+  }
 
   return (
-    <div className="space-y-2 border border-line bg-raised p-2.5 text-xs">
-      <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label="Target scope">
-        {options.map((opt) => {
-          const active = scope === opt.value;
-          return (
-            <button
-              key={opt.value}
-              type="button"
-              role="radio"
-              aria-checked={active}
-              onClick={() => {
-                onScope(opt.value);
-                if (opt.value !== "user" && !project && projects.length > 0) {
-                  onProject(projects[0].key);
-                }
-              }}
-              className={`border px-2 py-1 text-left ${
-                active ? "border-fg bg-fg font-semibold text-bg" : "border-line bg-bg text-dim hover:text-fg"
-              }`}
-            >
-              {opt.label}
-            </button>
-          );
-        })}
+    <div className="space-y-2.5 rounded-lg border border-line bg-raised/50 p-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+        <span className="text-xs font-medium text-dim">{label}</span>
+        {choices}
       </div>
-      {activeHint && <p className="font-sans text-xs text-dim">{activeHint}</p>}
-
-      {scope !== "user" && (
-        <label className="block pt-1">
-          <span className="mb-1 block text-dim">TARGET PROJECT</span>
-          {projects.length === 0 ? (
-            <p className="text-danger">No existing projects on disk were found in the last scan.</p>
-          ) : (
-            <select
-              value={project}
-              onChange={(e) => onProject(e.target.value)}
-              className="w-full border border-line bg-bg px-2 py-1 text-xs text-fg"
-            >
-              {projects.map((p) => (
-                <option key={p.key} value={p.key}>
-                  {p.name} — {p.path}
-                </option>
-              ))}
-            </select>
+      <p className="text-xs text-dim">
+        {HINT[key]}
+        {path && (
+          <>
+            {" "}
+            Writes to <code className="text-fg">{path}</code>.
+          </>
+        )}
+      </p>
+      {noProject}
+      {showProject && (
+        <Field label="Project">
+          {(id) => (
+            <Select id={id} value={project} disabled={isLocked} onChange={(event) => onProject(event.target.value)}>
+              {projectOptions}
+              {lockedProject}
+            </Select>
           )}
-        </label>
+        </Field>
       )}
+      {lockedNote}
     </div>
   );
 }

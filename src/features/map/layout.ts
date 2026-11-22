@@ -18,16 +18,20 @@ export const PADDING = 16;
 /** How far a listed child is set in from its label. */
 export const INDENT = 16;
 
-/** Items need room for a name; branch and group labels are short. */
+/**
+ * Items need room for a name, and under it for their kind, their scope and
+ * how many sessions used them. A link also says why it is there ("used
+ * here"), so it is wider still. Branch and group labels are short.
+ */
 const WIDTH: Record<NodeType, number> = {
-  root: 248,
-  section: 232,
-  group: 216,
-  more: 216,
-  note: 216,
-  entity: 248,
-  ref: 248,
-  ghost: 248,
+  root: 288,
+  section: 256,
+  group: 248,
+  more: 248,
+  note: 248,
+  entity: 288,
+  ref: 312,
+  ghost: 272,
 };
 
 /** How wide a node of this type wants to be. */

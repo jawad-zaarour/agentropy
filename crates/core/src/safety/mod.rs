@@ -111,6 +111,11 @@ pub enum Change {
     CreateHook {
         input: HookInput,
     },
+    /// Change an existing hook where it is.
+    UpdateHook {
+        entity_id: String,
+        input: HookInput,
+    },
     EditMarkdown {
         entity_id: String,
         new_text: String,
@@ -131,8 +136,14 @@ pub enum Change {
         duplicate_entity_ids: Vec<String>,
         overwrite_global: bool,
     },
+    /// Delete one item, or several in one plan with one trash entry.
     Delete {
         entity_ids: Vec<String>,
+    },
+    /// Switch an item on or off without removing it, with the tool's own setting.
+    SetEnabled {
+        entity_id: String,
+        enabled: bool,
     },
 }
 
@@ -259,8 +270,11 @@ impl ChangePlan {
                         *args = mask_args(args);
                     }
                 }
+                // Any JSON file a plan rewrites is sent whole, and a settings
+                // file holds tokens in its `env` block as often as an MCP
+                // file does. All of them are masked, whatever they are called.
                 FileOp::Write { path, after, .. }
-                    if (path.ends_with(".mcp.json") || path.ends_with(".claude.json"))
+                    if path.to_ascii_lowercase().ends_with(".json")
                         && let Ok(mut parsed) =
                             serde_json::from_str::<serde_json::Value>(after) =>
                 {

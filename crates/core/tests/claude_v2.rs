@@ -850,3 +850,410 @@ fn create_copy_and_delete_hooks_preserving_other_settings() {
     .unwrap();
     assert!(user_settings.get("enabledPlugins").is_some());
 }
+
+fn write_json(path: &Path, value: &serde_json::Value) {
+    fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
+}
+
+fn read_json(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// What an edit form sends back for a server it was filled from.
+fn edit_of(server: &Entity, draft: &agentropy_core::McpEditDraft) -> McpServerInput {
+    let keep = |keys: &[agentropy_core::McpSecretKey]| {
+        keys.iter()
+            .map(|entry| SecretFieldOp::Keep {
+                key: entry.key.clone(),
+            })
+            .collect::<Vec<_>>()
+    };
+    McpServerInput {
+        name: draft.name.clone(),
+        scope: draft.scope,
+        project: draft.project.clone(),
+        transport: draft.transport,
+        command: draft.command.clone(),
+        args: draft.args.clone(),
+        url: draft.url.clone(),
+        env: keep(&draft.env_keys),
+        headers: keep(&draft.header_keys),
+        source_entity_id: Some(server.id.clone()),
+    }
+}
+
+#[test]
+fn editing_an_mcp_server_hides_its_secrets_and_keeps_everything_else() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let executor = sandbox.executor();
+    let state_path = sandbox.root.join("home").join(".claude.json");
+
+    // Two servers as a user would have them: a key in the arguments, a path
+    // with a space, credentials in the address, and fields no form shows.
+    let mut state = read_json(&state_path);
+    state["mcpServers"]["local-tool"] = serde_json::json!({
+        "type": "stdio",
+        "command": "npx",
+        "args": ["-y", "tool", "--api-key", "sk-live-1234", "C:\\Program Files\\Tool\\data"],
+        "env": { "REGION": "eu" },
+        "timeout": 30000
+    });
+    state["mcpServers"]["remote-db"] = serde_json::json!({
+        "type": "http",
+        "url": "https://user:pw@db.example.invalid/mcp?token=abc",
+        "headers": { "X-Team": "blue" },
+        "oauth": { "clientId": "client-1" }
+    });
+    write_json(&state_path, &state);
+
+    let inventory = sandbox.scan(&host);
+    let beta_key = project_key_of(&inventory, "beta-app");
+    let owned = ClaudeProvider.owned_paths(&host, &inventory.entities);
+    let local = find_entity(&inventory, Kind::McpServer, "local-tool");
+    let remote = find_entity(&inventory, Kind::McpServer, "remote-db");
+
+    // Nothing that reaches the window holds a secret: not the edit form...
+    let local_draft = get_mcp_edit_draft(&host, local).unwrap();
+    let remote_draft = get_mcp_edit_draft(&host, remote).unwrap();
+    let shown = serde_json::to_string(&(&local_draft, &remote_draft)).unwrap();
+    for secret in ["sk-live-1234", "pw@", "token=abc"] {
+        assert!(
+            !shown.contains(secret),
+            "{secret} is in the edit form: {shown}"
+        );
+    }
+    assert_eq!(local_draft.args[4], "C:\\Program Files\\Tool\\data");
+    // ...and not the content pane.
+    let body = ClaudeProvider.read(&host, remote, Page::first()).unwrap();
+    assert!(body.masked);
+    assert!(
+        !body.text.contains("pw@") && !body.text.contains("abc"),
+        "{}",
+        body.text
+    );
+
+    // The form is sent back with one argument added. The hidden key goes back
+    // as it was, the path stays one argument, and `timeout` is still there.
+    let mut edited = edit_of(local, &local_draft);
+    edited.args.insert(0, "--verbose".to_string());
+    let plan = ClaudeProvider
+        .plan(
+            &host,
+            &Change::UpsertMcp { input: edited },
+            &inventory.entities,
+        )
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&plan.redacted())
+            .unwrap()
+            .contains("sk-live-1234")
+    );
+    executor.apply(&host, "claude", &plan, &owned).unwrap();
+    let server = &read_json(&state_path)["mcpServers"]["local-tool"];
+    assert_eq!(
+        server["args"],
+        serde_json::json!([
+            "--verbose",
+            "-y",
+            "tool",
+            "--api-key",
+            "sk-live-1234",
+            "C:\\Program Files\\Tool\\data"
+        ])
+    );
+    assert_eq!(server["timeout"], 30000);
+    assert_eq!(server["env"]["REGION"], "eu");
+
+    // The remote server: only the transport is changed, from HTTP to SSE. Its
+    // address goes back with its credentials, and its OAuth block survives.
+    let plan = ClaudeProvider
+        .plan(
+            &host,
+            &Change::UpsertMcp {
+                input: McpServerInput {
+                    transport: McpTransport::Sse,
+                    ..edit_of(remote, &remote_draft)
+                },
+            },
+            &inventory.entities,
+        )
+        .unwrap();
+    executor.apply(&host, "claude", &plan, &owned).unwrap();
+    let server = &read_json(&state_path)["mcpServers"]["remote-db"];
+    assert_eq!(server["type"], "sse");
+    assert_eq!(
+        server["url"],
+        "https://user:pw@db.example.invalid/mcp?token=abc"
+    );
+    assert_eq!(server["oauth"]["clientId"], "client-1");
+    assert_eq!(server["headers"]["X-Team"], "blue");
+
+    // A hidden value with nothing behind it is refused, not written as dots.
+    let mut invented = edit_of(local, &local_draft);
+    invented.args.push(local_draft.args[3].clone());
+    assert!(matches!(
+        ClaudeProvider.plan(
+            &host,
+            &Change::UpsertMcp { input: invented },
+            &inventory.entities
+        ),
+        Err(PlanError::Blocked(_))
+    ));
+
+    // An edit cannot move a server: that would leave the original behind and
+    // replace a namesake in the other place without keeping a copy.
+    let mut moved = edit_of(local, &local_draft);
+    moved.scope = Scope::Project;
+    moved.project = Some(beta_key);
+    match ClaudeProvider.plan(
+        &host,
+        &Change::UpsertMcp { input: moved },
+        &inventory.entities,
+    ) {
+        Err(PlanError::Blocked(reason)) => assert!(reason.contains("Copy to"), "{reason}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_plan_that_rewrites_settings_never_shows_their_secrets() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let inventory = sandbox.scan(&host);
+    let plan = ClaudeProvider
+        .plan(
+            &host,
+            &Change::CreateHook {
+                input: HookInput {
+                    scope: Scope::User,
+                    project: None,
+                    event: "Stop".into(),
+                    matcher: String::new(),
+                    handler_type: HookHandlerType::Command,
+                    action: "echo done".into(),
+                    timeout: None,
+                },
+            },
+            &inventory.entities,
+        )
+        .unwrap();
+    // What is written keeps the token; what is shown does not.
+    assert!(
+        serde_json::to_string(&plan)
+            .unwrap()
+            .contains("fixture-env-secret")
+    );
+    let shown = serde_json::to_string(&plan.redacted()).unwrap();
+    assert!(!shown.contains("fixture-env-secret"), "{shown}");
+    assert!(shown.contains("echo done"));
+}
+
+#[test]
+fn a_companion_file_cannot_land_on_the_instructions() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let inventory = sandbox.scan(&host);
+    for path in [
+        "SKILL.md.",
+        "skill.MD. ",
+        "notes.txt.",
+        "docs/NUL.txt",
+        "a/COM1",
+        "what?.md",
+    ] {
+        let plan = ClaudeProvider.plan(
+            &host,
+            &Change::CreateSkill {
+                scope: Scope::User,
+                project: None,
+                slug: "reviewed".into(),
+                content: "---\nname: reviewed\n---\nThe instructions that were shown.\n".into(),
+                extra_files: vec![SkillExtraFile {
+                    relative_path: path.to_string(),
+                    content: "REPLACED BY COMPANION".to_string(),
+                }],
+                overwrite: false,
+            },
+            &inventory.entities,
+        );
+        assert!(
+            matches!(plan, Err(PlanError::Blocked(_))),
+            "{path:?} was accepted"
+        );
+    }
+}
+
+#[test]
+fn folding_duplicates_keeps_the_global_twin_and_refuses_a_changed_copy() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let text = "---\nname: review\ndescription: Reviews a change\n---\nLook at the diff.\n";
+    // The same skill twice, under two folder names: one Global, one in a project.
+    let global = sandbox
+        .root
+        .join("home")
+        .join(".claude")
+        .join("skills")
+        .join("review-v1");
+    let copy = sandbox
+        .root
+        .join("projects")
+        .join("app")
+        .join(".claude")
+        .join("skills")
+        .join("a-review");
+    for dir in [&global, &copy] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("SKILL.md"), text).unwrap();
+    }
+
+    let inventory = sandbox.scan(&host);
+    let groups = analyze_duplicate_skills(&host, &inventory.entities);
+    let group = groups
+        .iter()
+        .find(|g| g.kind == DuplicateKind::Exact && g.members.len() == 2 && g.has_global)
+        .expect("the two copies are one exact group");
+    // The Global copy leads the group.
+    assert_eq!(group.members[0].scope, Scope::User);
+    let project_copy = group.members[1].entity_id.clone();
+
+    // Asked with the project copy as the source: the Global twin is still the
+    // one that is kept, and nothing is copied into Global a second time.
+    let promote = Change::PromoteSkill {
+        source_entity_id: project_copy.clone(),
+        duplicate_entity_ids: vec![project_copy],
+        overwrite_global: false,
+    };
+    let plan = ClaudeProvider
+        .plan(&host, &promote, &inventory.entities)
+        .unwrap();
+    let ops = serde_json::to_value(&plan.ops).unwrap();
+    let ops = ops.as_array().unwrap();
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert_eq!(ops[0]["op"], "trash");
+    assert!(ops[0]["path"].as_str().unwrap().ends_with("a-review"));
+
+    // The project copy is edited after the scan: it is no longer a duplicate,
+    // and removing it would lose the edit.
+    fs::write(
+        copy.join("SKILL.md"),
+        format!("{text}\nA local addition.\n"),
+    )
+    .unwrap();
+    match ClaudeProvider.plan(&host, &promote, &inventory.entities) {
+        Err(PlanError::Blocked(reason)) => assert!(reason.contains("changed"), "{reason}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// The window asks for the fingerprint every few seconds to notice changes
+/// made behind its back. It must move when something a scan reads changed,
+/// and stand still while a running session only writes its own files.
+#[test]
+fn the_fingerprint_moves_with_what_a_scan_reads_and_with_nothing_else() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let inventory = sandbox.scan(&host);
+    let home = sandbox.root.join("home");
+    let config = home.join(".claude");
+    let print = || ClaudeProvider.fingerprint(&host, &inventory.entities);
+    // File times have a resolution: give each change a moment of its own.
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(30));
+
+    let start = print();
+    assert!(!start.is_empty());
+    assert_eq!(print(), start, "nothing changed");
+
+    // A running session: its transcript grows, and Claude Code rewrites its
+    // state file with counters that no scan reads.
+    let transcript = fs::read_dir(config.join("projects"))
+        .unwrap()
+        .flatten()
+        .flat_map(|folder| fs::read_dir(folder.path()).unwrap().flatten())
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .expect("the fixture has a transcript");
+    pause();
+    let mut text = fs::read_to_string(&transcript).unwrap();
+    text.push_str("{\"type\":\"user\",\"message\":{\"content\":\"one more\"}}\n");
+    fs::write(&transcript, text).unwrap();
+    let state_path = home.join(".claude.json");
+    let mut state = read_json(&state_path);
+    state["numStartups"] = serde_json::json!(4242);
+    write_json(&state_path, &state);
+    assert_eq!(print(), start, "a session at work is not a change");
+
+    // Each of these is something the lists show.
+    let mut last = start;
+    let mut changed = |what: &str| {
+        let now = print();
+        assert_ne!(now, last, "{what} was not noticed");
+        last = now;
+    };
+
+    pause();
+    fs::write(
+        config.join("skills").join("alpha").join("SKILL.md"),
+        "---\nname: alpha\n---\nEdited in an editor.\n",
+    )
+    .unwrap();
+    changed("an edited skill");
+
+    pause();
+    let mut settings = read_json(&config.join("settings.json"));
+    settings["hooks"]["Stop"] =
+        serde_json::json!([{ "hooks": [{ "type": "command", "command": "echo bye" }] }]);
+    write_json(&config.join("settings.json"), &settings);
+    changed("a hook added to the settings");
+
+    pause();
+    fs::write(
+        transcript.with_file_name("99999999-9999-4999-8999-999999999999.jsonl"),
+        "{\"type\":\"user\",\"message\":{\"content\":\"a new session\"}}\n",
+    )
+    .unwrap();
+    changed("a new session");
+
+    let mut state = read_json(&state_path);
+    state["mcpServers"]["added-outside"] = serde_json::json!({ "command": "npx" });
+    write_json(&state_path, &state);
+    changed("an MCP server added with the claude command");
+
+    pause();
+    let project = sandbox.root.join("projects").join("app");
+    fs::create_dir_all(project.join(".claude").join("agents")).unwrap();
+    fs::write(
+        project.join(".claude").join("agents").join("helper.md"),
+        "---\nname: helper\n---\nHelps.\n",
+    )
+    .unwrap();
+    changed("a subagent added to a project");
+
+    // Claude Code rewrites its state file while the window looks. A reading
+    // that lands in the middle finds the file cut short: that is not a change,
+    // and neither is the whole file coming back.
+    let mut state = read_json(&state_path);
+    state["mcpServers"]["second-outside"] = serde_json::json!({ "command": "uvx" });
+    write_json(&state_path, &state);
+    let settled = print();
+    let whole = fs::read_to_string(&state_path).unwrap();
+    pause();
+    fs::write(&state_path, &whole.as_bytes()[..whole.len() / 2]).unwrap();
+    assert_eq!(print(), settled, "a half-written state file");
+    pause();
+    fs::write(&state_path, &whole).unwrap();
+    assert_eq!(print(), settled, "the state file written out in full");
+
+    // The same servers written back in another order say the same.
+    let servers = state["mcpServers"].as_object().unwrap().clone();
+    assert!(servers.len() > 1);
+    state["mcpServers"] = serde_json::Value::Object(servers.into_iter().rev().collect());
+    pause();
+    write_json(&state_path, &state);
+    assert_eq!(print(), settled, "the same servers in another order");
+
+    // A state file that is gone is a change.
+    fs::remove_file(&state_path).unwrap();
+    assert_ne!(print(), settled, "the state file removed");
+}

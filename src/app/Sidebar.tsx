@@ -1,13 +1,26 @@
+import {
+  Compass,
+  CopyCheck,
+  LayoutDashboard,
+  type LucideIcon,
+  Monitor,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Search,
+  Sun,
+  Trash2,
+  Waypoints,
+} from "lucide-react";
+import { IconButton } from "../components/ui/Button";
+import { Kbd } from "../components/ui/Card";
+import { Segmented, type SegmentOption } from "../components/ui/Segmented";
 import type { Inventory, Kind } from "../lib/api";
-import { formatCount, KIND_LABEL, KIND_ORDER } from "../lib/format";
-
-export type View =
-  | { type: "overview" }
-  /** The map, centred on one item (`focus`) or on the whole machine. */
-  | { type: "map"; focus: string | null }
-  | { type: "duplicates" }
-  | { type: "kind"; kind: Kind }
-  | { type: "trash" };
+import { formatCount, KIND_LABEL } from "../lib/format";
+import { KIND_META } from "../lib/kinds";
+import { modKey } from "../lib/platform";
+import type { ThemeMode } from "../theme/tokens";
+import { HOME, listOf, type View } from "./routes";
 
 interface SidebarProps {
   inventory: Inventory | null;
@@ -15,129 +28,232 @@ interface SidebarProps {
   duplicateCount: number;
   view: View;
   onView: (view: View) => void;
+  onOpenPalette: () => void;
+  theme: ThemeMode;
+  onTheme: (mode: ThemeMode) => void;
+  /** Icons only. */
+  collapsed: boolean;
+  /** Absent when the window is too narrow for the full sidebar. */
+  onToggleCollapsed?: () => void;
 }
+
+const WORKSPACE_KINDS: Kind[] = ["project", "session"];
+const CONFIG_KINDS: Kind[] = ["skill", "agent", "command", "hook", "mcp-server", "memory", "plugin", "setting"];
+
+const THEME_OPTIONS: SegmentOption<ThemeMode>[] = [
+  { value: "light", label: "Light", icon: Sun },
+  { value: "dark", label: "Dark", icon: Moon },
+  { value: "system", label: "System", icon: Monitor, title: "Follow the operating system" },
+];
 
 function countOf(inventory: Inventory | null, kind: Kind): number {
   return inventory?.counts.find((entry) => entry.kind === kind)?.count ?? 0;
 }
 
-interface MenuButtonProps {
+/** The app's mark: a prompt and a cursor. */
+export function Logo({ size = 32 }: { size?: number }) {
+  return (
+    <span
+      aria-hidden="true"
+      className="grid shrink-0 place-items-center rounded-[9px] bg-primary text-on-primary shadow-primary"
+      style={{ width: size, height: size }}
+    >
+      <svg viewBox="0 0 32 32" width={size} height={size} fill="none">
+        <path d="M9 11l6 5-6 5" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
+        {/* The cursor: the accent, lightened or darkened to stand out on the tile in either theme. */}
+        <rect x="17.5" y="19.2" width="6.5" height="2.8" rx="1.4" fill="color-mix(in srgb, var(--accent) 55%, var(--on-primary))" />
+      </svg>
+    </span>
+  );
+}
+
+interface NavItemProps {
+  icon: LucideIcon;
   label: string;
   selected: boolean;
+  collapsed: boolean;
   count?: number;
-  badgeTone?: "plain" | "accent";
+  /** Draws the count as something to look at, not just a total. */
+  attention?: boolean;
   onClick: () => void;
 }
 
-function MenuButton({ label, selected, count, badgeTone = "plain", onClick }: MenuButtonProps) {
-  const tone = selected
-    ? "bg-fg font-semibold text-bg focus-visible:outline-bg"
-    : `hover:bg-raised ${count === 0 ? "text-dim" : ""}`;
+function NavItem({ icon: Icon, label, selected, collapsed, count, attention = false, onClick }: NavItemProps) {
+  const hasCount = count !== undefined && count > 0;
+  const spoken = hasCount ? `${label}, ${formatCount(count)}` : label;
+  const chip = selected
+    ? "bg-on-primary/15 text-on-primary"
+    : attention
+      ? "bg-warn-soft text-warn"
+      : "bg-fg/[0.06] text-dim";
   return (
     <button
       type="button"
       onClick={onClick}
       aria-current={selected ? "page" : undefined}
-      className={`flex w-full items-center gap-2 px-3 py-0.5 text-left focus-visible:-outline-offset-2 ${tone}`}
+      aria-label={collapsed ? spoken : undefined}
+      title={collapsed ? spoken : undefined}
+      className={`flex h-8 items-center gap-2.5 rounded-lg text-[13px] transition-colors duration-150 focus-visible:outline-offset-1 ${
+        collapsed ? "mx-auto w-9 justify-center" : "w-full px-2.5 text-left"
+      } ${selected ? "bg-primary font-medium text-on-primary shadow-primary" : "text-dim hover:bg-fg/[0.06] hover:text-fg"}`}
     >
-      <span aria-hidden="true" className="w-2 shrink-0">
-        {selected ? ">" : ""}
-      </span>
-      <span className="min-w-0 flex-1 truncate">{label}</span>
-      {count !== undefined && (
-        <span className={`shrink-0 ${!selected && badgeTone === "accent" && count > 0 ? "text-accent font-semibold" : ""}`}>
-          {formatCount(count)}
-        </span>
+      <Icon size={15} aria-hidden="true" className="shrink-0" />
+      {!collapsed && (
+        <>
+          <span className="min-w-0 flex-1 truncate">{label}</span>
+          {hasCount && (
+            <span className={`shrink-0 rounded-[5px] px-1.5 text-[11px] leading-[18px] ${chip}`}>{formatCount(count)}</span>
+          )}
+        </>
       )}
     </button>
   );
 }
 
-function Heading({ children }: { children: string }) {
-  return (
-    <h2 className="mt-3 px-3 pb-1 text-xs tracking-widest text-dim">
-      <span aria-hidden="true">── </span>
-      {children}
-      <span aria-hidden="true"> ──</span>
-    </h2>
+function Heading({ children, collapsed }: { children: string; collapsed: boolean }) {
+  if (collapsed) {
+    return <div role="separator" className="mx-3 my-2 border-t border-line" />;
+  }
+  return <h2 className="px-2.5 pt-4 pb-1 text-[11px] font-medium tracking-wider text-dim uppercase">{children}</h2>;
+}
+
+/** Section navigation: the screens on top, then the kinds of item by what you do with them. */
+export function Sidebar({
+  inventory,
+  trashCount,
+  duplicateCount,
+  view,
+  onView,
+  onOpenPalette,
+  theme,
+  onTheme,
+  collapsed,
+  onToggleCollapsed,
+}: SidebarProps) {
+  const kindItem = (kind: Kind) => (
+    <li key={kind}>
+      <NavItem
+        icon={KIND_META[kind].icon}
+        label={KIND_LABEL[kind]}
+        count={countOf(inventory, kind)}
+        collapsed={collapsed}
+        selected={view.type === "kind" && view.kind === kind}
+        onClick={() => onView(listOf(kind))}
+      />
+    </li>
   );
-}
 
-function viewValue(view: View): string {
-  return view.type === "kind" ? view.kind : view.type;
-}
+  const nextTheme = THEME_OPTIONS[(THEME_OPTIONS.findIndex((option) => option.value === theme) + 1) % THEME_OPTIONS.length];
+  const currentTheme = THEME_OPTIONS.find((option) => option.value === theme) ?? THEME_OPTIONS[2];
 
-function viewFromValue(value: string): View {
-  if (value === "overview" || value === "trash" || value === "duplicates") {
-    return { type: value };
-  }
-  if (value === "map") {
-    return { type: "map", focus: null };
-  }
-  return { type: "kind", kind: value as Kind };
-}
-
-/** Section navigation, styled as a WebTUI menu. */
-export function Sidebar({ inventory, trashCount, duplicateCount, view, onView }: SidebarProps) {
   return (
-    <>
-      {/* Wide windows: persistent vertical sidebar. */}
-      <nav
-        aria-label="Sections"
-        className="hidden w-52 shrink-0 flex-col overflow-y-auto border-r border-line bg-bg py-2 text-sm md:flex lg:w-60"
-      >
-        <MenuButton label="OVERVIEW" selected={view.type === "overview"} onClick={() => onView({ type: "overview" })} />
-        <MenuButton label="MAP" selected={view.type === "map"} onClick={() => onView({ type: "map", focus: null })} />
-        <MenuButton
-          label="DUPLICATES"
-          count={duplicateCount}
-          badgeTone="accent"
-          selected={view.type === "duplicates"}
-          onClick={() => onView({ type: "duplicates" })}
-        />
-        <Heading>INVENTORY</Heading>
-        <ul>
-          {KIND_ORDER.map((kind) => (
-            <li key={kind}>
-              <MenuButton
-                label={kind === "memory" ? "MEMORY & RULES" : KIND_LABEL[kind]}
-                count={countOf(inventory, kind)}
-                selected={view.type === "kind" && view.kind === kind}
-                onClick={() => onView({ type: "kind", kind })}
-              />
-            </li>
-          ))}
+    <aside className={`flex shrink-0 flex-col border-r border-line bg-sidebar ${collapsed ? "w-14" : "w-60"}`}>
+      <div className={`flex shrink-0 items-center gap-2.5 pt-3 pb-2 ${collapsed ? "flex-col px-0" : "px-3"}`}>
+        <Logo />
+        {!collapsed && (
+          <div className="min-w-0 flex-1 leading-tight">
+            <p className="truncate text-sm font-semibold">agentropy</p>
+            <p className="truncate text-[11px] text-dim">AI control panel</p>
+          </div>
+        )}
+        {onToggleCollapsed && (
+          <IconButton
+            icon={collapsed ? PanelLeftOpen : PanelLeftClose}
+            label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            size="sm"
+            onClick={onToggleCollapsed}
+          />
+        )}
+      </div>
+
+      <div className={`shrink-0 pb-1 ${collapsed ? "px-0" : "px-3"}`}>
+        {collapsed ? (
+          <IconButton icon={Search} label={`Search (${modKey()}+K)`} onClick={onOpenPalette} className="mx-auto flex" />
+        ) : (
+          <button
+            type="button"
+            onClick={onOpenPalette}
+            className="flex h-8 w-full items-center gap-2 rounded-lg border border-line bg-surface px-2.5 text-[13px] text-dim shadow-card transition-colors duration-150 hover:text-fg"
+          >
+            <Search size={14} aria-hidden="true" className="shrink-0" />
+            <span className="min-w-0 flex-1 truncate text-left">Search…</span>
+            <span aria-hidden="true" className="flex shrink-0 gap-0.5">
+              <Kbd>{modKey()}</Kbd>
+              <Kbd>K</Kbd>
+            </span>
+          </button>
+        )}
+      </div>
+
+      <nav aria-label="Sections" className={`min-h-0 flex-1 overflow-y-auto pb-3 ${collapsed ? "px-0" : "px-3"}`}>
+        <ul className="space-y-0.5 pt-2">
+          <li>
+            <NavItem icon={LayoutDashboard} label="Overview" collapsed={collapsed} selected={view.type === "overview"} onClick={() => onView(HOME)} />
+          </li>
+          <li>
+            <NavItem
+              icon={Waypoints}
+              label="Map"
+              collapsed={collapsed}
+              selected={view.type === "map"}
+              onClick={() => onView({ type: "map", focus: null })}
+            />
+          </li>
+          <li>
+            <NavItem
+              icon={Compass}
+              label="Discover"
+              collapsed={collapsed}
+              selected={view.type === "discover"}
+              onClick={() => onView({ type: "discover", kind: "skill" })}
+            />
+          </li>
         </ul>
-        <Heading>SAFETY</Heading>
-        <MenuButton
-          label="TRASH"
-          count={trashCount}
-          selected={view.type === "trash"}
-          onClick={() => onView({ type: "trash" })}
-        />
+
+        <Heading collapsed={collapsed}>Workspace</Heading>
+        <ul className="space-y-0.5">{WORKSPACE_KINDS.map(kindItem)}</ul>
+
+        <Heading collapsed={collapsed}>Configuration</Heading>
+        <ul className="space-y-0.5">{CONFIG_KINDS.map(kindItem)}</ul>
+
+        <Heading collapsed={collapsed}>Maintenance</Heading>
+        <ul className="space-y-0.5">
+          <li>
+            <NavItem
+              icon={CopyCheck}
+              label="Duplicates"
+              count={duplicateCount}
+              attention
+              collapsed={collapsed}
+              selected={view.type === "duplicates"}
+              onClick={() => onView({ type: "duplicates" })}
+            />
+          </li>
+          <li>
+            <NavItem
+              icon={Trash2}
+              label="Trash"
+              count={trashCount}
+              collapsed={collapsed}
+              selected={view.type === "trash"}
+              onClick={() => onView({ type: "trash" })}
+            />
+          </li>
+        </ul>
       </nav>
 
-      {/* Narrow windows: native dropdown selector. */}
-      <nav aria-label="Sections" className="shrink-0 border-b border-line bg-bg px-3 py-1 text-sm md:hidden">
-        <label>
-          <span className="text-dim">SECTION </span>
-          <select
-            className="border border-line bg-bg px-1 py-0.5 text-fg"
-            value={viewValue(view)}
-            onChange={(event) => onView(viewFromValue(event.target.value))}
-          >
-            <option value="overview">OVERVIEW</option>
-            <option value="map">MAP</option>
-            <option value="duplicates">DUPLICATES ({duplicateCount})</option>
-            {KIND_ORDER.map((kind) => (
-              <option key={kind} value={kind}>
-                {kind === "memory" ? "MEMORY & RULES" : KIND_LABEL[kind]} ({countOf(inventory, kind)})
-              </option>
-            ))}
-            <option value="trash">TRASH ({trashCount})</option>
-          </select>
-        </label>
-      </nav>
-    </>
+      <div className={`shrink-0 border-t border-line py-2.5 ${collapsed ? "px-0" : "px-3"}`}>
+        {collapsed ? (
+          <IconButton
+            icon={currentTheme.icon ?? Monitor}
+            label={`Theme: ${currentTheme.label}. Switch to ${nextTheme.label}.`}
+            onClick={() => onTheme(nextTheme.value)}
+            className="mx-auto flex"
+          />
+        ) : (
+          <Segmented label="Colour theme" value={theme} onChange={onTheme} options={THEME_OPTIONS} variant="ink" size="sm" fill />
+        )}
+      </div>
+    </aside>
   );
 }

@@ -11,19 +11,20 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use agentropy_core::catalog::{
     fetch_catalog_detail as core_fetch_catalog_detail,
     fetch_companion_preview as core_fetch_companion_preview,
-    fetch_skill_companions as core_fetch_skill_companions, search_catalog as core_search_catalog,
+    fetch_skill_companions as core_fetch_skill_companions, popular_catalog as core_popular_catalog,
+    search_catalog as core_search_catalog,
 };
 use agentropy_core::providers::claude::{
     PROVIDER as CLAUDE_PROVIDER, analyze_duplicate_skills, diff_skills as core_diff_skills,
-    get_mcp_edit_draft as core_mcp_draft,
+    get_hook_edit_draft as core_hook_draft, get_mcp_edit_draft as core_mcp_draft,
 };
 use agentropy_core::safety::{
     Change, ChangePlan, Executor, PendingPlan, Receipt, RestoreReport, Trash, TrashEntry,
 };
 use agentropy_core::{
     Body, CatalogCompanionFile, CatalogDetail, CatalogItem, CatalogKind, CatalogSearchResult,
-    DuplicateSkillGroup, Entity, Host, Inventory, McpEditDraft, Page, Registry, ScanRequest,
-    SkillDiff, SkillExtraFile, scan_all,
+    DuplicateSkillGroup, Entity, HookInput, Host, Inventory, McpEditDraft, Page, Registry,
+    ScanRequest, SkillDiff, SkillExtraFile, scan_all,
 };
 
 const EDITING_OFF: &str = "Editing is off. Switch it on in the top bar first.";
@@ -79,6 +80,26 @@ async fn scan(state: State<'_>) -> Result<Inventory, String> {
     .await
 }
 
+/// A short text that changes when something on disk changed since the last
+/// scan. Reads sizes and times only. Empty before the first scan.
+#[tauri::command]
+async fn disk_fingerprint(state: State<'_>) -> Result<String, String> {
+    let shared = state.inner().clone();
+    background(move || {
+        let entities = locked(&shared.last_scan)
+            .as_ref()
+            .map(|inventory| inventory.entities.clone())
+            .unwrap_or_default();
+        Ok(shared
+            .registry
+            .iter()
+            .map(|provider| provider.fingerprint(&shared.host, &entities))
+            .collect::<Vec<_>>()
+            .join("."))
+    })
+    .await
+}
+
 /// Load the content of one item found by the last scan.
 #[tauri::command]
 async fn read_entity(state: State<'_>, id: String) -> Result<Body, String> {
@@ -94,6 +115,30 @@ async fn read_entity(state: State<'_>, id: String) -> Result<Body, String> {
             .ok_or("The provider for this item is not available.")?;
         provider
             .read(&shared.host, &entity, Page::first())
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+/// One page of a session's conversation, read from a byte offset of its
+/// transcript. The window passes the id of a session from the last scan and a
+/// number: the core finds the file, shortens what it shows and masks secrets.
+#[tauri::command]
+async fn read_session(
+    state: State<'_>,
+    id: String,
+    offset: u64,
+) -> Result<agentropy_core::SessionPage, String> {
+    let shared = state.inner().clone();
+    background(move || {
+        let entity = locked(&shared.last_scan)
+            .as_ref()
+            .and_then(|inventory| inventory.entities.iter().find(|e| e.id == id).cloned())
+            .ok_or("This session is no longer in the inventory. Rescan and try again.")?;
+        if entity.provider != CLAUDE_PROVIDER {
+            return Err("Conversations of this tool cannot be read yet.".to_string());
+        }
+        agentropy_core::providers::claude::read_session(&shared.host, &entity, offset)
             .map_err(|error| error.to_string())
     })
     .await
@@ -148,6 +193,8 @@ fn queue_plan(shared: &Shared, provider_id: &str, change: &Change) -> Result<Pen
 fn provider_for_change<'a>(change: &Change, entities: &'a [Entity]) -> Result<&'a str, String> {
     let target_id = match change {
         Change::EditMarkdown { entity_id, .. }
+        | Change::UpdateHook { entity_id, .. }
+        | Change::SetEnabled { entity_id, .. }
         | Change::CopyItem { entity_id, .. }
         | Change::PromoteSkill {
             source_entity_id: entity_id,
@@ -291,6 +338,22 @@ async fn get_mcp_edit_draft(state: State<'_>, id: String) -> Result<McpEditDraft
     .await
 }
 
+/// What the edit form of a hook starts from. The command or prompt is whole;
+/// an address has its secrets masked.
+#[tauri::command]
+async fn get_hook_edit_draft(state: State<'_>, id: String) -> Result<HookInput, String> {
+    let shared = state.inner().clone();
+    background(move || {
+        let entities = last_scan_entities(&shared)?;
+        let entity = entities
+            .iter()
+            .find(|e| e.id == id)
+            .ok_or("This hook is no longer in the inventory. Rescan and try again.")?;
+        core_hook_draft(entity).map_err(|e| e.to_string())
+    })
+    .await
+}
+
 /// Search open web registries (`skills.sh`, `aitmpl.com`) and optionally live
 /// GitHub repositories (`include_github`) for skills, subagents, and hooks.
 #[tauri::command]
@@ -310,6 +373,17 @@ async fn search_catalog(
         ))
     })
     .await
+}
+
+/// The most-installed skills, subagents or hooks in the open registry index:
+/// what the catalog screen lists before anything has been typed.
+#[tauri::command]
+async fn popular_catalog(
+    state: State<'_>,
+    kind: CatalogKind,
+) -> Result<CatalogSearchResult, String> {
+    let shared = state.inner().clone();
+    background(move || Ok(core_popular_catalog(&shared.host, kind))).await
 }
 
 /// Fetch raw Markdown or parsed Hook details for a selected catalog item so the
@@ -528,19 +602,28 @@ async fn list_trash(state: State<'_>) -> Result<Vec<TrashEntry>, String> {
     .await
 }
 
-/// Put a trash entry back where it came from. Never overwrites. A kept
-/// server definition is put back by the tool's own command.
+/// Put a trash entry back where it came from. A kept server definition is
+/// put back by the tool's own command. Nothing is ever overwritten: by
+/// default an item whose place is taken stays in the trash; with `replace`,
+/// what is in its place is moved to the trash first, which is how a save or
+/// a replacement is undone.
 #[tauri::command]
-async fn restore_trash(state: State<'_>, id: String) -> Result<RestoreReport, String> {
+async fn restore_trash(
+    state: State<'_>,
+    id: String,
+    replace: Option<bool>,
+) -> Result<RestoreReport, String> {
     let shared = state.inner().clone();
     background(move || {
         if shared.executor.is_read_only() {
             return Err(EDITING_OFF.to_string());
         }
-        shared
-            .executor
-            .restore(&shared.host, &id)
-            .map_err(|error| error.to_string())
+        let restored = if replace == Some(true) {
+            shared.executor.restore_replacing(&shared.host, &id)
+        } else {
+            shared.executor.restore(&shared.host, &id)
+        };
+        restored.map_err(|error| error.to_string())
     })
     .await
 }
@@ -579,7 +662,9 @@ pub fn run() {
         .manage(shared)
         .invoke_handler(tauri::generate_handler![
             scan,
+            disk_fingerprint,
             read_entity,
+            read_session,
             set_editing,
             plan_delete,
             plan_change,
@@ -587,7 +672,9 @@ pub fn run() {
             find_duplicate_skills,
             diff_skills,
             get_mcp_edit_draft,
+            get_hook_edit_draft,
             search_catalog,
+            popular_catalog,
             fetch_catalog_detail,
             fetch_companion_preview,
             fetch_skill_companions,

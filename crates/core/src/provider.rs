@@ -48,6 +48,14 @@ pub trait Provider: Send + Sync {
     /// Paths to watch, and the item kinds each one invalidates.
     fn watch(&self, host: &Host) -> Vec<WatchPath>;
 
+    /// A short text that changes when something a scan reads was changed on
+    /// disk, and stays the same otherwise. Cheap enough to ask for every few
+    /// seconds: it looks at sizes and times, not at content. `entities` is
+    /// the last inventory, which names the project folders to look into.
+    fn fingerprint(&self, _host: &Host, _entities: &[Entity]) -> String {
+        String::new()
+    }
+
     /// Live sessions, if the tool exposes any signal.
     fn running(&self, _host: &Host) -> Vec<RunningInstance> {
         Vec::new()

@@ -296,6 +296,66 @@ impl Page {
     }
 }
 
+/// Who or what one entry of a conversation comes from.
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum TurnRole {
+    /// Something the user typed.
+    User,
+    /// Text the assistant wrote.
+    Assistant,
+    /// A tool the assistant called, with the beginning of what came back.
+    Tool,
+    /// Not part of the conversation proper: a note the tool injected, the
+    /// summary a compaction left, a mark that the assistant was thinking, a
+    /// record that was too large to show.
+    Note,
+}
+
+/// One entry of a conversation, shortened for reading.
+#[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SessionTurn {
+    pub role: TurnRole,
+    /// For a tool: its name. For a note: what kind of note it is.
+    pub label: Option<String>,
+    /// What was said. For a tool: a short summary of what it was given.
+    pub text: String,
+    /// How many characters of `text` were left out to keep the page short.
+    pub omitted: u32,
+    /// For a tool: the beginning of what it returned.
+    pub result: Option<String>,
+    /// How many characters of `result` were left out.
+    pub result_omitted: u32,
+    /// For a tool: it reported an error.
+    pub failed: bool,
+    /// When the record was written, as the transcript gives it.
+    pub timestamp: Option<String>,
+}
+
+/// One page of a conversation, read from a byte offset of its transcript.
+#[derive(Serialize, Deserialize, TS, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SessionPage {
+    pub turns: Vec<SessionTurn>,
+    /// Where this page starts: the offset asked for, moved to the start of a line.
+    #[ts(type = "number")]
+    pub offset: u64,
+    /// Where the next page starts. `None` at the end of the transcript.
+    #[ts(type = "number | null")]
+    pub next_offset: Option<u64>,
+    /// The size of the transcript when the page was read.
+    #[ts(type = "number")]
+    pub total_bytes: u64,
+    /// True when something that looked like a secret was replaced.
+    pub masked: bool,
+    /// Lines that are not valid JSON, and were passed over.
+    pub skipped_lines: u32,
+}
+
 #[derive(Serialize, Deserialize, TS, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
