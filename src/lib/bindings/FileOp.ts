@@ -16,4 +16,4 @@ pointer: string,
 /**
  * What the value is called, for the trash list.
  */
-name: string, undo: ToolCommand | null, } | { "op": "write", path: string, before_hash: string | null, after: string, } | { "op": "trash", path: string, } | { "op": "create-dir", path: string, } | { "op": "copy-tree", from: string, to: string, };
+name: string, undo: ToolCommand | null, } | { "op": "write", path: string, before_hash: string | null, after: string, } | { "op": "trash", path: string, } | { "op": "create-dir", path: string, } | { "op": "copy-tree", from: string, to: string, } | { "op": "make-executable", path: string, };

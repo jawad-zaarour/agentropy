@@ -11,6 +11,7 @@ import {
   Search,
   SearchX,
   Star,
+  TriangleAlert,
   WifiOff,
   X,
 } from "lucide-react";
@@ -27,6 +28,7 @@ import {
   type CatalogKind,
   type Entity,
   errorText,
+  type HookFile,
   openExternalUrl,
   type Scope,
   type SkillExtraFile,
@@ -49,6 +51,7 @@ import {
   sortItems,
   sourceName,
 } from "./catalog";
+import { hookFilesFor, needsProject } from "./hookFiles";
 import { useCatalogDetail, useCatalogResults, useCompanionText } from "./useCatalog";
 
 interface DiscoverViewProps {
@@ -67,6 +70,9 @@ const SORTS: SegmentOption<CatalogSort>[] = [
 ];
 
 type Tab = "readme" | "files";
+
+/** Why a hook cannot be Global when its script lives in the project folder. */
+const PROJECT_ONLY = "This hook keeps its script in the project folder, so it goes into a project. As a Global hook it would look for the script in every project.";
 
 function CountLabel({ item }: { item: CatalogItem }) {
   if (item.installs === null || item.installs <= 0) {
@@ -173,13 +179,21 @@ function CatalogDetailPanel({ item, entities, installed, target }: DetailProps) 
   const isHook = item.kind === "hook";
   const one = CATALOG_LABEL[item.kind].one;
   const markdown = detail?.content ?? item.content ?? null;
-  const files = useMemo(() => detail?.companionFiles ?? [], [detail]);
   const hook = detail?.hookPreset ?? item.hookPreset ?? null;
   const sourceUrl = detail?.sourceUrl ?? item.sourceUrl ?? null;
   const description = detail?.description || item.description;
   const effectiveMatcher = matcher ?? hook?.matcher ?? "";
-  // Hooks have no "local only" for skills and subagents: fall back to the shared project scope.
-  const effectiveScope: Scope = !isHook && scope === "project-local" ? "project" : scope;
+  // The scripts a hook's command runs. One that lives in the project folder ties the hook to a project.
+  const hookFiles = useMemo(() => detail?.hookFiles ?? [], [detail]);
+  const hookNotes = detail?.hookNotes ?? [];
+  const projectOnly = isHook && needsProject(hookFiles);
+  // Skills and subagents have no "local only": fall back to the shared project scope.
+  const effectiveScope: Scope = isHook ? (projectOnly && scope === "user" ? "project" : scope) : scope === "project-local" ? "project" : scope;
+  // What comes with the entry: a skill's own files, or the copies of a hook's files that fit where it goes.
+  const files: CatalogCompanionFile[] = useMemo(
+    () => (isHook ? hookFilesFor(effectiveScope, hookFiles) : (detail?.companionFiles ?? [])),
+    [isHook, effectiveScope, hookFiles, detail],
+  );
 
   const slug = toSlug(name);
   const destination: CreateTarget = { scope: effectiveScope, project: effectiveScope === "user" ? null : project };
@@ -219,10 +233,28 @@ function CatalogDetailPanel({ item, entities, installed, target }: DetailProps) 
     setInstallError(null);
     const overwrite = existing !== null;
     if (item.kind === "hook" && hook) {
+      // The scripts go with the hook: without them it would do nothing.
+      let scripts: HookFile[] = [];
+      if (files.length > 0) {
+        try {
+          const texts = await downloadFiles();
+          scripts = texts.map((file) => ({
+            path: file.relativePath,
+            content: file.content,
+            executable: hookFiles.find((known) => known.relativePath === file.relativePath)?.executable ?? false,
+          }));
+        } catch (failure) {
+          setInstallError(`Could not download the hook's files: ${errorText(failure)}`);
+          setProgress(null);
+          return;
+        }
+      }
+      setProgress(null);
       const trimmed = effectiveMatcher.trim();
       bench.submitChange("Install hook", trimmed ? `${hook.event} [${trimmed}]` : hook.event, {
         change: "create-hook",
         input: { ...hook, scope: effectiveScope, project: destination.project, matcher: trimmed },
+        files: scripts,
       });
       return;
     }
@@ -264,10 +296,13 @@ function CatalogDetailPanel({ item, entities, installed, target }: DetailProps) 
 
   const tabs: SegmentOption<Tab>[] = [
     { value: "readme", label: isHook ? "Definition" : item.kind === "skill" ? "SKILL.md" : "Instructions", icon: FileText },
-    ...(files.length > 0 ? [{ value: "files" as const, label: `Files (${files.length + 1})`, icon: FolderOpen }] : []),
+    // A skill's own file is counted with the files that come with it; a hook's definition is not a file.
+    ...(files.length > 0 ? [{ value: "files" as const, label: `Files (${isHook ? files.length : files.length + 1})`, icon: FolderOpen }] : []),
   ];
-  const shownText = tab === "files" && openFile ? fileText.text : markdown;
-  const shownIsMarkdown = !(tab === "files" && openFile) || openFile.relativePath.toLowerCase().endsWith(".md");
+  // The files tab goes when the files do: a hook's files depend on where it is installed.
+  const shownTab: Tab = tab === "files" && files.length === 0 ? "readme" : tab;
+  const shownText = shownTab === "files" && openFile ? fileText.text : markdown;
+  const shownIsMarkdown = !(shownTab === "files" && openFile) || openFile.relativePath.toLowerCase().endsWith(".md");
 
   return (
     <Card label={`Catalog entry ${item.name}`} className="min-h-0 flex-[6]">
@@ -296,7 +331,7 @@ function CatalogDetailPanel({ item, entities, installed, target }: DetailProps) 
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 pt-3">
           <Segmented
             label="What to show"
-            value={tab}
+            value={shownTab}
             onChange={(next) => {
               setTab(next);
               setOpenFile(null);
@@ -323,7 +358,7 @@ function CatalogDetailPanel({ item, entities, installed, target }: DetailProps) 
             <p role="alert" className="rounded-md bg-danger-soft px-3 py-2.5 text-[13px] text-danger">
               Could not fetch this {one}: {error}
             </p>
-          ) : isHook && hook ? (
+          ) : isHook && hook && shownTab === "readme" ? (
             <div className="space-y-3">
               <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-[13px]">
                 <dt className="text-xs leading-5 text-dim">Runs on</dt>
@@ -340,15 +375,52 @@ function CatalogDetailPanel({ item, entities, installed, target }: DetailProps) 
                 </pre>
                 <p className="mt-1.5 text-xs text-dim">Read the command before installing: a hook runs on your machine with your permissions.</p>
               </div>
+              {files.length > 0 && (
+                <div>
+                  <Eyebrow className="mb-1.5">{files.length === 1 ? "Comes with this file" : `Comes with these ${files.length} files`}</Eyebrow>
+                  <ul className="space-y-1 text-[13px]">
+                    {files.map((file) => (
+                      <li key={file.relativePath}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTab("files");
+                            setOpenFile(file);
+                          }}
+                          className="text-left break-all text-accent underline underline-offset-2"
+                        >
+                          {file.relativePath}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="mt-1.5 text-xs text-dim">
+                    The command runs {files.length === 1 ? "it" : "them"}. {files.length === 1 ? "It is" : "They are"} installed with the hook, as downloaded. Open a file to
+                    read it first.
+                  </p>
+                </div>
+              )}
+              {hookNotes.length > 0 && (
+                <ul className="space-y-1.5 rounded-lg bg-warn-soft px-3 py-2.5">
+                  {hookNotes.map((note) => (
+                    <li key={note} className="flex gap-2 text-[13px]">
+                      <TriangleAlert size={14} aria-hidden="true" className="mt-0.5 shrink-0 text-warn" />
+                      <span className="min-w-0 break-words">{note}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
-          ) : tab === "files" && !openFile ? (
+          ) : shownTab === "files" && !openFile ? (
             <ul className="divide-y divide-line/60 rounded-lg border border-line">
-              <li>
-                <button type="button" onClick={() => setTab("readme")} className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-[13px] hover:bg-raised/70">
-                  <FileText size={14} aria-hidden="true" className="shrink-0 text-dim" />
-                  <span className="min-w-0 flex-1 truncate font-medium">SKILL.md</span>
-                </button>
-              </li>
+              {!isHook && (
+                <li>
+                  <button type="button" onClick={() => setTab("readme")} className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-[13px] hover:bg-raised/70">
+                    <FileText size={14} aria-hidden="true" className="shrink-0 text-dim" />
+                    <span className="min-w-0 flex-1 truncate font-medium">SKILL.md</span>
+                  </button>
+                </li>
+              )}
               {files.map((file) => (
                 <li key={file.relativePath}>
                   <button
@@ -365,7 +437,7 @@ function CatalogDetailPanel({ item, entities, installed, target }: DetailProps) 
             </ul>
           ) : (
             <>
-              {tab === "files" && openFile && (
+              {shownTab === "files" && openFile && (
                 <p className="mb-3 flex items-center gap-2 text-xs">
                   <button type="button" onClick={() => setOpenFile(null)} className="text-accent underline underline-offset-2">
                     All files
@@ -374,12 +446,12 @@ function CatalogDetailPanel({ item, entities, installed, target }: DetailProps) 
                   <span className="min-w-0 truncate font-medium">{openFile.relativePath}</span>
                 </p>
               )}
-              {tab === "files" && fileText.loading ? (
+              {shownTab === "files" && fileText.loading ? (
                 <div role="status" aria-label="Fetching the file" className="space-y-2">
                   <div className="skeleton h-3 w-full" />
                   <div className="skeleton h-3 w-4/5" />
                 </div>
-              ) : tab === "files" && fileText.error ? (
+              ) : shownTab === "files" && fileText.error ? (
                 <p role="alert" className="rounded-md bg-danger-soft px-3 py-2.5 text-[13px] text-danger">
                   {fileText.error}
                 </p>
@@ -426,12 +498,14 @@ function CatalogDetailPanel({ item, entities, installed, target }: DetailProps) 
           onProject={setProject}
           projects={projects}
           allowProjectLocal={isHook}
+          unavailable={projectOnly ? { user: PROJECT_ONLY } : undefined}
           paths={{
             user: destinationPath(item.kind, "user", slug),
             project: destinationPath(item.kind, "project", slug),
             "project-local": destinationPath(item.kind, "project-local", slug),
           }}
         />
+        {projectOnly && <p className="text-xs text-dim">{PROJECT_ONLY}</p>}
 
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
           {isHook ? (

@@ -11,11 +11,12 @@ use agentropy_core::providers::claude::{
     ClaudeProvider, analyze_duplicate_skills, diff_skills, get_mcp_edit_draft,
 };
 use agentropy_core::safety::{
-    Change, Executor, McpServerInput, PlanError, RuleTarget, SafetyError, SecretFieldOp, Trash,
+    Change, Executor, FileOp, McpServerInput, PlanError, RuleTarget, SafetyError, SecretFieldOp,
+    Trash,
 };
 use agentropy_core::{
-    CommandOutput, DuplicateKind, Entity, HookHandlerType, HookInput, Host, Inventory, Kind,
-    McpTransport, Os, Page, Provider, Registry, ScanRequest, Scope, SkillExtraFile, scan_all,
+    CommandOutput, DuplicateKind, Entity, HookFile, HookHandlerType, HookInput, Host, Inventory,
+    Kind, McpTransport, Os, Page, Provider, Registry, ScanRequest, Scope, SkillExtraFile, scan_all,
 };
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -783,6 +784,7 @@ fn create_copy_and_delete_hooks_preserving_other_settings() {
                     action: "npx prettier --check .".into(),
                     timeout: Some(25),
                 },
+                files: Vec::new(),
             },
             &inventory.entities,
         )
@@ -1034,6 +1036,7 @@ fn a_plan_that_rewrites_settings_never_shows_their_secrets() {
                     action: "echo done".into(),
                     timeout: None,
                 },
+                files: Vec::new(),
             },
             &inventory.entities,
         )
@@ -1209,7 +1212,7 @@ fn the_fingerprint_moves_with_what_a_scan_reads_and_with_nothing_else() {
 
     pause();
     fs::write(
-        transcript.with_file_name("99999999-9999-4999-8999-999999999999.jsonl"),
+        transcript.with_file_name("a-session-started-meanwhile.jsonl"),
         "{\"type\":\"user\",\"message\":{\"content\":\"a new session\"}}\n",
     )
     .unwrap();
@@ -1256,4 +1259,323 @@ fn the_fingerprint_moves_with_what_a_scan_reads_and_with_nothing_else() {
     // A state file that is gone is a change.
     fs::remove_file(&state_path).unwrap();
     assert_ne!(print(), settled, "the state file removed");
+}
+
+/// A hook that runs a script, as a catalog hands it over: the entry for the
+/// settings file, and the script with the place the hook expects it at.
+fn guard_hook(scope: Scope, project: Option<String>, files: Vec<HookFile>) -> Change {
+    Change::CreateHook {
+        input: HookInput {
+            scope,
+            project,
+            event: "PreToolUse".into(),
+            matcher: "Bash".into(),
+            handler_type: HookHandlerType::Command,
+            action: "python3 .claude/hooks/guard.py".into(),
+            timeout: None,
+        },
+        files,
+    }
+}
+
+const GUARD_SCRIPT: &str = "#!/usr/bin/env python3\nimport sys\n# A secret-looking line stays as it is: token = \"abc\"\nsys.exit(0)\n";
+
+fn guard_file() -> HookFile {
+    HookFile {
+        path: ".claude/hooks/guard.py".into(),
+        content: GUARD_SCRIPT.into(),
+        executable: true,
+    }
+}
+
+fn hook_file(path: &str, content: &str) -> HookFile {
+    HookFile {
+        path: path.into(),
+        content: content.into(),
+        executable: false,
+    }
+}
+
+/// A hook whose command runs a script is installed with the script. The
+/// script is written unchanged, where the command looks for it, and the plan
+/// shows what it holds.
+#[test]
+fn a_hook_is_installed_together_with_the_script_it_runs() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let executor = sandbox.executor();
+    let inventory = sandbox.scan(&host);
+    let beta_key = project_key_of(&inventory, "beta-app");
+    let owned = ClaudeProvider.owned_paths(&host, &inventory.entities);
+    let project = sandbox.root.join("projects").join("beta-app");
+    let script = project.join(".claude").join("hooks").join("guard.py");
+    let settings = project.join(".claude").join("settings.json");
+    assert!(!project.join(".claude").exists());
+
+    let change = guard_hook(Scope::Project, Some(beta_key.clone()), vec![guard_file()]);
+    let plan = ClaudeProvider
+        .plan(&host, &change, &inventory.entities)
+        .unwrap();
+
+    assert_eq!(plan.summary, "Add hook PreToolUse [Bash]");
+    assert!(
+        plan.steps
+            .iter()
+            .any(|step| step.contains("guard.py") && step.contains("4 lines")),
+        "{:?}",
+        plan.steps
+    );
+    assert!(
+        plan.warnings[0].contains("read it before you agree"),
+        "{:?}",
+        plan.warnings
+    );
+    // What is shown for review is the script itself, not a masked version of it.
+    let shown = plan.redacted();
+    let written: Vec<(&str, &str)> = shown
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            FileOp::Write { path, after, .. } => Some((path.as_str(), after.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(written.len(), 2, "the settings file and the script");
+    assert!(
+        written
+            .iter()
+            .any(|(path, after)| Path::new(path) == script && *after == GUARD_SCRIPT)
+    );
+    // Windows has no mark for "can be run": the plan does not pretend to set one.
+    assert!(
+        !plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, FileOp::MakeExecutable { .. }))
+    );
+
+    executor.apply(&host, "claude", &plan, &owned).unwrap();
+    assert_eq!(fs::read_to_string(&script).unwrap(), GUARD_SCRIPT);
+    let saved = read_json(&settings);
+    assert_eq!(
+        saved["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "python3 .claude/hooks/guard.py",
+        "the command is written as the catalog gave it"
+    );
+    let after = sandbox.scan(&host);
+    find_entity(&after, Kind::Hook, "PreToolUse [Bash]");
+
+    // Installing the same thing again changes nothing, and says so.
+    let again = ClaudeProvider.plan(&host, &change, &after.entities);
+    assert!(matches!(again, Err(PlanError::NothingToDo(_))), "{again:?}");
+}
+
+/// The hook is in the settings file and its script is not on disk: this is
+/// what an install without the script left behind. Installing again adds the
+/// script and leaves the settings file alone.
+#[test]
+fn installing_again_adds_a_script_that_is_missing() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let executor = sandbox.executor();
+    let inventory = sandbox.scan(&host);
+    let beta_key = project_key_of(&inventory, "beta-app");
+    let project = sandbox.root.join("projects").join("beta-app");
+    let settings = project.join(".claude").join("settings.json");
+    let script = project.join(".claude").join("hooks").join("guard.py");
+
+    // The hook alone, the way it was installed before.
+    let alone = guard_hook(Scope::Project, Some(beta_key.clone()), Vec::new());
+    let plan = ClaudeProvider
+        .plan(&host, &alone, &inventory.entities)
+        .unwrap();
+    let owned = ClaudeProvider.owned_paths(&host, &inventory.entities);
+    executor.apply(&host, "claude", &plan, &owned).unwrap();
+    let settings_before = fs::read_to_string(&settings).unwrap();
+    assert!(!script.exists());
+
+    let inventory = sandbox.scan(&host);
+    let owned = ClaudeProvider.owned_paths(&host, &inventory.entities);
+    let repair = guard_hook(Scope::Project, Some(beta_key), vec![guard_file()]);
+    let plan = ClaudeProvider
+        .plan(&host, &repair, &inventory.entities)
+        .unwrap();
+    assert_eq!(plan.summary, "Add the files of hook PreToolUse [Bash]");
+    assert!(plan.steps[0].contains("already in"), "{:?}", plan.steps);
+    assert!(
+        plan.ops.iter().all(|op| match op {
+            FileOp::Write { path, .. } => Path::new(path) == script,
+            FileOp::CreateDir { .. } => true,
+            _ => false,
+        }),
+        "only the script is written: {:?}",
+        plan.ops
+    );
+    let receipt = executor.apply(&host, "claude", &plan, &owned).unwrap();
+    assert_eq!(receipt.trash_id, None, "nothing was replaced");
+    assert_eq!(fs::read_to_string(&script).unwrap(), GUARD_SCRIPT);
+    assert_eq!(fs::read_to_string(&settings).unwrap(), settings_before);
+}
+
+/// Where a hook's file may go is decided by the path the hook uses, and a
+/// file that is there is never replaced.
+#[test]
+fn a_hooks_file_goes_only_where_the_hook_expects_it() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let executor = sandbox.executor();
+    let inventory = sandbox.scan(&host);
+    let beta_key = project_key_of(&inventory, "beta-app");
+    let owned = ClaudeProvider.owned_paths(&host, &inventory.entities);
+    let project = sandbox.root.join("projects").join("beta-app");
+    let home = sandbox.root.join("home");
+    let in_project =
+        |files: Vec<HookFile>| guard_hook(Scope::Project, Some(beta_key.clone()), files);
+    let blocked = |change: &Change| match ClaudeProvider.plan(&host, change, &inventory.entities) {
+        Err(PlanError::Blocked(reason)) => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+
+    // A script in the project folder cannot serve a hook for every project.
+    let reason = blocked(&guard_hook(Scope::User, None, vec![guard_file()]));
+    assert!(
+        reason.contains("only be installed into a project"),
+        "{reason}"
+    );
+    assert!(!home.join(".claude").join("hooks").exists());
+
+    // A hook is not a way to write settings, skills or anything outside its folders.
+    for path in [
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".claude/skills/planted/SKILL.md",
+        ".claude/hooks/../settings.json",
+        "~/.claude/CLAUDE.md",
+        "~/.ssh/authorized_keys",
+        "/tmp/guard.py",
+        "C:\\Windows\\guard.py",
+        ".claude/hooks/guard.py.",
+    ] {
+        let reason = blocked(&in_project(vec![hook_file(path, "x")]));
+        assert!(reason.contains("cannot be installed"), "{path}: {reason}");
+    }
+    assert!(
+        !project.join(".claude").exists(),
+        "a refused plan writes nothing"
+    );
+
+    // Not text, or too much of it.
+    let binary = hook_file(".claude/hooks/guard.py", "a\0b");
+    assert!(blocked(&in_project(vec![binary])).contains("not a text file"));
+    let huge = hook_file(".claude/hooks/guard.py", &"x".repeat(300 * 1024));
+    assert!(blocked(&in_project(vec![huge])).contains("too large"));
+    let many: Vec<HookFile> = (0..21)
+        .map(|n| hook_file(&format!(".claude/hooks/f{n}.sh"), "x"))
+        .collect();
+    assert!(blocked(&in_project(many)).contains("At most 20"));
+
+    // A file of that name with other content is the user's: it stops the plan.
+    let script = project.join(".claude").join("hooks").join("guard.py");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(&script, "# my own version\n").unwrap();
+    let reason = blocked(&in_project(vec![guard_file()]));
+    assert!(
+        reason.contains("A different file is already at"),
+        "{reason}"
+    );
+    assert_eq!(fs::read_to_string(&script).unwrap(), "# my own version\n");
+
+    // The same content, even with Windows line ends, is left as it is.
+    fs::write(&script, GUARD_SCRIPT.replace('\n', "\r\n")).unwrap();
+    let plan = ClaudeProvider
+        .plan(&host, &in_project(vec![guard_file()]), &inventory.entities)
+        .unwrap();
+    assert!(
+        plan.steps
+            .iter()
+            .any(|step| step.contains("already there with the same content")),
+        "{:?}",
+        plan.steps
+    );
+    assert!(
+        !plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, FileOp::Write { path, .. } if Path::new(path) == script))
+    );
+
+    // A file the hook keeps in the home folder goes there, for a hook in any place.
+    let game = hook_file("~/.claude/scripts/game/start.sh", "#!/bin/sh\necho start\n");
+    let mut change = guard_hook(Scope::User, None, vec![game]);
+    if let Change::CreateHook { input, .. } = &mut change {
+        input.action = "bash \"$HOME/.claude/scripts/game/start.sh\"".into();
+        input.event = "SessionStart".into();
+        input.matcher = String::new();
+    }
+    let plan = ClaudeProvider
+        .plan(&host, &change, &inventory.entities)
+        .unwrap();
+    executor.apply(&host, "claude", &plan, &owned).unwrap();
+    let start = home
+        .join(".claude")
+        .join("scripts")
+        .join("game")
+        .join("start.sh");
+    assert_eq!(
+        fs::read_to_string(start).unwrap(),
+        "#!/bin/sh\necho start\n"
+    );
+}
+
+/// Marking a file as runnable belongs to writing it: the mark cannot be put
+/// on a file the plan does not write.
+#[test]
+fn only_a_file_the_plan_writes_can_be_marked_as_runnable() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let executor = sandbox.executor();
+    let inventory = sandbox.scan(&host);
+    let owned = ClaudeProvider.owned_paths(&host, &inventory.entities);
+    let config = sandbox.root.join("home").join(".claude");
+    fs::create_dir_all(config.join("hooks")).unwrap();
+    let script = config
+        .join("hooks")
+        .join("new.sh")
+        .to_string_lossy()
+        .into_owned();
+    let other = config.join("settings.json").to_string_lossy().into_owned();
+    let plan = |ops: Vec<FileOp>| agentropy_core::safety::ChangePlan {
+        summary: "test".into(),
+        steps: Vec::new(),
+        ops,
+        warnings: Vec::new(),
+        tool_preview: None,
+        reversible: true,
+        confirm_word: None,
+    };
+
+    let alone = plan(vec![FileOp::MakeExecutable { path: other }]);
+    let refused = executor.apply(&host, "claude", &alone, &owned);
+    assert!(
+        matches!(refused, Err(SafetyError::OutsideOwnedFolders(_))),
+        "{refused:?}"
+    );
+
+    let written = plan(vec![
+        FileOp::Write {
+            path: script.clone(),
+            before_hash: None,
+            after: "#!/bin/sh\n".into(),
+        },
+        FileOp::MakeExecutable {
+            path: script.clone(),
+        },
+    ]);
+    executor.apply(&host, "claude", &written, &owned).unwrap();
+    assert_eq!(fs::read_to_string(&script).unwrap(), "#!/bin/sh\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&script).unwrap().permissions().mode();
+        assert_eq!(mode & 0o111, 0o111, "{mode:o}");
+    }
 }

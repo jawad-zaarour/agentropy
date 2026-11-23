@@ -31,6 +31,12 @@ interface FileLine {
   action: string;
   tone: Tone;
   path: string;
+  /** What is written to the file, when the plan carries it: to be read before agreeing. */
+  content?: string;
+}
+
+function lineCount(text: string): number {
+  return text.replace(/\n$/, "").split("\n").length;
 }
 
 export function filesInvolved(plan: ChangePlan): FileLine[] {
@@ -41,7 +47,7 @@ export function filesInvolved(plan: ChangePlan): FileLine[] {
       case "trash":
         return [{ action: "To trash", tone: "warn", path: op.path }];
       case "write":
-        return [{ action: "Write", tone: "accent", path: op.path }];
+        return [{ action: "Write", tone: "accent", path: op.path, ...(op.after ? { content: op.after } : {}) }];
       case "create-dir":
         return [{ action: "New folder", tone: "accent", path: op.path }];
       case "copy-tree":
@@ -196,9 +202,26 @@ export function PlanDialog({
               <summary className="cursor-pointer px-3 py-2 text-xs font-medium text-dim select-none hover:text-fg">Files involved ({files.length})</summary>
               <ul className="space-y-1.5 border-t border-line px-3 py-2.5 text-xs">
                 {files.map((file, index) => (
-                  <li key={`${index}-${file.action}|${file.path}`} className="flex items-start gap-2">
-                    <Badge tone={file.tone}>{file.action}</Badge>
-                    <span className="min-w-0 pt-px break-all">{file.path}</span>
+                  <li key={`${index}-${file.action}|${file.path}`}>
+                    <div className="flex items-start gap-2">
+                      <Badge tone={file.tone}>{file.action}</Badge>
+                      <span className="min-w-0 pt-px break-all">{file.path}</span>
+                    </div>
+                    {file.content !== undefined && (
+                      <details className="mt-1.5 rounded-md border border-line">
+                        <summary className="cursor-pointer px-2.5 py-1.5 text-dim select-none hover:text-fg">
+                          Show what is written ({lineCount(file.content)} {lineCount(file.content) === 1 ? "line" : "lines"})
+                        </summary>
+                        <pre
+                          tabIndex={0}
+                          role="region"
+                          aria-label={`What is written to ${file.path}`}
+                          className="max-h-64 overflow-auto border-t border-line p-2.5 break-words whitespace-pre-wrap focus-visible:-outline-offset-2"
+                        >
+                          {file.content}
+                        </pre>
+                      </details>
+                    )}
                   </li>
                 ))}
               </ul>

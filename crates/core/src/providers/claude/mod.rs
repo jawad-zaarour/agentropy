@@ -305,7 +305,7 @@ impl Provider for ClaudeProvider {
                     overwrite: *overwrite,
                 },
             ),
-            Change::CreateHook { input } => hooks::plan_create(host, input, entities),
+            Change::CreateHook { input, files } => hooks::plan_create(host, input, files, entities),
             Change::UpdateHook { entity_id, input } => {
                 let entity = find_entity(entity_id)?;
                 if entity.kind != Kind::Hook {

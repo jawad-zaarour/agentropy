@@ -9,10 +9,11 @@ use serde_json::{Map, Value, json};
 
 use super::layout::Layout;
 use super::scan::truncate;
-use crate::fsutil::{content_hash, path_string};
-use crate::host::{Host, ReadError};
+use crate::fsutil::{content_hash, normalize_lf, path_string};
+use crate::hook_files::{HookFileBase, place_of};
+use crate::host::{Host, Os, ReadError};
 use crate::mask::{mask_url, sanitize_url, unmask_url};
-use crate::model::{Entity, HookHandlerType, HookInput, Kind, Scope};
+use crate::model::{Entity, HookFile, HookHandlerType, HookInput, Kind, Scope};
 use crate::safety::{ChangePlan, FileOp, PlanError, TRASH_DAYS};
 
 /// The hook events in Claude Code's reference, in the order of its table
@@ -128,9 +129,149 @@ fn build_handler_json(input: &HookInput) -> Result<Value, PlanError> {
     Ok(Value::Object(obj))
 }
 
+/// The most a hook brings along: scripts are small, and a plan is read by a person.
+const HOOK_FILES_MAX: usize = 20;
+const HOOK_FILE_MAX_BYTES: usize = 256 * 1024;
+const HOOK_FILES_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// One of a hook's files, with the place on this machine it goes to.
+struct PlacedFile<'a> {
+    file: &'a HookFile,
+    path: PathBuf,
+    /// The same content is at that place already: nothing is written.
+    already_there: bool,
+}
+
+/// Work out where each of a hook's files goes, and refuse what cannot go
+/// there. Nothing is replaced: a file that is there with other content stops
+/// the plan, because it may be the user's own edit of an earlier install.
+fn place_files<'a>(
+    host: &Host,
+    input: &HookInput,
+    settings_file: &Path,
+    files: &'a [HookFile],
+) -> Result<Vec<PlacedFile<'a>>, PlanError> {
+    if files.len() > HOOK_FILES_MAX {
+        return Err(PlanError::Blocked(format!(
+            "This hook comes with {} files. At most {HOOK_FILES_MAX} are installed with a hook; get it from its source instead.",
+            files.len()
+        )));
+    }
+    let layout = Layout::resolve(host);
+    let mut placed: Vec<PlacedFile<'a>> = Vec::with_capacity(files.len());
+    let mut total = 0usize;
+    for file in files {
+        let place = place_of(&file.path).map_err(|reason| {
+            PlanError::Blocked(format!(
+                "The hook's file {} cannot be installed: {reason}.",
+                file.path
+            ))
+        })?;
+        let shown = place.shown();
+        let root = match place.base {
+            HookFileBase::Home => {
+                // The command says `~/.claude`: the file has to be there,
+                // wherever Claude Code keeps its own folder.
+                if layout.config_dir != host.home.join(".claude") {
+                    return Err(PlanError::Blocked(format!(
+                        "This hook looks for {shown}, and Claude Code's folder is somewhere else on this machine ({}). Its files would not be found.",
+                        path_string(&layout.config_dir)
+                    )));
+                }
+                host.home.clone()
+            }
+            HookFileBase::Project => match input.scope {
+                Scope::Project | Scope::ProjectLocal => settings_file
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+                    .ok_or_else(|| {
+                        PlanError::Blocked(
+                            "The project folder could not be worked out.".to_string(),
+                        )
+                    })?,
+                _ => {
+                    return Err(PlanError::Blocked(format!(
+                        "This hook keeps a file in the project folder ({shown}), so it can only be installed into a project. As a Global hook it would look for that file in every project."
+                    )));
+                }
+            },
+        };
+
+        let mut path = root;
+        path.extend(place.relative.split('/'));
+        if host.is_denied(&path) {
+            return Err(PlanError::Blocked(format!(
+                "Refusing to install the credential-like file {shown}."
+            )));
+        }
+        if placed.iter().any(|other| other.path == path) {
+            return Err(PlanError::Blocked(format!(
+                "The hook lists the file {shown} twice."
+            )));
+        }
+        total += file.content.len();
+        if file.content.len() > HOOK_FILE_MAX_BYTES || total > HOOK_FILES_MAX_BYTES {
+            return Err(PlanError::Blocked(format!(
+                "The hook's file {shown} is too large to install with a hook."
+            )));
+        }
+        if file.content.contains('\0') {
+            return Err(PlanError::Blocked(format!(
+                "The hook's file {shown} is not a text file."
+            )));
+        }
+
+        let already_there = match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                let same = std::fs::read_to_string(&path)
+                    .is_ok_and(|current| normalize_lf(&current) == normalize_lf(&file.content));
+                if !same {
+                    return Err(PlanError::Blocked(format!(
+                        "A different file is already at {}. Move it away or rename it first: installing a hook does not replace a file that is there.",
+                        path_string(&path)
+                    )));
+                }
+                true
+            }
+            Ok(_) => {
+                return Err(PlanError::Blocked(format!(
+                    "{} is a folder, and the hook needs a file of that name.",
+                    path_string(&path)
+                )));
+            }
+            Err(_) => false,
+        };
+        placed.push(PlacedFile {
+            file,
+            path,
+            already_there,
+        });
+    }
+    Ok(placed)
+}
+
+fn size_of(text: &str) -> String {
+    let lines = text.lines().count();
+    let bytes = text.len();
+    let size = if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    };
+    format!("{lines} line{}, {size}", if lines == 1 { "" } else { "s" })
+}
+
+/// Add a hook to a settings file, together with the files its command runs.
+///
+/// The files are written as they were given, to the place the hook itself
+/// names, and the command is not touched. A hook that is already in the
+/// settings file is not added twice: only its missing files are written, so
+/// installing again repairs a hook whose script was lost.
 pub(super) fn plan_create(
     host: &Host,
     input: &HookInput,
+    files: &[HookFile],
     entities: &[Entity],
 ) -> Result<ChangePlan, PlanError> {
     let event = input.event.trim();
@@ -144,8 +285,80 @@ pub(super) fn plan_create(
     let matcher = input.matcher.trim();
     let settings_file =
         resolve_settings_file(host, input.scope, input.project.as_deref(), entities)?;
+    let placed = place_files(host, input, &settings_file, files)?;
+    let missing = placed.iter().filter(|file| !file.already_there).count();
 
-    append_hook_to_file(&settings_file, event, matcher, handler, input.scope)
+    let mut plan = match append_hook_to_file(&settings_file, event, matcher, handler, input.scope) {
+        Ok(plan) => plan,
+        Err(PlanError::NothingToDo(_)) if missing > 0 => {
+            let label = if matcher.is_empty() {
+                event.to_string()
+            } else {
+                format!("{event} [{matcher}]")
+            };
+            ChangePlan {
+                summary: format!("Add the files of hook {label}"),
+                steps: vec![format!(
+                    "The hook '{label}' is already in {}. That file is not changed; only what the hook is missing is added.",
+                    path_string(&settings_file)
+                )],
+                ops: Vec::new(),
+                warnings: Vec::new(),
+                tool_preview: None,
+                reversible: true,
+                confirm_word: None,
+            }
+        }
+        Err(other) => return Err(other),
+    };
+
+    let mut folders: Vec<PathBuf> = Vec::new();
+    for placed_file in &placed {
+        let path_str = path_string(&placed_file.path);
+        if placed_file.already_there {
+            plan.steps.push(format!(
+                "{path_str} is already there with the same content. It is left as it is."
+            ));
+            continue;
+        }
+        if let Some(parent) = placed_file.path.parent()
+            && !parent.exists()
+            && !folders.iter().any(|made| made == parent)
+        {
+            plan.ops.push(FileOp::CreateDir {
+                path: path_string(parent),
+            });
+            folders.push(parent.to_path_buf());
+        }
+        plan.ops.push(FileOp::Write {
+            path: path_str.clone(),
+            before_hash: None,
+            after: placed_file.file.content.clone(),
+        });
+        let runnable = placed_file.file.executable && host.os != Os::Windows;
+        if runnable {
+            plan.ops.push(FileOp::MakeExecutable {
+                path: path_str.clone(),
+            });
+        }
+        plan.steps.push(format!(
+            "Write the hook's file {path_str} ({}), as it was downloaded.{}",
+            size_of(&placed_file.file.content),
+            if runnable {
+                " It is marked as a program that can be run."
+            } else {
+                ""
+            }
+        ));
+    }
+    if missing > 0 {
+        plan.warnings.insert(
+            0,
+            "This hook runs a file that is written with it. Its content is under Files involved: read it before you agree. It runs on your machine, with your permissions."
+                .to_string(),
+        );
+    }
+    Ok(plan)
 }
 
 /// Add a handler to a settings document, under its event and matcher. A group

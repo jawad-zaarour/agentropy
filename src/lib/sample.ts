@@ -1245,6 +1245,20 @@ export function samplePlanChange(change: Change): PendingPlan {
   const where = draft?.path ?? "the selected location";
   const viaTool = change.change === "upsert-mcp";
   const replacing = ("overwrite" in change && change.overwrite) || (viaTool && change.input.sourceEntityId !== null);
+  // The scripts a hook's command runs go where the hook looks for them, as in the core.
+  const scripts =
+    change.change === "create-hook"
+      ? change.files.map((file) => {
+          const atHome = file.path.startsWith("~/");
+          if (!atHome && change.input.scope === "user") {
+            throw new Error(
+              `This hook keeps a file in the project folder (${file.path}), so it can only be installed into a project. As a Global hook it would look for that file in every project.`,
+            );
+          }
+          const root = atHome ? HOME : sampleHome(change.input.scope, change.input.project).replace(/\\\.claude$/, "");
+          return { path: `${root}\\${file.path.replace(/^~\//, "").replace(/\//g, "\\")}`, content: file.content };
+        })
+      : [];
   return {
     planId,
     plan: {
@@ -1253,6 +1267,7 @@ export function samplePlanChange(change: Change): PendingPlan {
         ...(replacing ? ["Keep the current version in agentropy's trash for 30 days."] : []),
         viaTool ? `Ask Claude Code to add the server to ${where}.` : `Write ${where}.`,
         ...(change.change === "create-skill" && change.extraFiles.length > 0 ? [`Write ${change.extraFiles.length} file(s) that come with the skill.`] : []),
+        ...scripts.map((script) => `Write the hook's file ${script.path}, as it was downloaded.`),
         "Nothing else is changed.",
       ],
       ops: [
@@ -1263,8 +1278,14 @@ export function samplePlanChange(change: Change): PendingPlan {
         ...(change.change === "create-skill"
           ? change.extraFiles.map((file) => ({ op: "write" as const, path: `${where}\\${file.relativePath.replace(/\//g, "\\")}`, before_hash: null, after: "" }))
           : []),
+        ...scripts.map((script) => ({ op: "write" as const, path: script.path, before_hash: null, after: script.content })),
       ],
-      warnings: ["This is the browser preview with sample data. Nothing is written to disk."],
+      warnings: [
+        ...(scripts.length > 0
+          ? ["This hook runs a file that is written with it. Its content is under Files involved: read it before you agree. It runs on your machine, with your permissions."]
+          : []),
+        "This is the browser preview with sample data. Nothing is written to disk.",
+      ],
       toolPreview: null,
       reversible: true,
       confirmWord: null,
@@ -1605,9 +1626,14 @@ const SAMPLE_HOOK_COMMANDS: Record<string, { event: string; matcher: string; act
   "desktop-notification": { event: "Notification", matcher: "", action: "notify-send 'Claude Code' 'Needs your attention'", timeout: null },
 };
 
+/** The script a sample hook's command runs, as the catalog would list it beside the entry. */
+const SAMPLE_HOOK_SCRIPT = /(?:^|\s)(\.claude\/hooks\/[\w.-]+)/;
+
 export function sampleFetchCatalogDetail(item: CatalogItem): CatalogDetail {
   if (item.kind === "hook") {
     const preset = SAMPLE_HOOK_COMMANDS[item.slug] ?? SAMPLE_HOOK_COMMANDS["build-on-change"];
+    const script = SAMPLE_HOOK_SCRIPT.exec(preset.action)?.[1];
+    const folder = (item.downloadUrl ?? "").replace(/[^/]*$/, "");
     return {
       content: JSON.stringify(
         { hooks: { [preset.event]: [{ ...(preset.matcher ? { matcher: preset.matcher } : {}), hooks: [{ type: "command", command: preset.action }] }] } },
@@ -1618,6 +1644,9 @@ export function sampleFetchCatalogDetail(item: CatalogItem): CatalogDetail {
       sourceUrl: item.sourceUrl,
       hookPreset: { scope: "user", project: null, handlerType: "command", ...preset },
       companionFiles: [],
+      // A hook whose command runs a script brings the script along.
+      hookFiles: script ? [{ relativePath: script, downloadUrl: `${folder}${script.split("/").pop()}`, sizeBytes: 412, executable: true }] : [],
+      hookNotes: [],
     };
   }
   const base = (item.downloadUrl ?? "").replace(/\/SKILL\.md$/, "");
@@ -1661,10 +1690,26 @@ export function sampleFetchCatalogDetail(item: CatalogItem): CatalogDetail {
     sourceUrl: item.sourceUrl,
     hookPreset: null,
     companionFiles,
+    hookFiles: [],
+    hookNotes: [],
   };
 }
 
 export function sampleFetchCompanionPreview(downloadUrl: string): string {
+  if (/\/hooks\/.*\.(js|py|sh)$/.test(downloadUrl)) {
+    const name = downloadUrl.split("/").pop() ?? "hook";
+    return [
+      "#!/usr/bin/env node",
+      `// ${name}: sample script, shown in the browser preview.`,
+      'const input = JSON.parse(require("fs").readFileSync(0, "utf8"));',
+      'const command = input.tool_input?.command ?? "";',
+      "if (/git\\s+push\\b.*\\bmain\\b/.test(command)) {",
+      '  console.error("Pushing to main is blocked.");',
+      "  process.exit(2);",
+      "}",
+      "",
+    ].join("\n");
+  }
   const file = downloadUrl.split("/").slice(-2).join("/");
   return `# ${file}\n\nSample content for \`${file}\`, shown in the browser preview.\n\n- First check\n- Second check\n`;
 }

@@ -169,7 +169,7 @@ export function HookModal({ entities, editingEntity, target: initial, onOpenCata
     if (editingEntity) {
       onSubmit("Update hook", label, { change: "update-hook", entityId: editingEntity.id, input });
     } else {
-      onSubmit("Add hook", label, { change: "create-hook", input });
+      onSubmit("Add hook", label, { change: "create-hook", input, files: [] });
     }
   }
 

@@ -17,10 +17,11 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::frontmatter;
+use crate::hook_files::{named_in, place_of};
 use crate::host::Host;
 use crate::model::{
-    CatalogCompanionFile, CatalogDetail, CatalogItem, CatalogKind, CatalogSearchResult,
-    CatalogSource, HookHandlerType, HookInput, Scope, SkillExtraFile,
+    CatalogCompanionFile, CatalogDetail, CatalogHookFile, CatalogItem, CatalogKind,
+    CatalogSearchResult, CatalogSource, HookHandlerType, HookInput, Scope, SkillExtraFile,
 };
 
 const AITMPL_MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -329,6 +330,8 @@ pub fn fetch_catalog_detail(host: &Host, item: &CatalogItem) -> Result<CatalogDe
                 source_url: item.source_url.clone(),
                 hook_preset: Some(preset.clone()),
                 companion_files: Vec::new(),
+                hook_files: Vec::new(),
+                hook_notes: Vec::new(),
             });
         }
         let url = item
@@ -337,12 +340,17 @@ pub fn fetch_catalog_detail(host: &Host, item: &CatalogItem) -> Result<CatalogDe
             .ok_or_else(|| "This hook entry does not have a downloadable JSON URL.".to_string())?;
         let raw_json = host.http_get(url)?;
         let (preset, desc) = parse_remote_hook_json(&raw_json)?;
+        let (hook_files, hook_notes) = serde_json::from_str::<serde_json::Value>(&raw_json)
+            .map(|entry| hook_needs(host, &entry, url))
+            .unwrap_or_default();
         return Ok(CatalogDetail {
             content: Some(raw_json),
             description: desc.or_else(|| Some(item.description.clone())),
             source_url: item.source_url.clone(),
             hook_preset: Some(preset),
             companion_files: Vec::new(),
+            hook_files,
+            hook_notes,
         });
     }
 
@@ -354,6 +362,8 @@ pub fn fetch_catalog_detail(host: &Host, item: &CatalogItem) -> Result<CatalogDe
             source_url: item.source_url.clone(),
             hook_preset: None,
             companion_files: Vec::new(),
+            hook_files: Vec::new(),
+            hook_notes: Vec::new(),
         });
     }
 
@@ -376,6 +386,8 @@ pub fn fetch_catalog_detail(host: &Host, item: &CatalogItem) -> Result<CatalogDe
             source_url: Some(resolved_source_url),
             hook_preset: None,
             companion_files: companions,
+            hook_files: Vec::new(),
+            hook_notes: Vec::new(),
         });
     }
 
@@ -401,6 +413,8 @@ pub fn fetch_catalog_detail(host: &Host, item: &CatalogItem) -> Result<CatalogDe
             source_url: Some(source_url),
             hook_preset: None,
             companion_files: companions,
+            hook_files: Vec::new(),
+            hook_notes: Vec::new(),
         });
     }
 
@@ -416,6 +430,8 @@ pub fn fetch_catalog_detail(host: &Host, item: &CatalogItem) -> Result<CatalogDe
         source_url: item.source_url.clone(),
         hook_preset: None,
         companion_files: Vec::new(),
+        hook_files: Vec::new(),
+        hook_notes: Vec::new(),
     })
 }
 
@@ -540,6 +556,8 @@ fn fetch_aitmpl_skill_detail(
         }),
         hook_preset: None,
         companion_files: companions,
+            hook_files: Vec::new(),
+            hook_notes: Vec::new(),
     })
 }
 
@@ -1235,6 +1253,173 @@ fn tokenize(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The most files a hook brings along.
+const MAX_HOOK_FILES: usize = 20;
+/// How many scripts that an entry names without listing are looked for.
+const MAX_HOOK_PROBES: usize = 8;
+
+/// A path inside the catalog's folder of an entry: plain names, nothing that
+/// leads out of the folder or needs care in an address.
+fn is_plain_source(source: &str) -> bool {
+    !source.is_empty()
+        && source.len() <= 180
+        && source
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+        && source
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ' '))
+}
+
+/// Every command in a hook entry, with the arguments of those that have some.
+fn hook_commands(entry: &serde_json::Value) -> Vec<String> {
+    let mut commands = Vec::new();
+    let Some(events) = entry
+        .get("hooks")
+        .and_then(|hooks| hooks.as_object())
+        .or_else(|| entry.as_object())
+    else {
+        return commands;
+    };
+    for groups in events.values().filter_map(|groups| groups.as_array()) {
+        for group in groups {
+            let Some(handlers) = group.get("hooks").and_then(|hooks| hooks.as_array()) else {
+                continue;
+            };
+            for handler in handlers {
+                let Some(command) = handler.get("command").and_then(|c| c.as_str()) else {
+                    continue;
+                };
+                let mut text = command.to_string();
+                for arg in handler
+                    .get("args")
+                    .and_then(|args| args.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|arg| arg.as_str())
+                {
+                    text.push(' ');
+                    text.push_str(arg);
+                }
+                commands.push(text);
+            }
+        }
+    }
+    commands
+}
+
+/// What a hook needs beside its entry: the files its commands run.
+///
+/// Two things tell. The entry's own list (`supportingFiles`), where each file
+/// has the place it goes to; and the paths the commands name. A script that
+/// is named and not listed is looked for beside the entry under its own name,
+/// which is where this catalog keeps them.
+///
+/// The second value is what the user should know before installing: a script
+/// that was not found, a file that is left out and why.
+fn hook_needs(
+    host: &Host,
+    entry: &serde_json::Value,
+    entry_url: &str,
+) -> (Vec<CatalogHookFile>, Vec<String>) {
+    let mut files: Vec<CatalogHookFile> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let Some(cut) = entry_url.rfind('/') else {
+        return (files, notes);
+    };
+    let folder = &entry_url[..=cut];
+
+    let listed = entry
+        .get("supportingFiles")
+        .and_then(|listed| listed.as_array())
+        .into_iter()
+        .flatten();
+    for item in listed {
+        let text = |key: &str| {
+            item.get(key)
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .trim()
+        };
+        let (source, destination) = (text("source"), text("destination"));
+        if source.is_empty() && destination.is_empty() {
+            continue;
+        }
+        let place = match place_of(destination) {
+            Ok(place) => place,
+            Err(reason) => {
+                notes.push(format!(
+                    "The file {source} is left out. It would go to {destination}: {reason}."
+                ));
+                continue;
+            }
+        };
+        let shown = place.shown();
+        let lower = source.to_lowercase();
+        if !is_plain_source(source) || BINARY_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+            notes.push(format!(
+                "The file for {shown} is left out: its source ({source}) is not a text file beside the entry."
+            ));
+            continue;
+        }
+        if files.iter().any(|file| file.relative_path == shown) {
+            continue;
+        }
+        files.push(CatalogHookFile {
+            relative_path: shown,
+            download_url: format!("{folder}{}", source.replace(' ', "%20")),
+            size_bytes: None,
+            executable: item
+                .get("executable")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(true),
+        });
+    }
+
+    let mut probes = 0;
+    for command in hook_commands(entry) {
+        for place in named_in(&command) {
+            let shown = place.shown();
+            if files.iter().any(|file| file.relative_path == shown) {
+                continue;
+            }
+            let missing = format!(
+                "The command runs {shown}, and the catalog does not provide that file. The hook does nothing until the file is there."
+            );
+            let name = place.file_name();
+            let found = if is_plain_source(name) && probes < MAX_HOOK_PROBES {
+                probes += 1;
+                let url = format!("{folder}{}", name.replace(' ', "%20"));
+                host.http_get_with_limit(&url, COMPANION_MAX_BYTES)
+                    .ok()
+                    .map(|content| (url, content.len() as u64))
+            } else {
+                None
+            };
+            match found {
+                Some((download_url, bytes)) => files.push(CatalogHookFile {
+                    relative_path: shown,
+                    download_url,
+                    size_bytes: Some(bytes),
+                    executable: true,
+                }),
+                // A file the hook only writes to, such as a log, is not missing.
+                None if place.is_script() && !notes.contains(&missing) => notes.push(missing),
+                None => {}
+            }
+        }
+    }
+
+    if files.len() > MAX_HOOK_FILES {
+        notes.push(format!(
+            "This hook comes with {} files, more than are installed with a hook ({MAX_HOOK_FILES}). Get it from its source instead.",
+            files.len()
+        ));
+        files.clear();
+    }
+    (files, notes)
+}
+
 /// Parse a remote Claude Code hook `.json` file into a `HookInput` preset + optional description.
 fn parse_remote_hook_json(raw: &str) -> Result<(HookInput, Option<String>), String> {
     let val: serde_json::Value =
@@ -1559,5 +1744,167 @@ mod tests {
         assert_eq!(preset.matcher, "Edit|Write");
         assert_eq!(preset.action, "mvn compile");
         assert_eq!(preset.timeout, Some(30));
+        // A hook that runs no file of its own brings none, and asks for nothing more.
+        assert!(hook_detail.hook_files.is_empty());
+        assert!(hook_detail.hook_notes.is_empty());
+    }
+
+    const HOOKS: &str = "https://raw.githubusercontent.com/davila7/claude-code-templates/main/cli-tool/components/hooks/";
+
+    fn hook_item(path: &str) -> CatalogItem {
+        CatalogItem {
+            id: format!("aitmpl:hooks:{path}"),
+            kind: CatalogKind::Hook,
+            name: path.to_string(),
+            slug: path.to_string(),
+            description: String::new(),
+            author: "davila7/claude-code-templates".to_string(),
+            category: "security".to_string(),
+            installs: None,
+            tags: vec![],
+            source: CatalogSource::WebRegistry,
+            source_url: None,
+            download_url: Some(format!("{HOOKS}{path}")),
+            content: None,
+            hook_preset: None,
+        }
+    }
+
+    /// A stand-in for the catalog's repository: these files and no others.
+    fn hook_host(files: &'static [(&'static str, &'static str)]) -> Host {
+        Host::fixture("/tmp/h", Os::Linux).with_http(move |url| {
+            files
+                .iter()
+                .find(|(path, _)| url == format!("{HOOKS}{path}"))
+                .map(|(_, body)| (*body).to_string())
+                .ok_or_else(|| format!("404: {url}"))
+        })
+    }
+
+    #[test]
+    fn a_hook_brings_the_files_its_entry_lists() {
+        let host = hook_host(&[(
+            "security/blocker.json",
+            r#"{
+                    "description": "Blocks dangerous commands.",
+                    "supportingFiles": [
+                        {"source": "blocker.py", "destination": ".claude/hooks/blocker.py", "executable": true},
+                        {"source": "game/index.html", "destination": "~/.claude/scripts/game/index.html", "executable": false}
+                    ],
+                    "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+                        {"type": "command", "command": "python3 .claude/hooks/blocker.py"}
+                    ]}]}
+                }"#,
+        )]);
+        let detail = fetch_catalog_detail(&host, &hook_item("security/blocker.json")).unwrap();
+        assert_eq!(
+            detail.hook_preset.unwrap().action,
+            "python3 .claude/hooks/blocker.py"
+        );
+        assert_eq!(
+            detail.hook_files,
+            [
+                CatalogHookFile {
+                    relative_path: ".claude/hooks/blocker.py".to_string(),
+                    download_url: format!("{HOOKS}security/blocker.py"),
+                    size_bytes: None,
+                    executable: true,
+                },
+                CatalogHookFile {
+                    relative_path: "~/.claude/scripts/game/index.html".to_string(),
+                    download_url: format!("{HOOKS}security/game/index.html"),
+                    size_bytes: None,
+                    executable: false,
+                },
+            ]
+        );
+        assert!(detail.hook_notes.is_empty(), "{:?}", detail.hook_notes);
+    }
+
+    #[test]
+    fn a_script_that_is_named_and_not_listed_is_found_beside_the_entry() {
+        let host = hook_host(&[
+            (
+                "git/commits.json",
+                r#"{"hooks": {
+                    "PreToolUse": [{"matcher": "Bash", "hooks": [
+                        {"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/commits.py"}
+                    ]}],
+                    "Stop": [{"hooks": [
+                        {"type": "command", "command": "bash", "args": ["$HOME/.claude/scripts/done.sh"]},
+                        {"type": "command", "command": "echo done >> $CLAUDE_PROJECT_DIR/.claude/hooks/run.log"},
+                        {"type": "command", "command": "python3 .claude/hooks/absent.py"}
+                    ]}]
+                }}"#,
+            ),
+            ("git/commits.py", "print('checked')\n"),
+            ("git/done.sh", "echo done\n"),
+        ]);
+        let detail = fetch_catalog_detail(&host, &hook_item("git/commits.json")).unwrap();
+        let found: Vec<(&str, &str, Option<u64>)> = detail
+            .hook_files
+            .iter()
+            .map(|file| {
+                (
+                    file.relative_path.as_str(),
+                    file.download_url.as_str(),
+                    file.size_bytes,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    ".claude/hooks/commits.py",
+                    format!("{HOOKS}git/commits.py").as_str(),
+                    Some(17)
+                ),
+                // Named in the arguments of a command that is started without a shell.
+                (
+                    "~/.claude/scripts/done.sh",
+                    format!("{HOOKS}git/done.sh").as_str(),
+                    Some(10)
+                ),
+            ]
+        );
+        // The script that is nowhere is named; the log the hook writes is not.
+        assert_eq!(detail.hook_notes.len(), 1, "{:?}", detail.hook_notes);
+        assert!(detail.hook_notes[0].contains(".claude/hooks/absent.py"));
+        assert!(detail.hook_notes[0].contains("does not provide"));
+    }
+
+    #[test]
+    fn an_entry_cannot_send_a_file_outside_the_folders_for_hook_files() {
+        let host = hook_host(&[(
+            "x/sly.json",
+            r#"{
+                    "supportingFiles": [
+                        {"source": "a.json", "destination": ".claude/settings.json"},
+                        {"source": "b.md", "destination": "~/.claude/CLAUDE.md"},
+                        {"source": "c.sh", "destination": ".claude/hooks/../../.bashrc"},
+                        {"source": "../../../secrets.sh", "destination": ".claude/hooks/d.sh"},
+                        {"source": "https://elsewhere.example/e.sh", "destination": ".claude/hooks/e.sh"},
+                        {"source": "f.exe", "destination": ".claude/hooks/f.exe"},
+                        {"source": "ok.sh", "destination": ".claude/hooks/ok.sh"}
+                    ],
+                    "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "bash .claude/hooks/ok.sh"}]}]}
+                }"#,
+        )]);
+        let detail = fetch_catalog_detail(&host, &hook_item("x/sly.json")).unwrap();
+        let kept: Vec<&str> = detail
+            .hook_files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect();
+        assert_eq!(kept, [".claude/hooks/ok.sh"]);
+        assert_eq!(detail.hook_files[0].download_url, format!("{HOOKS}x/ok.sh"));
+        assert_eq!(detail.hook_notes.len(), 6, "{:?}", detail.hook_notes);
+        assert!(
+            detail
+                .hook_notes
+                .iter()
+                .all(|note| note.contains("left out"))
+        );
     }
 }

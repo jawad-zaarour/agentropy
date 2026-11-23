@@ -74,6 +74,22 @@ struct Value<'a> {
 
 /// Why a move into the trash stopped. Only a move that left nothing behind may
 /// say that everything was put back.
+/// Mark a file as a program that can be run, for its owner, group and others,
+/// the way `chmod +x` does.
+#[cfg(unix)]
+fn make_executable(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    permissions.set_mode(permissions.mode() | 0o111);
+    std::fs::set_permissions(path, permissions)
+}
+
+/// Windows decides by the file's name what can be run: there is nothing to mark.
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 fn move_error(error: TrashError) -> SafetyError {
     match error {
         TrashError::KeptInTrash(_) => SafetyError::MoveIncomplete(error.to_string()),
@@ -133,6 +149,7 @@ impl Executor {
         let mut dirs: Vec<&str> = Vec::new();
         let mut tree_copies: Vec<(&str, &str)> = Vec::new();
         let mut writes: Vec<(&str, Option<&str>, &str)> = Vec::new();
+        let mut runnables: Vec<&str> = Vec::new();
         let mut commands: Vec<(&str, &[String], Option<&str>)> = Vec::new();
 
         for op in &plan.ops {
@@ -157,6 +174,7 @@ impl Executor {
                     before_hash,
                     after,
                 } => writes.push((path, before_hash.as_deref(), after)),
+                FileOp::MakeExecutable { path } => runnables.push(path),
                 FileOp::RunTool { program, args, cwd } => {
                     commands.push((program, args, cwd.as_deref()))
                 }
@@ -198,6 +216,17 @@ impl Executor {
         }
         for (path, _, _) in &writes {
             if !is_writable(path) {
+                return Err(SafetyError::OutsideOwnedFolders((*path).to_string()));
+            }
+        }
+        // Only a file this same plan writes can be marked as runnable: the
+        // mark is part of creating it, not a way to change another file.
+        for path in &runnables {
+            let key = project_key(path, host.os);
+            let written = writes
+                .iter()
+                .any(|(target, _, _)| project_key(target, host.os) == key);
+            if !is_writable(path) || !written {
                 return Err(SafetyError::OutsideOwnedFolders((*path).to_string()));
             }
         }
@@ -342,6 +371,10 @@ impl Executor {
         }
         for (path, _, after) in writes {
             atomic_write(Path::new(path), after)
+                .map_err(|error| SafetyError::Write(path.to_string(), error.to_string()))?;
+        }
+        for path in runnables {
+            make_executable(Path::new(path))
                 .map_err(|error| SafetyError::Write(path.to_string(), error.to_string()))?;
         }
 

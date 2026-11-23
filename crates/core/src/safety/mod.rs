@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::mask::{MASK, mask_args, mask_json};
-use crate::model::{HookInput, McpTransport, Scope, SkillExtraFile};
+use crate::model::{HookFile, HookInput, McpTransport, Scope, SkillExtraFile};
 
 pub use executor::{Executor, Receipt, SafetyError};
 pub use trash::{RestoreReport, SkippedItem, Trash, TrashEntry, TrashError, TrashItem};
@@ -110,6 +110,9 @@ pub enum Change {
     },
     CreateHook {
         input: HookInput,
+        /// The files the hook's command runs, written with it.
+        #[serde(default)]
+        files: Vec<HookFile>,
     },
     /// Change an existing hook where it is.
     UpdateHook {
@@ -222,6 +225,11 @@ pub enum FileOp {
     CopyTree {
         from: String,
         to: String,
+    },
+    /// Mark a file this plan writes as a program that can be run, the way
+    /// `chmod +x` does. Windows has no such mark, so nothing happens there.
+    MakeExecutable {
+        path: String,
     },
 }
 

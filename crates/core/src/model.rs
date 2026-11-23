@@ -557,6 +557,36 @@ pub struct CatalogCompanionFile {
     pub size_bytes: Option<u64>,
 }
 
+/// A file a catalog hook needs beside its entry in a settings file: the
+/// script its command runs.
+#[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CatalogHookFile {
+    /// Where the hook expects the file, as its command writes it:
+    /// `.claude/hooks/guard.py` in the project, `~/.claude/scripts/guard.sh`
+    /// in the home folder.
+    pub relative_path: String,
+    pub download_url: String,
+    #[ts(type = "number | null")]
+    pub size_bytes: Option<u64>,
+    /// Whether it is marked as a program that can be run (macOS and Linux).
+    pub executable: bool,
+}
+
+/// A file that is written together with a hook, with its content.
+#[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HookFile {
+    /// Where the hook expects it: `.claude/hooks/guard.py`, or
+    /// `~/.claude/scripts/guard.sh` for the home folder.
+    pub path: String,
+    pub content: String,
+    #[serde(default)]
+    pub executable: bool,
+}
+
 #[derive(Serialize, Deserialize, TS, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -566,6 +596,13 @@ pub struct CatalogDetail {
     pub source_url: Option<String>,
     pub hook_preset: Option<HookInput>,
     pub companion_files: Vec<CatalogCompanionFile>,
+    /// The files a hook's command runs, to be installed with it.
+    #[serde(default)]
+    pub hook_files: Vec<CatalogHookFile>,
+    /// What the user should know about a hook's files before installing: one
+    /// that the command names and the catalog does not provide, say.
+    #[serde(default)]
+    pub hook_notes: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, TS, Clone, Debug)]

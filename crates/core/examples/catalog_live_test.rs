@@ -162,7 +162,10 @@ fn main() {
             content: agent_md,
             overwrite: true,
         },
-        Change::CreateHook { input: hook_preset },
+        Change::CreateHook {
+            input: hook_preset,
+            files: Vec::new(),
+        },
     ] {
         let plan = provider
             .plan(&sandbox_host, &change, &initial.entities)

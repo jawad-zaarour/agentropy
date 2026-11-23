@@ -128,7 +128,7 @@ What a session used is read from marks Claude Code leaves in its transcripts. Th
 
 A catalog of community skills, subagents and hooks. It opens on the most installed entries; type to search the open registries ([skills.sh](https://skills.sh) and [aitmpl.com](https://www.aitmpl.com)), tick a box to search GitHub repositories as well, or paste `owner/repo` to list what one repository offers.
 
-Select an entry to read its `SKILL.md` in full, look at the files that come with it, and see the exact command a hook would run. Choose Global or a project and install. Entries you already have are marked, and offer a reinstall instead.
+Select an entry to read its `SKILL.md` in full, look at the files that come with it, and see the exact command a hook would run. A hook whose command runs a script is installed with that script, unchanged, and you can read it first. Choose Global or a project and install. Entries you already have are marked, and offer a reinstall instead.
 
 ### Duplicates
 

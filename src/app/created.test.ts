@@ -64,11 +64,12 @@ describe("findCreated", () => {
     const change: Extract<Change, { change: "create-hook" }> = {
       change: "create-hook",
       input: { scope: "user", project: null, event: "PreToolUse", matcher: "Bash", handlerType: "command", action: "b", timeout: null },
+      files: [],
     };
     expect(findCreated(change, [old], [old, fresh])).toBe(fresh);
     // A hook with no matcher is recorded with no matcher attribute at all.
     const stop = item("hook", "Stop", "user", null, { attrs: { event: "Stop" } });
-    expect(findCreated({ change: "create-hook", input: { ...change.input, event: "Stop", matcher: "" } }, [], [stop])).toBe(stop);
+    expect(findCreated({ change: "create-hook", input: { ...change.input, event: "Stop", matcher: "" }, files: [] }, [], [stop])).toBe(stop);
   });
 
   it("finds a rule by the file it writes", () => {

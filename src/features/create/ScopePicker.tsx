@@ -25,6 +25,12 @@ interface ScopePickerProps {
    * where it is. The choice stays readable; the other choices are switched off.
    */
   locked?: string;
+  /**
+   * Choices that cannot be taken for this item, each with the reason: a hook
+   * whose script lives in the project cannot be Global. The choice is shown,
+   * switched off, with the reason as its hint.
+   */
+  unavailable?: Partial<Record<PickableScope, string>>;
 }
 
 const HINT: Record<PickableScope, string> = {
@@ -50,21 +56,29 @@ export function ScopePicker({
   label = "Save to",
   compact = false,
   locked,
+  unavailable,
 }: ScopePickerProps) {
   const isLocked = locked !== undefined;
+  const whyNot = (value: Scope): string | undefined => (value === "user" || value === "project" || value === "project-local" ? unavailable?.[value] : undefined);
   const options: SegmentOption<Scope>[] = (
     [
       { value: "user", label: "Global", icon: Globe, title: HINT.user },
       { value: "project", label: "Project", icon: FolderGit2, title: HINT.project },
       ...(allowProjectLocal ? [{ value: "project-local" as const, label: "Project, local only", icon: Laptop, title: HINT["project-local"] }] : []),
     ] satisfies SegmentOption<Scope>[]
-  ).map((option) => (isLocked && option.value !== scope ? { ...option, disabled: true, title: locked } : option));
+  ).map((option) => {
+    if (isLocked && option.value !== scope) {
+      return { ...option, disabled: true, title: locked };
+    }
+    const reason = whyNot(option.value);
+    return reason === undefined ? option : { ...option, disabled: true, title: reason };
+  });
   const key: PickableScope = scope === "project" || scope === "project-local" ? scope : "user";
   const path = paths?.[key];
   const needsProject = scope !== "user";
 
   function choose(next: Scope) {
-    if (isLocked) {
+    if (isLocked || whyNot(next) !== undefined) {
       return;
     }
     onScope(next);

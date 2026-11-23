@@ -15,6 +15,7 @@
 pub mod catalog;
 mod frontmatter;
 mod fsutil;
+pub mod hook_files;
 pub mod host;
 pub mod inventory;
 pub mod mask;
