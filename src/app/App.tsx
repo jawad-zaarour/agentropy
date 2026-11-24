@@ -261,6 +261,11 @@ export default function App() {
       });
       return;
     }
+    if (entity.kind === "plugin") {
+      // Nothing goes to the trash: the plugin can be installed again from the catalog.
+      setNotice({ tone: "ok", text: `Claude Code uninstalled the plugin ${entity.name}. It can be installed again from the catalog.`, actions });
+      return;
+    }
     const kept =
       receipt.trashId === null ? "There was nothing to keep a copy of." : `A copy (${formatBytes(receipt.keptBytes)}) is in the trash for 30 days.`;
     const done =

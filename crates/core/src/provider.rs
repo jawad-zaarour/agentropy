@@ -1,9 +1,10 @@
 //! The provider interface: one tool family is one self-contained module.
 
+use crate::catalog::Reach;
 use crate::host::{Host, ReadError};
 use crate::model::{
-    Body, Capabilities, Detection, Entity, Page, ProviderInfo, RunningInstance, Scan, ScanRequest,
-    Template, WatchPath,
+    Body, Capabilities, CatalogDetail, CatalogItem, Detection, Entity, Page, ProviderInfo,
+    RunningInstance, Scan, ScanRequest, Template, WatchPath,
 };
 use crate::providers::claude::ClaudeProvider;
 use crate::safety::{Change, ChangePlan, OwnedPaths, PlanError};
@@ -64,6 +65,27 @@ pub trait Provider: Send + Sync {
     /// Scaffolds such as "new skill" or "new agent".
     fn templates(&self) -> Vec<Template> {
         Vec::new()
+    }
+
+    /// The plugins this tool can install that match what was typed, best
+    /// first. With nothing typed: the first of its list, in the tool's own
+    /// order. `reach` says whether the tool may be asked, or only what is
+    /// already in memory may be searched (while the user types).
+    ///
+    /// Each tool lists its plugins its own way; the catalog only shows and
+    /// ranks what it is given. A tool without plugins leaves this as it is.
+    fn plugin_search(
+        &self,
+        _host: &Host,
+        _query: &str,
+        _reach: Reach,
+    ) -> Result<Vec<CatalogItem>, String> {
+        Err("This tool has no plugins to offer.".to_string())
+    }
+
+    /// What is known about one plugin of the catalog before it is installed.
+    fn plugin_detail(&self, _host: &Host, _item: &CatalogItem) -> Result<CatalogDetail, String> {
+        Err("This tool has no plugins to offer.".to_string())
     }
 }
 

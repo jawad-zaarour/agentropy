@@ -15,7 +15,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useWorkbench } from "../../app/workbench";
 import { Badge, KindTile } from "../../components/ui/Badge";
 import { Button, IconButton } from "../../components/ui/Button";
@@ -36,7 +36,7 @@ import {
 import { formatBytes, formatCompact, formatCount, plural } from "../../lib/format";
 import { CATALOG_KINDS, type CreateTarget } from "../../lib/kinds";
 import { revealLabel } from "../../lib/platform";
-import { extractProjects, toSlug } from "../create/builders";
+import { extractProjects, livesAt, toSlug } from "../create/builders";
 import { ScopePicker } from "../create/ScopePicker";
 import { Markdown } from "../editors/Markdown";
 import {
@@ -52,6 +52,8 @@ import {
   sourceName,
 } from "./catalog";
 import { hookFilesFor, needsProject } from "./hookFiles";
+import { installedLabel, installsOf, knownHookCommand, placeOf, rememberHookCommand } from "./installed";
+import { PluginPanel } from "./PluginPanel";
 import { useCatalogDetail, useCatalogResults, useCompanionText } from "./useCatalog";
 
 interface DiscoverViewProps {
@@ -92,7 +94,22 @@ function CountLabel({ item }: { item: CatalogItem }) {
   );
 }
 
-function ResultRow({ item, selected, installed, onSelect }: { item: CatalogItem; selected: boolean; installed: boolean; onSelect: () => void }) {
+interface ResultRowProps {
+  item: CatalogItem;
+  selected: boolean;
+  /** Where it is installed already ("Installed · Global"), with every place for the hint. Null when it is not. */
+  installed: { label: string; places: string[] } | null;
+  onSelect: () => void;
+}
+
+function ResultRow({ item, selected, installed, onSelect }: ResultRowProps) {
+  // A plugin's marketplace is on its badge already; its version tells more.
+  const second =
+    item.kind === "plugin"
+      ? item.version
+        ? `Version ${item.version}`
+        : ""
+      : `${item.author}${item.category && item.category !== item.author ? ` · ${item.category}` : ""}`;
   return (
     <button
       type="button"
@@ -108,19 +125,18 @@ function ResultRow({ item, selected, installed, onSelect }: { item: CatalogItem;
         <span className="flex min-w-0 items-center gap-2">
           <span className="truncate text-[13px] font-semibold">{item.name}</span>
           {installed && (
-            <Badge tone="success" icon={CircleCheck}>
-              Installed
-            </Badge>
+            <span className="shrink-0" title={`Installed in: ${installed.places.join(", ")}`}>
+              <Badge tone="success" icon={CircleCheck}>
+                {installed.label}
+              </Badge>
+            </span>
           )}
           <span className="ml-auto flex shrink-0 items-center gap-2">
             <CountLabel item={item} />
             <Badge tone="outline">{sourceName(item)}</Badge>
           </span>
         </span>
-        <span className="mt-0.5 block truncate text-xs text-dim">
-          {item.author}
-          {item.category && item.category !== item.author ? ` · ${item.category}` : ""}
-        </span>
+        {second && <span className="mt-0.5 block truncate text-xs text-dim">{second}</span>}
         {item.description && <span className="mt-1 line-clamp-2 block text-xs">{item.description}</span>}
       </span>
     </button>
@@ -155,10 +171,12 @@ interface DetailProps {
   entities: Entity[];
   installed: Map<string, Entity[]>;
   target: CreateTarget | null;
+  /** Called with a hook's command once the entry is read, so the list can mark it as installed. */
+  onHookCommand: (itemId: string, command: string) => void;
 }
 
 /** One catalog entry in full: what it is, what is in it, and where to install it. */
-function CatalogDetailPanel({ item, entities, installed, target }: DetailProps) {
+function CatalogDetailPanel({ item, entities, installed, target, onHookCommand }: DetailProps) {
   const bench = useWorkbench();
   const projects = useMemo(() => extractProjects(entities), [entities]);
   const { detail, loading, error } = useCatalogDetail(item);
@@ -197,8 +215,18 @@ function CatalogDetailPanel({ item, entities, installed, target }: DetailProps) 
 
   const slug = toSlug(name);
   const destination: CreateTarget = { scope: effectiveScope, project: effectiveScope === "user" ? null : project };
-  const existing = isHook ? null : installedAt(installed, slug, destination);
-  const elsewhere = isHook ? [] : (installed.get(slug.toLowerCase()) ?? []).filter((entity) => entity !== existing);
+  // A hook has no name to be installed under: it is recognised by what it runs.
+  const hookInstalls = useMemo(() => (isHook && hook ? installsOf(item, entities, hook.action) : []), [isHook, hook, item, entities]);
+  const existing = isHook ? (hookInstalls.find((entity) => livesAt(entity, destination)) ?? null) : installedAt(installed, slug, destination);
+  const elsewhere = (isHook ? hookInstalls : (installed.get(slug.toLowerCase()) ?? [])).filter((entity) => entity !== existing);
+  const projectNames = useMemo(() => new Map(projects.map((option) => [option.key, option.name])), [projects]);
+  const elsewherePlaces = [...new Set(elsewhere.map((entity) => placeOf(entity, projectNames)))];
+  const hookCommand = isHook && hook ? hook.action : null;
+  useEffect(() => {
+    if (hookCommand !== null) {
+      onHookCommand(item.id, hookCommand);
+    }
+  }, [item.id, hookCommand, onHookCommand]);
   const totalBytes = files.reduce((sum, file) => sum + (file.sizeBytes ?? 0), 0);
 
   const ready =
@@ -483,9 +511,10 @@ function CatalogDetailPanel({ item, entities, installed, target }: DetailProps) 
             </Button>
           </div>
         )}
-        {!existing && elsewhere.length > 0 && (
+        {elsewhere.length > 0 && (
           <p className="text-xs text-dim">
-            A {one} with this name is already installed in {plural(elsewhere.length, "other place")}. Installing here adds a separate copy.
+            {isHook ? "This hook is" : `A ${one} with this name is`} {existing ? "also" : "already"} installed in: {elsewherePlaces.join(", ")}.
+            {existing ? "" : isHook ? " Installing here adds it to this place too." : " Installing here adds a separate copy."}
           </p>
         )}
 
@@ -522,7 +551,7 @@ function CatalogDetailPanel({ item, entities, installed, target }: DetailProps) 
             </label>
           )}
           <Button variant="primary" icon={Download} disabled={!ready} loading={progress !== null} onClick={() => void install()}>
-            {progress ? "Downloading…" : existing ? `Reinstall ${one}…` : `Install ${one}…`}
+            {progress ? "Downloading…" : existing ? (isHook ? "Install again…" : `Reinstall ${one}…`) : `Install ${one}…`}
           </Button>
         </div>
         {!isHook && slug.length === 0 && (
@@ -554,7 +583,8 @@ function CatalogDetailPanel({ item, entities, installed, target }: DetailProps) 
           </p>
         )}
         <p className="text-xs text-dim">
-          {existing ? "Reinstalling keeps the current copy in the trash for 30 days. " : ""}
+          {existing && !isHook ? "Reinstalling keeps the current copy in the trash for 30 days. " : ""}
+          {existing && isHook ? "It is installed here already: installing again only adds a file it is missing. " : ""}
           Nothing is written until you have reviewed the plan.
         </p>
       </div>
@@ -578,6 +608,30 @@ export default function DiscoverView({ kind, onKind, entities, target }: Discove
   const items = useMemo(() => sortItems(results.items, sort), [results.items, sort]);
   const installed = useMemo(() => indexInstalled(entities, kind), [entities, kind]);
   const selected = items.find((item) => item.id === selectedId) ?? null;
+  const isPlugins = kind === "plugin";
+
+  // Where each listed entry is installed already. A hook is recognised by its
+  // command, which is known once its entry was opened: `hookCommands` counts
+  // those, so the marks are worked out again when one more is known.
+  const [hookCommands, setHookCommands] = useState(0);
+  const onHookCommand = useCallback((itemId: string, command: string) => {
+    if (knownHookCommand(itemId) !== command) {
+      rememberHookCommand(itemId, command);
+      setHookCommands((count) => count + 1);
+    }
+  }, []);
+  const marks = useMemo(() => {
+    const projectNames = new Map(extractProjects(entities).map((project) => [project.key, project.name]));
+    const found = new Map<string, { label: string; places: string[] }>();
+    for (const item of items) {
+      const mark = installedLabel(installsOf(item, entities, item.kind === "hook" ? knownHookCommand(item.id) : null), projectNames);
+      if (mark) {
+        found.set(item.id, mark);
+      }
+    }
+    return found;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `hookCommands` stands for the remembered commands, which live outside React.
+  }, [items, entities, hookCommands]);
 
   // Keep something selected, so the right-hand side is never empty while there are results.
   useEffect(() => {
@@ -589,11 +643,17 @@ export default function DiscoverView({ kind, onKind, entities, target }: Discove
   const searching = results.mode === "search";
   const heading = results.loading
     ? searching
-      ? "Searching…"
-      : `Loading popular ${labels.many.toLowerCase()}…`
+      ? items.length > 0
+        ? `${plural(items.length, "result")} so far, searching on…`
+        : "Searching…"
+      : isPlugins
+        ? "Asking Claude Code for its plugins…"
+        : `Loading popular ${labels.many.toLowerCase()}…`
     : searching
       ? plural(items.length, "result")
-      : `Popular ${labels.many.toLowerCase()}`;
+      : isPlugins
+        ? "Plugins Claude Code offers"
+        : `Popular ${labels.many.toLowerCase()}`;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4 p-4 lg:flex-row">
@@ -609,11 +669,13 @@ export default function DiscoverView({ kind, onKind, entities, target }: Discove
               }}
               options={KIND_TABS}
             />
-            <Checkbox checked={includeGithub} onChange={setIncludeGithub}>
-              <span className="text-xs" title="Slower, and GitHub allows about 60 anonymous requests an hour">
-                Also search GitHub repositories
-              </span>
-            </Checkbox>
+            {!isPlugins && (
+              <Checkbox checked={includeGithub} onChange={setIncludeGithub}>
+                <span className="text-xs" title="Slower, and GitHub allows about 60 anonymous requests an hour">
+                  Also search GitHub repositories
+                </span>
+              </Checkbox>
+            )}
           </div>
 
           <label className="flex h-9 items-center gap-2.5 rounded-lg border border-line-strong bg-surface px-3 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent">
@@ -622,7 +684,7 @@ export default function DiscoverView({ kind, onKind, entities, target }: Discove
               type="search"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder={`Search ${labels.many.toLowerCase()}, or paste owner/repo`}
+              placeholder={isPlugins ? "Search plugins by name or by what they do" : `Search ${labels.many.toLowerCase()}, or paste owner/repo`}
               aria-label={`Search ${labels.many.toLowerCase()}`}
               spellCheck={false}
               autoComplete="off"
@@ -678,14 +740,16 @@ export default function DiscoverView({ kind, onKind, entities, target }: Discove
                 icon={SearchX}
                 title={`No ${labels.many.toLowerCase()} match “${query.trim()}”`}
                 action={
-                  includeGithub ? undefined : (
+                  includeGithub || isPlugins ? undefined : (
                     <Button size="sm" onClick={() => setIncludeGithub(true)}>
                       Search GitHub too
                     </Button>
                   )
                 }
               >
-                Try a broader word, or paste a repository as owner/repo to list what it offers.
+                {isPlugins
+                  ? "Try a broader word. Only plugins from the marketplaces Claude Code knows are listed; add a marketplace in Claude Code to see its plugins here."
+                  : "Try a broader word, or paste a repository as owner/repo to list what it offers."}
               </EmptyState>
             )
           ) : (
@@ -694,7 +758,7 @@ export default function DiscoverView({ kind, onKind, entities, target }: Discove
                 key={item.id}
                 item={item}
                 selected={item.id === selectedId}
-                installed={item.kind !== "hook" && installed.has(item.slug.toLowerCase())}
+                installed={marks.get(item.id) ?? null}
                 onSelect={() => setSelectedId(item.id)}
               />
             ))
@@ -702,13 +766,19 @@ export default function DiscoverView({ kind, onKind, entities, target }: Discove
         </div>
 
         <p className="shrink-0 border-t border-line px-4 py-2 text-[11px] text-dim">
-          Online: lists come from aitmpl.com and skills.sh{includeGithub ? ", and GitHub" : ""}; files from GitHub. Nothing about your machine is sent.
+          {isPlugins
+            ? "The list is Claude Code's own (claude plugin list); a plugin's files are read from GitHub. Nothing about your machine is sent."
+            : `Online: lists come from aitmpl.com and skills.sh${includeGithub ? ", and GitHub" : ""}; files from GitHub. Nothing about your machine is sent.`}
         </p>
       </Card>
 
       {selected ? (
         // A new entry starts with its own name, tab and target.
-        <CatalogDetailPanel key={selected.id} item={selected} entities={entities} installed={installed} target={target} />
+        selected.kind === "plugin" ? (
+          <PluginPanel key={selected.id} item={selected} entities={entities} target={target} />
+        ) : (
+          <CatalogDetailPanel key={selected.id} item={selected} entities={entities} installed={installed} target={target} onHookCommand={onHookCommand} />
+        )
       ) : (
         <Card label="Catalog entry" className="min-h-0 flex-[6]">
           <EmptyState icon={results.loading ? Compass : MousePointerClick} title={results.loading ? "Fetching the catalog" : "Pick an entry"}>

@@ -262,15 +262,15 @@ struct Record {
 
 /// A string if the value is a string, otherwise nothing. Never an error.
 #[derive(Default)]
-struct LenientString(Option<String>);
+pub(super) struct LenientString(pub(super) Option<String>);
 
 /// A bool if the value is a bool, otherwise nothing. Never an error.
 #[derive(Default)]
-struct LenientBool(Option<bool>);
+pub(super) struct LenientBool(pub(super) Option<bool>);
 
 /// True when the field is there with any value but `null`. Never an error.
 #[derive(Default)]
-struct Present(bool);
+pub(super) struct Present(pub(super) bool);
 
 impl<'de> Deserialize<'de> for Present {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

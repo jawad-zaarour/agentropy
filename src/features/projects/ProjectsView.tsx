@@ -34,12 +34,14 @@ function sessionShare(share: number): string {
   return share > 0 && percent === 0 ? "under 1%" : `${percent}%`;
 }
 
-function ProjectCard({ project, selected, share, onSelect, onMenu }: {
+function ProjectCard({ project, selected, share, onSelect, onOpen, onMenu }: {
   project: ProjectSummary;
   selected: boolean;
   /** This project's sessions as a share of the busiest project's. */
   share: number;
   onSelect: () => void;
+  /** A double click, or Enter on a card that is selected: go to the project's sessions. */
+  onOpen: () => void;
   onMenu: (x: number, y: number) => void;
 }) {
   const { entity } = project;
@@ -49,7 +51,10 @@ function ProjectCard({ project, selected, share, onSelect, onMenu }: {
       type="button"
       role="option"
       aria-selected={selected}
-      onClick={onSelect}
+      title={project.sessions > 0 ? "Double-click to open its sessions" : undefined}
+      // The first click of a double click selects the card, the second finds it selected. Enter on a selected card does the same.
+      onClick={(event) => (event.detail === 0 && selected ? onOpen() : onSelect())}
+      onDoubleClick={onOpen}
       onContextMenu={(event) => {
         event.preventDefault();
         onMenu(event.clientX, event.clientY);
@@ -350,6 +355,11 @@ export function ProjectsView({ inventory, selectedId, onSelect, filterRef }: Pro
                 selected={project.entity.id === selectedId}
                 share={busiest > 0 ? project.sessions / busiest : 0}
                 onSelect={() => onSelect(project.entity.id)}
+                onOpen={() => {
+                  if (project.sessions > 0) {
+                    bench.navigate({ type: "kind", kind: "session", project: project.key, selected: null });
+                  }
+                }}
                 onMenu={(x, y) => {
                   onSelect(project.entity.id);
                   menu.openAt(x, y, `Actions for ${project.entity.name}`, entityActions(project.entity, bench, { place: "list" }));

@@ -2,15 +2,16 @@
 import type { SessionTurn } from "./SessionTurn";
 
 /**
- * One page of a conversation, read from a byte offset of its transcript.
+ * One page of a conversation: a run of whole lines of its transcript.
  */
 export type SessionPage = { turns: Array<SessionTurn>, 
 /**
- * Where this page starts: the offset asked for, moved to the start of a line.
+ * Where this page starts in the transcript. Reading from the end, the
+ * page before this one ends here; zero means there is none.
  */
 offset: number, 
 /**
- * Where the next page starts. `None` at the end of the transcript.
+ * Where the page after this one starts. `None` at the end of the transcript.
  */
 nextOffset: number | null, 
 /**

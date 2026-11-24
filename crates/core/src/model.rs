@@ -301,8 +301,12 @@ impl Page {
 #[serde(rename_all = "kebab-case")]
 #[ts(export)]
 pub enum TurnRole {
-    /// Something the user typed.
+    /// Something the user typed. The assistant's work on it follows.
     User,
+    /// Something the tool sent to the assistant in the user's place, such as
+    /// the word that a background task finished. The assistant works on it as
+    /// it does on a prompt, but nobody typed it.
+    Notice,
     /// Text the assistant wrote.
     Assistant,
     /// A tool the assistant called, with the beginning of what came back.
@@ -311,6 +315,24 @@ pub enum TurnRole {
     /// summary a compaction left, a mark that the assistant was thinking, a
     /// record that was too large to show.
     Note,
+    /// The assistant finished its work on a prompt. `duration_ms` is how long
+    /// the tool itself says that took.
+    Done,
+}
+
+/// The tokens one response of the model used, as the transcript records them.
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TurnTokens {
+    /// Sent to the model and not read from its cache.
+    pub input: u32,
+    /// Written by the model, thinking included.
+    pub output: u32,
+    /// Sent to the model and read from its cache.
+    pub cache_read: u32,
+    /// Sent to the model and added to its cache.
+    pub cache_write: u32,
 }
 
 /// One entry of a conversation, shortened for reading.
@@ -319,7 +341,7 @@ pub enum TurnRole {
 #[ts(export)]
 pub struct SessionTurn {
     pub role: TurnRole,
-    /// For a tool: its name. For a note: what kind of note it is.
+    /// For a tool: its name. For a note or a notice: what kind it is.
     pub label: Option<String>,
     /// What was said. For a tool: a short summary of what it was given.
     pub text: String,
@@ -329,22 +351,33 @@ pub struct SessionTurn {
     pub result: Option<String>,
     /// How many characters of `result` were left out.
     pub result_omitted: u32,
-    /// For a tool: it reported an error.
+    /// For a tool: it reported an error. For text of the assistant: it is an
+    /// error the model's service answered with.
     pub failed: bool,
-    /// When the record was written, as the transcript gives it.
+    /// When the record was written, as the transcript gives it. For a tool:
+    /// when it was called. For text and thoughts: when they were complete.
     pub timestamp: Option<String>,
+    /// For a tool: when what it returned was written down.
+    pub ended: Option<String>,
+    /// For the end of the work on a prompt: how long the tool says it took.
+    /// For a thought: how long the model says it thought.
+    #[ts(type = "number | null")]
+    pub duration_ms: Option<u64>,
+    /// On the last entry of one response of the model: what that response used.
+    pub tokens: Option<TurnTokens>,
 }
 
-/// One page of a conversation, read from a byte offset of its transcript.
+/// One page of a conversation: a run of whole lines of its transcript.
 #[derive(Serialize, Deserialize, TS, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct SessionPage {
     pub turns: Vec<SessionTurn>,
-    /// Where this page starts: the offset asked for, moved to the start of a line.
+    /// Where this page starts in the transcript. Reading from the end, the
+    /// page before this one ends here; zero means there is none.
     #[ts(type = "number")]
     pub offset: u64,
-    /// Where the next page starts. `None` at the end of the transcript.
+    /// Where the page after this one starts. `None` at the end of the transcript.
     #[ts(type = "number | null")]
     pub next_offset: Option<u64>,
     /// The size of the transcript when the page was read.
@@ -507,6 +540,8 @@ pub enum CatalogKind {
     Skill,
     Agent,
     Hook,
+    /// A plugin: several skills, subagents, hooks and servers installed as one.
+    Plugin,
 }
 
 #[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
@@ -515,6 +550,13 @@ pub enum CatalogKind {
 pub enum CatalogSource {
     WebRegistry,
     Github,
+    /// A plugin marketplace, as the tool itself lists it.
+    Marketplace,
+}
+
+/// The tool family a catalog entry is for, when nothing says otherwise.
+pub(crate) fn default_catalog_provider() -> String {
+    "claude".to_string()
 }
 
 #[derive(Serialize, Deserialize, TS, Clone, Debug)]
@@ -536,6 +578,38 @@ pub struct CatalogItem {
     pub download_url: Option<String>,
     pub content: Option<String>,
     pub hook_preset: Option<HookInput>,
+    /// The tool family the entry is for (`claude`). An entry is installed by
+    /// that tool's provider, so another tool's catalog can sit beside this one.
+    #[serde(default = "default_catalog_provider")]
+    pub provider: String,
+    /// The version on offer, when the source names one.
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+/// What is known about a plugin before it is installed.
+#[derive(Serialize, Deserialize, TS, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PluginDetail {
+    /// `name@marketplace`: what the tool installs it as.
+    pub plugin_id: String,
+    pub marketplace: String,
+    pub version: Option<String>,
+    /// The commit the marketplace pins the plugin to, when it pins one.
+    pub commit: Option<String>,
+    pub author: Option<String>,
+    pub homepage: Option<String>,
+    pub license: Option<String>,
+    /// The hooks it brings, each as "event: what it runs".
+    pub hooks: Vec<String>,
+    /// The MCP servers it brings, each as "name: what it starts".
+    pub mcp_servers: Vec<String>,
+    /// True when the plugin's files could be looked at. False means the two
+    /// lists above are empty because nothing is known, not because it brings none.
+    pub inspected: bool,
+    /// What the user should know before installing.
+    pub notes: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq, Eq)]
@@ -603,6 +677,9 @@ pub struct CatalogDetail {
     /// that the command names and the catalog does not provide, say.
     #[serde(default)]
     pub hook_notes: Vec<String>,
+    /// For a plugin: what is known about it before it is installed.
+    #[serde(default)]
+    pub plugin: Option<PluginDetail>,
 }
 
 #[derive(Serialize, Deserialize, TS, Clone, Debug)]
@@ -611,4 +688,13 @@ pub struct CatalogDetail {
 pub struct CatalogSearchResult {
     pub items: Vec<CatalogItem>,
     pub online_error: Option<String>,
+    /// True when every source for the question was asked. A search that only
+    /// looks at what is already in memory (while the user types) says false
+    /// when a source that has to be fetched was left out.
+    #[serde(default = "yes")]
+    pub complete: bool,
+}
+
+fn yes() -> bool {
+    true
 }

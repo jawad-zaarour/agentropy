@@ -133,9 +133,12 @@ export const KIND_META: Record<Kind, KindMeta> = {
     icon: Puzzle,
     help: "A plugin is a package that can provide skills, commands, subagents, hooks and MCP servers.",
     create: null,
-    catalog: null,
+    catalog: "plugin",
     copyable: false,
-    remove: null,
+    remove: {
+      action: "Uninstall plugin…",
+      explain: "Asks Claude Code to uninstall this plugin. What the plugin saved for itself is kept, and it can be installed again from the catalog.",
+    },
   },
   setting: {
     icon: Settings2,
@@ -151,7 +154,7 @@ export const KIND_META: Record<Kind, KindMeta> = {
 export const CREATE_KINDS: CreateKind[] = ["skill", "agent", "hook", "mcp-server", "memory"];
 
 /** The kinds the community catalog offers. */
-export const CATALOG_KINDS: CatalogKind[] = ["skill", "agent", "hook"];
+export const CATALOG_KINDS: CatalogKind[] = ["skill", "agent", "hook", "plugin"];
 
 export function isCreateKind(kind: Kind): kind is CreateKind {
   return (CREATE_KINDS as Kind[]).includes(kind);

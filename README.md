@@ -27,9 +27,9 @@ agentropy reads all of it, shows it in one window, and lets you change it with a
 | | |
 |---|---|
 | **See everything** | Projects, sessions, skills, subagents, commands, hooks, MCP servers, memory and rules (`CLAUDE.md`, `.claude/rules`), plugins and settings files, each with its scope: Global, Project, Local or Plugin. |
-| **Understand it** | An overview of what needs attention, what is used most, when you worked on what, and where the disk space goes. A map from this machine to its projects, to their sessions, to what each session used. Which copy wins when a name exists twice. The conversation of any session. |
+| **Understand it** | An overview of what needs attention, what is used most, when you worked on what, and where the disk space goes. A map from this machine to its projects, to their sessions, to what each session used. Which copy wins when a name exists twice. The conversation of any session, and where the time of each answer went. |
 | **Manage it** | Create, edit, copy and remove skills, subagents, hooks, MCP servers and rules, for every project (Global) or for one. Start from a list, from a project, or from a place on the map. |
-| **Discover more** | Browse and search community skills, subagents and hooks, read them in full, and install them where you want them. |
+| **Discover more** | Browse and search community skills, subagents and hooks, and the plugins Claude Code offers. Read them in full, see where each is installed already, and install them where you want them. |
 | **Tidy up** | Find skills duplicated across projects and fold them into one Global copy. Remove old sessions, several at a time, and the records of projects that no longer exist. Switch a plugin off without uninstalling it. |
 | **Stay safe** | Read-only at every start. Every change shows its plan first. Everything removed or replaced is kept in a trash for 30 days, and a change can be undone from its report. Secrets are masked and credential files are never opened. |
 
@@ -89,7 +89,7 @@ What is on this machine in one glance: how many of each kind of item there are a
 
 ![Projects as cards, with the detail of one project](docs/screenshots/projects-light.png)
 
-Every folder where you have used Claude Code, as a card: its sessions, its size, when it was last used, and what it holds of its own. Select one to open its skills, hooks or sessions, to add something to it, or to delete Claude Code's records of it.
+Every folder where you have used Claude Code, as a card: its sessions, its size, when it was last used, and what it holds of its own. Select one to open its skills, hooks or sessions, to add something to it, or to delete Claude Code's records of it. Double-click a card (or press Enter on the selected one) to go straight to its sessions.
 
 agentropy reads the real path from inside each transcript, because Claude Code's transcript folder names cannot be decoded back into paths (`C:\a\b-c` and `C:\a\b\c` share one folder).
 
@@ -103,7 +103,14 @@ Tick several rows to delete them together: one plan to read, one trash entry tha
 
 When the same name exists in several places, Claude Code uses one copy and ignores the other. Which one depends on the kind: your personal skill comes before a project's; a project's subagent before yours; a local MCP server before the project's, the project's before yours. agentropy marks the copy that is never used and tells you which one is used instead.
 
-Select a session to read it: what you typed, what the assistant answered, and each tool call in one line. It loads a page at a time. Claude Code's transcript format is internal and changes between versions, so this view is marked experimental.
+Select a session to open its conversation, the newest prompt first. It has two views:
+
+- **Timeline** is a trace of the session. Every prompt is a row with how long the work on it took and a bar that shows what the time went to: thinking, writing, or a tool running. Open a prompt to see each step on a ruler that runs from the prompt to the end of the answer, left to right. A tool's row shows Claude writing the call and then the tool running. Point at a row for its numbers; open it for the details: the command or query, what came back, the tokens of that response, and whether it failed.
+- **Messages** is the conversation to read: each prompt, the steps that followed (folded into one line when there are many) and the answer.
+
+Both can show only your prompts, can be searched, and can be turned to oldest first. One button gives the conversation the whole width of the window. Older parts load a page at a time or all at once, so a transcript of any size opens at once.
+
+The times are the ones Claude Code writes into the transcript: when each record was written, when a tool's result came back, and how long it says a turn took. A tool's time includes any wait for your approval. What a background task reports back is shown as a notice, not as a prompt of yours. Claude Code's transcript format is internal and changes between versions, so this view is marked experimental.
 
 Markdown items (skills, subagents, commands, rules, `CLAUDE.md`) open in a preview with their frontmatter as a table, and in an editor that saves with `Ctrl+S`. A save keeps the previous version in the trash and refuses if the file changed on disk meanwhile. Text you have not saved stays with its item while you look at something else, and the item is marked in the list.
 
@@ -126,9 +133,13 @@ What a session used is read from marks Claude Code leaves in its transcripts. Th
 
 ![The community catalog: popular skills, a preview, and the install controls](docs/screenshots/discover-light.png)
 
-A catalog of community skills, subagents and hooks. It opens on the most installed entries; type to search the open registries ([skills.sh](https://skills.sh) and [aitmpl.com](https://www.aitmpl.com)), tick a box to search GitHub repositories as well, or paste `owner/repo` to list what one repository offers.
+A catalog of community skills, subagents and hooks, and of plugins. It opens on the most installed entries; type to search the open registries ([skills.sh](https://skills.sh) and [aitmpl.com](https://www.aitmpl.com)), tick a box to search GitHub repositories as well, or paste `owner/repo` to list what one repository offers.
 
-Select an entry to read its `SKILL.md` in full, look at the files that come with it, and see the exact command a hook would run. A hook whose command runs a script is installed with that script, unchanged, and you can read it first. Choose Global or a project and install. Entries you already have are marked, and offer a reinstall instead.
+The search follows your typing. Results come from the first letters, words can be in any order, a name can be written together or apart (`springboot`, `spring boot`), and a slip of the finger is forgiven (`pyhton`, `kubernets`). What is already in memory answers at once; the sources on the network are added when you pause.
+
+Select an entry to read its `SKILL.md` in full, look at the files that come with it, and see the exact command a hook would run. A hook whose command runs a script is installed with that script, unchanged, and you can read it first. Choose Global or a project and install. Entries you already have are marked with where they are ("Installed · Global", a project's name, or the number of places), and offer a reinstall instead.
+
+**Plugins** are the ones Claude Code itself lists, from the marketplaces it knows. An entry shows the plugin's README, its version and the commit its marketplace pins it to, and the hooks and MCP servers it would run on your machine, read from its files before anything is installed. Installing and uninstalling are done by Claude Code's own commands, behind a plan: for every project, for one project, or for you alone in one project.
 
 ### Duplicates
 
@@ -159,7 +170,7 @@ Everything agentropy removed or replaced, for 30 days. Restore puts an item back
 
 Nothing, unless you open **Discover**. Scanning, viewing and every change work offline, and there is no telemetry.
 
-Discover asks the Rust core (not the window, which has no network access) to make read-only HTTPS requests to four places: `skills.sh`, `www.aitmpl.com`, `api.github.com` and `raw.githubusercontent.com`. No credentials and nothing about your machine are sent; a request carries only the words you searched for and the entry you opened. See [SECURITY.md](SECURITY.md) for the full list of guarantees and what they do not cover.
+Discover asks the Rust core (not the window, which has no network access) to make read-only HTTPS requests to four places: `skills.sh`, `www.aitmpl.com`, `api.github.com` and `raw.githubusercontent.com`. No credentials and nothing about your machine are sent; a request carries only the words you searched for and the entry you opened. The list of plugins is not fetched by agentropy at all: it asks Claude Code (`claude plugin list`), which fetches it the way it does for its own `/plugin` screen. See [SECURITY.md](SECURITY.md) for the full list of guarantees and what they do not cover.
 
 ## Keyboard
 

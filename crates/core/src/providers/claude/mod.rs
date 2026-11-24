@@ -10,6 +10,7 @@ mod hooks;
 mod layout;
 mod markdown;
 mod mcp;
+mod plugins;
 mod purge;
 mod rules;
 mod running;
@@ -21,12 +22,14 @@ mod transcript;
 
 use std::path::Path;
 
+use crate::catalog::Reach;
 use crate::fsutil::{content_hash, path_string};
 use crate::host::{Host, ReadError};
 use crate::mask::mask_json;
 use crate::model::{
-    Body, Capabilities, Detection, Entity, Kind, KindCapability, Page, ProviderInfo,
-    RunningInstance, Scan, ScanRequest, Support, SurfaceDetection, SurfaceInfo, WatchPath,
+    Body, Capabilities, CatalogDetail, CatalogItem, Detection, Entity, Kind, KindCapability, Page,
+    ProviderInfo, RunningInstance, Scan, ScanRequest, Support, SurfaceDetection, SurfaceInfo,
+    WatchPath,
 };
 use crate::provider::Provider;
 use crate::safety::{Change, ChangePlan, OwnedPaths, PlanError};
@@ -36,7 +39,7 @@ pub use hooks::{HOOK_EVENTS, get_hook_edit_draft};
 use layout::Layout;
 pub use layout::{CLI, DESKTOP, PROVIDER};
 pub use mcp::get_mcp_edit_draft;
-pub use transcript::read_session;
+pub use transcript::{read_session, read_session_before};
 
 pub struct ClaudeProvider;
 
@@ -54,7 +57,8 @@ fn plan_delete_one(
         Kind::Agent => discard::plan_agent(host, entity, entities),
         Kind::Hook => hooks::plan_delete(entity),
         Kind::McpServer => mcp::plan_remove(host, entity, entities),
-        Kind::Command | Kind::Plugin | Kind::Setting => Err(PlanError::Unsupported(
+        Kind::Plugin => plugins::plan_uninstall(host, entity),
+        Kind::Command | Kind::Setting => Err(PlanError::Unsupported(
             "This kind of item cannot be deleted in this version yet.".to_string(),
         )),
     }
@@ -306,6 +310,12 @@ impl Provider for ClaudeProvider {
                 },
             ),
             Change::CreateHook { input, files } => hooks::plan_create(host, input, files, entities),
+            Change::InstallPlugin {
+                plugin_id,
+                scope,
+                project,
+                ..
+            } => plugins::plan_install(host, plugin_id, *scope, project.as_deref(), entities),
             Change::UpdateHook { entity_id, input } => {
                 let entity = find_entity(entity_id)?;
                 if entity.kind != Kind::Hook {
@@ -435,6 +445,19 @@ impl Provider for ClaudeProvider {
 
     fn fingerprint(&self, host: &Host, entities: &[Entity]) -> String {
         changes::fingerprint(host, entities)
+    }
+
+    fn plugin_search(
+        &self,
+        host: &Host,
+        query: &str,
+        reach: Reach,
+    ) -> Result<Vec<CatalogItem>, String> {
+        plugins::search(host, query, reach)
+    }
+
+    fn plugin_detail(&self, host: &Host, item: &CatalogItem) -> Result<CatalogDetail, String> {
+        plugins::detail(host, item)
     }
 
     fn watch(&self, host: &Host) -> Vec<WatchPath> {

@@ -26,14 +26,13 @@ export function formatCount(value: number): string {
     .replace(/\B(?=(\d{3})+(?!\d))/g, " ");
 }
 
-/** `22185` -> `22.2k`, for download and star counts. */
+/** `22185` -> `22.2k`, `1161856318` -> `1.2B`: for download, star and token counts. */
 export function formatCompact(value: number): string {
   if (value < 1000) {
     return String(Math.round(value));
   }
-  const unit = value < 1_000_000 ? "k" : "M";
-  const scaled = value / (value < 1_000_000 ? 1000 : 1_000_000);
-  return `${scaled.toFixed(1).replace(/\.0$/, "")}${unit}`;
+  const [unit, size] = value < 999_950 ? ["k", 1000] : value < 999_950_000 ? ["M", 1_000_000] : ["B", 1_000_000_000];
+  return `${(value / size).toFixed(1).replace(/\.0$/, "")}${unit}`;
 }
 
 /** `3 skills`, `1 skill`. */
@@ -57,6 +56,47 @@ export function formatTime(ms: number | null | undefined): string {
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+
+/**
+ * How long something took, in the two largest units that say something:
+ * `0.4 s`, `4.2 s`, `38 s`, `12 min 3 s`, `1 h 10 min`, `2 d 4 h`. An em dash
+ * when unknown.
+ */
+export function formatDuration(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) {
+    return "—";
+  }
+  if (ms < 50) {
+    return ms === 0 ? "0 s" : "under 0.1 s";
+  }
+  if (ms < 9_950) {
+    return `${(ms / 1000).toFixed(1)} s`;
+  }
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) {
+    return `${seconds} s`;
+  }
+  const pair = (big: number, bigUnit: string, small: number, smallUnit: string) =>
+    small === 0 ? `${big} ${bigUnit}` : `${big} ${bigUnit} ${small} ${smallUnit}`;
+  if (seconds < 3600) {
+    return pair(Math.floor(seconds / 60), "min", seconds % 60, "s");
+  }
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 24 * 60) {
+    return pair(Math.floor(minutes / 60), "h", minutes % 60, "min");
+  }
+  const hours = Math.round(minutes / 60);
+  return pair(Math.floor(hours / 24), "d", hours % 24, "h");
+}
+
+/** Local time of day with seconds, `13:25:07`, or an em dash when unknown. */
+export function formatClock(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) {
+    return "—";
+  }
+  const date = new Date(ms);
+  return `${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`;
+}
 
 /** `5 min ago`, `3 d ago`; a date once it is more than a month old. */
 export function formatRelative(ms: number | null | undefined, now: number = Date.now()): string {

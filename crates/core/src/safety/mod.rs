@@ -119,6 +119,15 @@ pub enum Change {
         entity_id: String,
         input: HookInput,
     },
+    /// Have a tool install one of the plugins it offers. `provider` names
+    /// the tool, since nothing that exists yet does; `plugin_id` is the id
+    /// the tool itself lists the plugin under.
+    InstallPlugin {
+        provider: String,
+        plugin_id: String,
+        scope: Scope,
+        project: Option<String>,
+    },
     EditMarkdown {
         entity_id: String,
         new_text: String,

@@ -35,6 +35,10 @@ interface DetailPaneProps {
   usage?: Usage | null;
   /** Things worth knowing about this item, each with a way to follow up: for example that another item is used instead of it. */
   notices?: { text: string; action?: { label: string; onSelect: () => void } }[];
+  /** The pane has the whole width: the list beside it is put away. */
+  wide?: boolean;
+  /** Give the pane the whole width, or bring the list back. Offered where an item needs the room. */
+  onToggleWide?: () => void;
 }
 
 /** Attributes shown elsewhere in the pane, or of no use to a reader. */
@@ -152,6 +156,8 @@ export function DetailPane({
   note,
   usage,
   notices = [],
+  wide = false,
+  onToggleWide,
 }: DetailPaneProps) {
   const entityId = entity?.id ?? null;
   const [loaded, setLoaded] = useState<Loaded | null>(null);
@@ -336,7 +342,7 @@ export function DetailPane({
 
       {isSession && !entity.sensitive && (
         <div className="p-4">
-          <SessionReader key={entity.id} entityId={entity.id} reloadToken={reloadToken} />
+          <SessionReader key={entity.id} entityId={entity.id} reloadToken={reloadToken} wide={wide} onToggleWide={onToggleWide} />
         </div>
       )}
 

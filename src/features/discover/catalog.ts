@@ -6,22 +6,28 @@ import type { CreateTarget } from "../../lib/kinds";
 import { livesAt } from "../create/builders";
 
 /** The local kind a catalog section installs. */
-export const LOCAL_KIND: Record<CatalogKind, Kind> = { skill: "skill", agent: "agent", hook: "hook" };
+export const LOCAL_KIND: Record<CatalogKind, Kind> = { skill: "skill", agent: "agent", hook: "hook", plugin: "plugin" };
 
 export const CATALOG_LABEL: Record<CatalogKind, { many: string; one: string }> = {
   skill: { many: "Skills", one: "skill" },
   agent: { many: "Subagents", one: "subagent" },
   hook: { many: "Hooks", one: "hook" },
+  plugin: { many: "Plugins", one: "plugin" },
 };
 
 export const EXAMPLE_TOPICS: Record<CatalogKind, string[]> = {
   skill: ["react", "typescript", "java", "python", "docker", "postgres", "security"],
   agent: ["reviewer", "architect", "security", "python", "performance", "frontend"],
   hook: ["format", "lint", "test", "build", "git", "notification"],
+  plugin: ["review", "frontend", "github", "testing", "security", "database"],
 };
 
 /** The registry an entry was found in, as shown on its badge. */
 export function sourceName(item: CatalogItem): string {
+  // A plugin comes from a marketplace, which the entry carries as its author.
+  if (item.source === "marketplace") {
+    return item.author || "Marketplace";
+  }
   if (item.id.startsWith("skillssh:")) {
     return "skills.sh";
   }
@@ -84,6 +90,10 @@ export function destinationPath(kind: CatalogKind, scope: Scope, slug: string): 
   }
   if (kind === "agent") {
     return `${base}/agents/${slug || "<name>"}.md`;
+  }
+  if (kind === "plugin") {
+    // Claude Code keeps the plugin itself in its own folder; the place decides where it is switched on.
+    return scope === "user" ? "~/.claude/settings.json" : scope === "project-local" ? "<project>/.claude/settings.local.json" : "<project>/.claude/settings.json";
   }
   return scope === "project-local" ? `${base}/settings.local.json` : `${base}/settings.json`;
 }

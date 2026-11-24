@@ -50,6 +50,7 @@ export type { McpSecretKey } from "./bindings/McpSecretKey";
 export type { McpServerInput } from "./bindings/McpServerInput";
 export type { McpTransport } from "./bindings/McpTransport";
 export type { PendingPlan } from "./bindings/PendingPlan";
+export type { PluginDetail } from "./bindings/PluginDetail";
 export type { ProviderReport } from "./bindings/ProviderReport";
 export type { Receipt } from "./bindings/Receipt";
 export type { RestoreReport } from "./bindings/RestoreReport";
@@ -59,6 +60,7 @@ export type { SecretFieldOp } from "./bindings/SecretFieldOp";
 export type { SessionPage } from "./bindings/SessionPage";
 export type { SessionTurn } from "./bindings/SessionTurn";
 export type { TurnRole } from "./bindings/TurnRole";
+export type { TurnTokens } from "./bindings/TurnTokens";
 export type { SkillDiff } from "./bindings/SkillDiff";
 export type { SkillExtraFile } from "./bindings/SkillExtraFile";
 export type { Status } from "./bindings/Status";
@@ -112,6 +114,16 @@ export function readSession(id: string, offset: number): Promise<SessionPage> {
   return call("read_session", { id, offset }, (data) => data.sampleReadSession(id, offset));
 }
 
+/**
+ * The page of a session's conversation that ends at `before` bytes into its
+ * transcript, or at its end for `null`: the newest part first. The page holds
+ * whole answers. Its `offset` is where it starts, and so the `before` of the
+ * page in front of it; at zero there is none.
+ */
+export function readSessionBefore(id: string, before: number | null): Promise<SessionPage> {
+  return call("read_session_before", { id, before }, (data) => data.sampleReadSessionBefore(id, before));
+}
+
 /** Switch editing on or off. It is off at every start. */
 export function setEditing(enabled: boolean): Promise<boolean> {
   return call("set_editing", { enabled }, (data) => data.sampleSetEditing(enabled));
@@ -161,8 +173,10 @@ export function searchCatalog(
   kind: CatalogKind,
   query: string,
   includeGithub: boolean,
+  /** Search only what is already in memory: nothing is fetched. This is what keeps up with typing. */
+  atHand: boolean = false,
 ): Promise<CatalogSearchResult> {
-  return call("search_catalog", { kind, query, includeGithub }, (data) =>
+  return call("search_catalog", { kind, query, includeGithub, atHand }, (data) =>
     data.sampleSearchCatalog(kind, query, includeGithub),
   );
 }

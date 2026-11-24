@@ -1,5 +1,5 @@
 import { Compass, CopyCheck, Plus } from "lucide-react";
-import { type RefObject, useMemo } from "react";
+import { type RefObject, useMemo, useState } from "react";
 import { useWorkbench } from "../../app/workbench";
 import { Button } from "../../components/ui/Button";
 import { Card, EmptyState } from "../../components/ui/Card";
@@ -76,6 +76,10 @@ export function InventoryView({
       })
     : [];
   const blocked = selected && meta.remove ? removalBlocked(selected) : null;
+  // A conversation needs room: a session's detail gets half the window, and all of it when asked.
+  const [wideAsked, setWideAsked] = useState(false);
+  const roomy = kind === "session";
+  const wide = wideAsked && roomy && selected !== null;
   const target = projectKey === null ? undefined : { scope: "project" as const, project: projectKey };
 
   const createButtons = (
@@ -98,7 +102,7 @@ export function InventoryView({
       <Card
         title={KIND_LABEL[kind]}
         icon={meta.icon}
-        className="min-h-0 flex-[3]"
+        className={`min-h-0 ${roomy ? "flex-1" : "flex-[3]"} ${wide ? "hidden" : ""}`}
         aside={
           <>
             {kind === "skill" && duplicateCount > 0 && (
@@ -145,7 +149,9 @@ export function InventoryView({
       <DetailPane
         entity={selected}
         projectName={selected?.project ? (projectNames.get(selected.project) ?? null) : null}
-        className="min-h-0 flex-[2] lg:max-w-[38rem]"
+        className={roomy ? `min-h-0 flex-1 ${wide ? "" : "lg:max-w-[52rem]"}` : "min-h-0 flex-[2] lg:max-w-[38rem]"}
+        wide={wide}
+        onToggleWide={roomy ? () => setWideAsked((before) => !before) : undefined}
         reloadToken={reloadToken}
         onSaveMarkdown={bench.saveMarkdown}
         actions={selected ? entityActions(selected, bench, { place: "list" }) : []}

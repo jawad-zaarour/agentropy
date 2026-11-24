@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { attrLabel, attrValue, formatBytes, formatCompact, formatCount, formatRelative, formatTime, plural } from "./format";
+import { attrLabel, attrValue, formatBytes, formatClock, formatCompact, formatCount, formatDuration, formatRelative, formatTime, plural } from "./format";
 
 describe("formatBytes", () => {
   it("uses binary units with one decimal", () => {
@@ -26,6 +26,10 @@ describe("counts", () => {
     expect(formatCompact(22185)).toBe("22.2k");
     expect(formatCompact(3000)).toBe("3k");
     expect(formatCompact(1_250_000)).toBe("1.3M");
+    // A unit is never shown with a thousand of itself.
+    expect(formatCompact(999_949)).toBe("999.9k");
+    expect(formatCompact(999_950)).toBe("1M");
+    expect(formatCompact(1_161_856_318)).toBe("1.2B");
   });
 
   it("picks the singular for exactly one", () => {
@@ -102,5 +106,40 @@ describe("attributes", () => {
     ];
     expect(attrValue("usedSkills", used)).toBe("code-review ×1 200, claude.ai Gmail ×3, no-count");
     expect(attrValue("odd", [{ other: 1 }])).toBe('{"other":1}');
+  });
+});
+
+describe("formatDuration", () => {
+  it("uses the two largest units that say something", () => {
+    expect(formatDuration(0)).toBe("0 s");
+    expect(formatDuration(12)).toBe("under 0.1 s");
+    expect(formatDuration(400)).toBe("0.4 s");
+    expect(formatDuration(4_240)).toBe("4.2 s");
+    expect(formatDuration(9_949)).toBe("9.9 s");
+    expect(formatDuration(9_950)).toBe("10 s");
+    expect(formatDuration(38_400)).toBe("38 s");
+    expect(formatDuration(59_600)).toBe("1 min");
+    expect(formatDuration(60_000)).toBe("1 min");
+    expect(formatDuration(723_000)).toBe("12 min 3 s");
+    expect(formatDuration(3_599_600)).toBe("1 h");
+    expect(formatDuration(4_218_918)).toBe("1 h 10 min");
+    expect(formatDuration(7_200_000)).toBe("2 h");
+    expect(formatDuration(2 * 86_400_000 + 4 * 3_600_000)).toBe("2 d 4 h");
+  });
+
+  it("shows a dash for what is unknown", () => {
+    expect(formatDuration(null)).toBe("—");
+    expect(formatDuration(undefined)).toBe("—");
+    expect(formatDuration(Number.NaN)).toBe("—");
+    expect(formatDuration(-1)).toBe("—");
+  });
+});
+
+describe("formatClock", () => {
+  it("gives the local time of day with seconds", () => {
+    const local = new Date(2026, 10, 12, 9, 5, 7).getTime();
+    expect(formatClock(local)).toBe("09:05:07");
+    expect(formatClock(null)).toBe("—");
+    expect(formatClock(Number.NaN)).toBe("—");
   });
 });

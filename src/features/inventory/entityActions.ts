@@ -83,6 +83,9 @@ export function removalBlocked(entity: Entity): string | null {
   if (entity.attrs.syncedFromAccount === true) {
     return "Synced from your account";
   }
+  if (entity.kind === "plugin" && entity.attrs.installScope === "managed") {
+    return "Installed by your organisation";
+  }
   if (entity.kind === "mcp-server" && entity.source.path.endsWith("claude_desktop_config.json")) {
     return "Belongs to the desktop app";
   }

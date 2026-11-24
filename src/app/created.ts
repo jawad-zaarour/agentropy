@@ -47,6 +47,12 @@ export function findCreated(change: Change, before: Entity[], after: Entity[]): 
       // Several hooks can share an event and a matcher: prefer the one that was not there before.
       return same ?? matching.find((entity) => !known.has(entity.id)) ?? matching[matching.length - 1] ?? null;
     }
+    case "install-plugin": {
+      // One plugin can be installed in several places: the new install is the one that was not there before.
+      const known = new Set(before.map((entity) => entity.id));
+      const installs = after.filter((entity) => entity.kind === "plugin" && entity.attrs.pluginId === change.pluginId);
+      return installs.find((entity) => !known.has(entity.id)) ?? installs[0] ?? null;
+    }
     case "create-rule": {
       const target = { scope: change.scope, project: change.project };
       const file =

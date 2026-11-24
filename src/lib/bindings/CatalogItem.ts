@@ -3,4 +3,13 @@ import type { CatalogKind } from "./CatalogKind";
 import type { CatalogSource } from "./CatalogSource";
 import type { HookInput } from "./HookInput";
 
-export type CatalogItem = { id: string, kind: CatalogKind, name: string, slug: string, description: string, author: string, category: string, installs: number | null, tags: Array<string>, source: CatalogSource, sourceUrl: string | null, downloadUrl: string | null, content: string | null, hookPreset: HookInput | null, };
+export type CatalogItem = { id: string, kind: CatalogKind, name: string, slug: string, description: string, author: string, category: string, installs: number | null, tags: Array<string>, source: CatalogSource, sourceUrl: string | null, downloadUrl: string | null, content: string | null, hookPreset: HookInput | null, 
+/**
+ * The tool family the entry is for (`claude`). An entry is installed by
+ * that tool's provider, so another tool's catalog can sit beside this one.
+ */
+provider: string, 
+/**
+ * The version on offer, when the source names one.
+ */
+version: string | null, };

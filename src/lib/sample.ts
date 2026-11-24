@@ -238,7 +238,7 @@ function buildEntities(): Entity[] {
     );
   }
 
-  items.push(entity("plugin", "design", { description: "Design tools: Figma import and diagrams.", sizeBytes: 31_400_000, attrs: { pluginId: "design@official", marketplace: "official", version: "2.4.0", files: 412 } }));
+  items.push(entity("plugin", "design", { description: "Design tools: Figma import and diagrams.", sizeBytes: 31_400_000, attrs: { pluginId: "design@official", marketplace: "official", version: "2.4.0", files: 412, installScope: "user" } }));
   items.push(entity("plugin", "old-linter", { status: "broken", description: null, sizeBytes: 0, attrs: { pluginId: "old-linter@community", marketplace: "community", version: "0.3.1", files: 0 } }));
 
   items.push(entity("setting", "settings.json", { source: { path: `${HOME}\\.claude\\settings.json`, pointer: null }, attrs: { keys: ["model", "enabledPlugins", "hooks", "theme"] } }));
@@ -1030,6 +1030,30 @@ function draftOf(change: Change): { item: Entity; text: string | null; path: str
   const describe = (text: string) => /^description:\s*"?(.*?)"?\s*$/m.exec(text)?.[1] ?? null;
 
   switch (change.change) {
+    case "install-plugin": {
+      const [name, marketplace = ""] = change.pluginId.split("@");
+      const listed = SAMPLE_PLUGINS.find((plugin) => plugin.id === `plugin:claude:${change.pluginId}`);
+      const version = listed?.version ?? "1.0.0";
+      const folder = [HOME, ".claude", "plugins", "cache", marketplace, name, version].join("\\");
+      const projectPath = change.scope === "user" || change.project === null ? null : sampleHome(change.scope, change.project).replace(/\\\.claude$/, "");
+      return {
+        path: folder,
+        text: null,
+        item: make("plugin", name, "user", null, folder, {
+          description: listed?.description ?? null,
+          sizeBytes: 1_240_000,
+          source: { path: folder, pointer: change.pluginId },
+          attrs: {
+            pluginId: change.pluginId,
+            marketplace,
+            version,
+            files: 14,
+            installScope: change.scope === "user" ? "user" : change.scope === "project" ? "project" : "local",
+            ...(projectPath ? { projectPath } : {}),
+          },
+        }),
+      };
+    }
     case "create-skill": {
       const folder = `${sampleHome(change.scope, change.project)}\\skills\\${change.slug}`;
       const path = `${folder}\\SKILL.md`;
@@ -1139,6 +1163,48 @@ export function samplePlanChange(change: Change): PendingPlan {
   const draft = draftOf(change);
   pendingChange = { planId, change, draft };
   pending = null;
+
+  if (change.change === "install-plugin" && draft) {
+    const { installScope, projectPath } = draft.item.attrs;
+    const already = buildEntities().some(
+      (entity) =>
+        !isHidden(entity) &&
+        entity.kind === "plugin" &&
+        entity.attrs.pluginId === change.pluginId &&
+        (entity.attrs.installScope ?? "user") === installScope &&
+        (entity.attrs.projectPath ?? null) === (projectPath ?? null),
+    );
+    if (already) {
+      throw new Error(`The plugin ${draft.item.name} is already installed there.`);
+    }
+    const where = typeof projectPath === "string" ? `for the project in ${projectPath}` : "for every project on this machine";
+    return {
+      planId,
+      plan: {
+        summary: `Install plugin ${draft.item.name}`,
+        steps: [
+          `Ask Claude Code to install ${draft.item.name} from the marketplace ${String(draft.item.attrs.marketplace)}, ${where}.`,
+          "Claude Code downloads the plugin into its own folder (~/.claude/plugins) and switches it on.",
+          "agentropy writes none of these files itself.",
+        ],
+        ops: [
+          {
+            op: "run-tool" as const,
+            program: "claude",
+            args: ["plugin", "install", change.pluginId, "--scope", String(installScope)],
+            cwd: typeof projectPath === "string" ? projectPath : null,
+          },
+        ],
+        warnings: [
+          "Plugins can run code on your computer, with access to your files and shell. Make sure you trust a plugin before installing it. Anthropic does not control what a plugin contains and cannot verify that it works as intended or that it will not change.",
+          "This is the browser preview with sample data. Nothing is installed.",
+        ],
+        toolPreview: null,
+        reversible: true,
+        confirmWord: null,
+      },
+    };
+  }
 
   if (change.change === "promote-skill") {
     const all = buildEntities().filter((entity) => !isHidden(entity));
@@ -1346,6 +1412,16 @@ function applySampleChange(): Receipt {
   if (!draft) {
     return { trashId: null, keptBytes: 0, keptFiles: 0, toolOutput: "" };
   }
+  if (change.change === "install-plugin") {
+    // One more install of the plugin: nothing is replaced, so nothing is kept.
+    created = [...created, draft.item];
+    return {
+      trashId: null,
+      keptBytes: 0,
+      keptFiles: 0,
+      toolOutput: `Successfully installed plugin: ${change.pluginId} (scope: ${String(draft.item.attrs.installScope)})`,
+    };
+  }
   if (pendingServer) {
     savedServers.set(draft.item.id, pendingServer);
   }
@@ -1517,7 +1593,7 @@ const TEMPLATES = "davila7/claude-code-templates";
 const TEMPLATES_RAW = `https://raw.githubusercontent.com/${TEMPLATES}/main/cli-tool/components`;
 const TEMPLATES_WEB = `https://github.com/${TEMPLATES}/blob/main/cli-tool/components`;
 
-function registryItem(kind: CatalogKind, path: string, description: string, installs: number): CatalogItem {
+function registryItem(kind: Exclude<CatalogKind, "plugin">, path: string, description: string, installs: number): CatalogItem {
   const folder = { skill: "skills", agent: "agents", hook: "hooks" }[kind];
   const slug = (path.split("/").pop() ?? path).replace(/\.(md|json)$/, "");
   const file = kind === "skill" ? `${path}/SKILL.md` : path;
@@ -1536,6 +1612,8 @@ function registryItem(kind: CatalogKind, path: string, description: string, inst
     downloadUrl: `${TEMPLATES_RAW}/${folder}/${file}`,
     content: null,
     hookPreset: null,
+    provider: "claude",
+    version: null,
   };
 }
 
@@ -1555,6 +1633,8 @@ const SAMPLE_CATALOG: CatalogItem[] = [
     downloadUrl: "https://raw.githubusercontent.com/github/awesome-copilot/HEAD/skills/java-springboot/SKILL.md",
     content: null,
     hookPreset: null,
+    provider: "claude",
+    version: null,
   },
   {
     id: "gh:rrezartprebreza/spring-boot-skills:skills/spring-boot/SKILL.md",
@@ -1571,6 +1651,8 @@ const SAMPLE_CATALOG: CatalogItem[] = [
     downloadUrl: "https://raw.githubusercontent.com/rrezartprebreza/spring-boot-skills/HEAD/SKILL.md",
     content: null,
     hookPreset: null,
+    provider: "claude",
+    version: null,
   },
   registryItem("skill", "development/code-review", "Reviews a diff for bugs, risky changes and missing tests, most serious first.", 18420),
   registryItem("skill", "development/react-patterns", "React 19 component, hook and state patterns with accessibility checks.", 9120),
@@ -1592,30 +1674,66 @@ const SAMPLE_CATALOG: CatalogItem[] = [
   registryItem("hook", "notifications/desktop-notification.json", "Shows a desktop notification when Claude needs your attention.", 1190),
 ];
 
+/** A plugin as Claude Code lists it. `design` is the one the sample machine has installed. */
+function samplePlugin(name: string, marketplace: string, version: string, installs: number, description: string): CatalogItem {
+  const repo = marketplace === "official" ? "anthropics/claude-plugins-official" : `example/${name}`;
+  const commit = "0123456789abcdef0123456789abcdef01234567";
+  return {
+    id: `plugin:claude:${name}@${marketplace}`,
+    kind: "plugin",
+    name,
+    slug: name,
+    description,
+    author: marketplace,
+    category: "",
+    installs,
+    tags: [],
+    source: "marketplace",
+    sourceUrl: `https://github.com/${repo}/tree/${commit}`,
+    downloadUrl: `https://raw.githubusercontent.com/${repo}/${commit}/`,
+    content: null,
+    hookPreset: null,
+    provider: "claude",
+    version,
+  };
+}
+
+const SAMPLE_PLUGINS: CatalogItem[] = [
+  samplePlugin("superpowers", "official", "7.0.2", 91240, "Core skills library for Claude Code: TDD, debugging, collaboration patterns, and proven techniques."),
+  samplePlugin("frontend-design", "official", "1.1.1", 54310, "Frontend design skill for UI and UX implementation."),
+  samplePlugin("design", "official", "2.4.0", 38800, "Design tools: Figma import and diagrams."),
+  samplePlugin("code-review", "official", "3.2.0", 30120, "Reviews a pull request with several agents and scores what they find."),
+  samplePlugin("github", "official", "1.4.0", 27650, "Official GitHub MCP server for repository management: issues, pull requests and code search."),
+  samplePlugin("security-guidance", "official", "1.0.3", 12480, "Warns about risky patterns while files are edited, with a hook that checks each change."),
+  samplePlugin("postgres-toolkit", "community", "0.9.0", 4210, "Reads EXPLAIN plans and proposes indexes, with an MCP server for a local database."),
+  samplePlugin("release-helper", "community", "0.4.2", 860, "Drafts release notes and tags a version from merged pull requests."),
+];
+
 export function sampleSearchCatalog(kind: CatalogKind, query: string, includeGithub: boolean): CatalogSearchResult {
   const q = query.trim().toLowerCase();
   if (!q) {
-    return { items: [], onlineError: null };
+    return { items: [], onlineError: null, complete: true };
   }
-  const items = SAMPLE_CATALOG.filter((item) => {
+  // Every word typed has to be somewhere in the entry, as in the app.
+  const words = q.split(/[^a-z0-9+#]+/).filter(Boolean);
+  const items = [...SAMPLE_CATALOG, ...SAMPLE_PLUGINS].filter((item) => {
     if (item.kind !== kind) return false;
     if (!includeGithub && item.source === "github") return false;
-    return (
-      item.name.toLowerCase().includes(q) ||
-      item.slug.toLowerCase().includes(q) ||
-      item.description.toLowerCase().includes(q) ||
-      item.author.toLowerCase().includes(q)
-    );
+    const text = `${item.name} ${item.slug} ${item.description} ${item.author} ${item.category}`.toLowerCase();
+    return words.every((word) => text.includes(word));
   });
-  return { items, onlineError: null };
+  return { items, onlineError: null, complete: true };
 }
 
 /** The most installed registry entries of a kind, as the catalog lists them before a search. */
 export function samplePopularCatalog(kind: CatalogKind): CatalogSearchResult {
+  if (kind === "plugin") {
+    return { items: SAMPLE_PLUGINS, onlineError: null, complete: true };
+  }
   const items = SAMPLE_CATALOG.filter((item) => item.kind === kind && item.tags.includes("aitmpl")).sort(
     (a, b) => (b.installs ?? 0) - (a.installs ?? 0),
   );
-  return { items, onlineError: null };
+  return { items, onlineError: null, complete: true };
 }
 
 const SAMPLE_HOOK_COMMANDS: Record<string, { event: string; matcher: string; action: string; timeout: number | null }> = {
@@ -1630,6 +1748,45 @@ const SAMPLE_HOOK_COMMANDS: Record<string, { event: string; matcher: string; act
 const SAMPLE_HOOK_SCRIPT = /(?:^|\s)(\.claude\/hooks\/[\w.-]+)/;
 
 export function sampleFetchCatalogDetail(item: CatalogItem): CatalogDetail {
+  if (item.kind === "plugin") {
+    const runsHook = item.slug === "security-guidance";
+    const startsServer = item.slug === "github" || item.slug === "postgres-toolkit";
+    return {
+      content: [
+        `# ${item.name}`,
+        "",
+        item.description,
+        "",
+        "## What it adds",
+        "",
+        "- Skills that Claude loads when a task calls for them.",
+        runsHook ? "- A hook that checks each edit." : "- A subagent for the longer jobs.",
+        ...(startsServer ? ["- An MCP server."] : []),
+        "",
+        "_Sample text shown in the browser preview. The real README comes from the plugin's repository._",
+        "",
+      ].join("\n"),
+      description: item.description,
+      sourceUrl: item.sourceUrl,
+      hookPreset: null,
+      companionFiles: [],
+      hookFiles: [],
+      hookNotes: [],
+      plugin: {
+        pluginId: item.id.replace(/^plugin:claude:/, ""),
+        marketplace: item.author,
+        version: item.version,
+        commit: "0123456789abcdef0123456789abcdef01234567",
+        author: item.author === "official" ? "Anthropic" : "Example Author",
+        homepage: null,
+        license: "MIT",
+        hooks: runsHook ? ["PreToolUse [Edit|Write]: python3 ${CLAUDE_PLUGIN_ROOT}/hooks/security_reminder.py"] : [],
+        mcpServers: startsServer ? [`${item.slug}: npx -y ${item.slug}-mcp`] : [],
+        inspected: true,
+        notes: [],
+      },
+    };
+  }
   if (item.kind === "hook") {
     const preset = SAMPLE_HOOK_COMMANDS[item.slug] ?? SAMPLE_HOOK_COMMANDS["build-on-change"];
     const script = SAMPLE_HOOK_SCRIPT.exec(preset.action)?.[1];
@@ -1647,6 +1804,7 @@ export function sampleFetchCatalogDetail(item: CatalogItem): CatalogDetail {
       // A hook whose command runs a script brings the script along.
       hookFiles: script ? [{ relativePath: script, downloadUrl: `${folder}${script.split("/").pop()}`, sizeBytes: 412, executable: true }] : [],
       hookNotes: [],
+      plugin: null,
     };
   }
   const base = (item.downloadUrl ?? "").replace(/\/SKILL\.md$/, "");
@@ -1692,6 +1850,7 @@ export function sampleFetchCatalogDetail(item: CatalogItem): CatalogDetail {
     companionFiles,
     hookFiles: [],
     hookNotes: [],
+    plugin: null,
   };
 }
 
@@ -1729,96 +1888,260 @@ function turn(role: SessionTurn["role"], text: string, at: number, extra: Partia
     resultOmitted: 0,
     failed: false,
     timestamp: new Date(at).toISOString(),
+    ended: null,
+    durationMs: null,
+    tokens: null,
     ...extra,
   };
 }
 
+/** A sample tool call: how long Claude wrote the call, how long the tool ran, and what came back. */
+interface SampleTool {
+  label: string;
+  text: string;
+  result: string;
+  writeMs: number;
+  runMs: number;
+  failed?: boolean;
+  resultOmitted?: number;
+}
+
 /**
- * A short, made-up conversation for a sample session, in two pages so that
- * "Load more" can be tried in the preview.
+ * A made-up conversation for a sample session: short and long answers, tools
+ * that run side by side, one that fails, a notice from a background task, a
+ * compaction and an answer that was interrupted. Every entry has its time, so
+ * the timeline can be tried in the preview.
  */
-export function sampleReadSession(id: string, offset: number): SessionPage {
+function sampleConversation(session: Entity): SessionTurn[] {
+  const cwd = String(session.attrs.cwd ?? "C:\\work\\app");
+  const started = Date.parse(String(session.attrs.started ?? "")) || NOW - DAY;
+  const topic = session.name.replace(/ #\d+$/, "");
+  const second = 1000;
+  const minute = 60 * second;
+
+  const out: SessionTurn[] = [];
+  let clock = started;
+  let openedAt = started;
+  const used = (output: number) => ({ input: 4, output, cacheRead: 42_000 + out.length * 850, cacheWrite: 1_150 });
+  const you = (text: string, afterMs: number) => {
+    clock += afterMs;
+    openedAt = clock;
+    out.push(turn("user", text, clock));
+  };
+  const think = (ms: number) => {
+    clock += ms;
+    out.push(turn("note", "", clock, { label: "Thinking", durationMs: Math.round(ms * 0.7) }));
+  };
+  const say = (text: string, ms: number, output: number) => {
+    clock += ms;
+    out.push(turn("assistant", text, clock, { tokens: used(output) }));
+  };
+  const note = (label: string, text: string, ms = 0) => {
+    clock += ms;
+    out.push(turn("note", text, clock, { label }));
+  };
+  /** Tools called in one response: they are written one after the other, and run side by side. */
+  const run = (...tools: SampleTool[]) => {
+    const entries = tools.map((tool) => {
+      clock += tool.writeMs;
+      return { tool, called: clock };
+    });
+    let last = clock;
+    entries.forEach(({ tool, called }, index) => {
+      const ended = Math.max(called, clock) + tool.runMs;
+      last = Math.max(last, ended);
+      out.push(
+        turn("tool", tool.text, called, {
+          label: tool.label,
+          result: tool.result,
+          resultOmitted: tool.resultOmitted ?? 0,
+          failed: tool.failed ?? false,
+          ended: new Date(ended).toISOString(),
+          tokens: index === entries.length - 1 ? used(120 + tool.writeMs / 20) : null,
+        }),
+      );
+    });
+    clock = last;
+  };
+  const done = () => {
+    clock += 40;
+    out.push(turn("done", "", clock, { durationMs: clock - openedAt }));
+  };
+
+  you(`${topic}. Start by finding where it goes wrong.`, 0);
+  think(4 * second);
+  say("I will look at the code that handles this first, then run the tests to see what fails.", 5 * second, 46);
+  run({
+    label: "Grep",
+    text: "handle|process · path: src",
+    result: "src\\service.ts:42:  export async function handle(request: Request) {\nsrc\\service.ts:88:  function process(items: Item[]) {",
+    writeMs: 800,
+    runMs: 400,
+  });
+  run({
+    label: "Read",
+    text: `${cwd}\\src\\service.ts`,
+    result: 'import { db } from "./db";\nimport { log } from "./log";\n\nexport async function handle(request: Request) {\n  const items = await db.query(request.filter);',
+    resultOmitted: 3_214,
+    writeMs: 600,
+    runMs: 200,
+  });
+  run({
+    label: "Bash",
+    text: "npm test -- service · description: Run the service tests",
+    result: "FAIL  src/service.test.ts\n  ✕ keeps the order of items (12 ms)\n\nTests: 1 failed, 14 passed, 15 total",
+    failed: true,
+    writeMs: 1_200,
+    runMs: 17 * second,
+  });
+  think(6 * second);
+  say(
+    "The test that fails is about ordering. `process` sorts the items by id, but the caller expects them in the order they arrived.\n\nTwo ways to fix it:\n\n1. Stop sorting in `process` and sort where a sorted list is needed.\n2. Keep the sort and carry the original position along.\n\nThe first is smaller and matches what the test describes. Shall I go ahead with it?",
+    14 * second,
+    412,
+  );
+  done();
+
+  you("Yes, the first one. Keep the change small.", 3 * minute);
+  run({ label: "Edit", text: `${cwd}\\src\\service.ts`, result: "The file was updated: 1 line removed.", writeMs: 9 * second, runMs: 120 });
+  run({
+    label: "WebFetch",
+    text: "https://••••••@registry.example.invalid/api/items?token=••••••",
+    result: '{"items": 3, "order": "as received"}',
+    writeMs: second,
+    runMs: 2_400,
+  });
+  run(
+    {
+      label: "Bash",
+      text: "npm test -- service · description: Run the service tests",
+      result: "PASS  src/service.test.ts\n\nTests: 15 passed, 15 total",
+      writeMs: 900,
+      runMs: 21 * second,
+    },
+    { label: "Grep", text: "sort\\( · path: src", result: "No matches found", writeMs: 700, runMs: 300 },
+  );
+  note("Note added by Claude Code", "Keep answers short. The user prefers plain words.");
+  say("Done. `process` no longer sorts, and all 15 tests pass. Nothing else was changed.", 4 * second, 58);
+  done();
+
+  you("/compact", 5 * minute);
+  note("Compaction", "The conversation up to here was summarised to make room.", 5 * second);
+  note("Summary of the earlier conversation", `Earlier: ${topic.toLowerCase()}. The cause was a sort in process(); it was removed and the tests pass.`, second);
+
+  you("Now check every caller of process() and make sure none of them relied on the sort.", 2 * minute);
+  think(7 * second);
+  say("I will go through the callers one by one.", 3 * second, 31);
+  const callers = ["orders", "invoices", "reports", "exports", "search", "feed", "digest", "audit", "billing", "sync", "queue", "archive"];
+  callers.forEach((caller, index) => {
+    run(
+      {
+        label: "Read",
+        text: `${cwd}\\src\\${caller}.ts`,
+        result: `import { process } from "./service";\n\nexport function ${caller}(items: Item[]) {\n  return process(items).map(render);`,
+        resultOmitted: 900 + index * 140,
+        writeMs: 700,
+        runMs: 150 + index * 20,
+      },
+      { label: "Grep", text: `${caller}\\( · path: src`, result: `src\\${caller}.ts:3\nsrc\\app.ts:${40 + index}`, writeMs: 500, runMs: 250 },
+    );
+    if (index === 6) {
+      think(9 * second);
+    }
+  });
+  run({
+    label: "Bash",
+    text: "npm run typecheck · description: Check the types",
+    result: "src/reports.ts(18,7): error TS2345: Argument of type 'Item[]' is not assignable to parameter of type 'Sorted<Item>'.",
+    failed: true,
+    writeMs: 900,
+    runMs: 38 * second,
+  });
+  run({ label: "Edit", text: `${cwd}\\src\\reports.ts`, result: "The file was updated: 1 line added.", writeMs: 6 * second, runMs: 110 });
+  run({ label: "Bash", text: "npm run typecheck · description: Check the types", result: "No errors.", writeMs: 800, runMs: 36 * second });
+  think(5 * second);
+  say(
+    "Twelve callers use `process`. Eleven do not care about the order. `reports` did: it handed the list to a function that wants it sorted, so it now sorts there itself. The types check again.",
+    11 * second,
+    164,
+  );
+  done();
+
+  clock += 2 * minute;
+  openedAt = clock;
+  out.push(turn("notice", 'Agent "review" finished', clock, { label: "Background task" }));
+  think(3 * second);
+  say("The background review found nothing new. It agrees that `reports` was the only caller that relied on the sort.", 4 * second, 52);
+  done();
+
+  you("Thanks. Write a line for the changelog.", 90 * second);
+  say("Fixed: items keep the order they arrived in.", 2_300, 19);
+  done();
+
+  you("Also update the README section about ordering.", 4 * minute);
+  think(4 * second);
+  run({
+    label: "Read",
+    text: `${cwd}\\README.md`,
+    result: "# App\n\n## Ordering\n\nItems are always returned sorted by id.",
+    resultOmitted: 2_050,
+    writeMs: 600,
+    runMs: 180,
+  });
+  note("Interrupted", "[Request interrupted by user]", 8 * second);
+
+  return out;
+}
+
+/** The entries of a sample session, and how many bytes of its made-up transcript one entry stands for. */
+function sampleEntries(id: string): { entries: SessionTurn[]; unit: number; totalBytes: number } {
   const session = buildEntities().find((item) => item.id === id && item.kind === "session");
   if (!session) {
     throw new Error("This session is no longer in the inventory. Rescan and try again.");
   }
-  const cwd = String(session.attrs.cwd ?? "C:\\work\\app");
-  const started = Date.parse(String(session.attrs.started ?? "")) || NOW - DAY;
-  const minute = 60_000;
-  const topic = session.name.replace(/ #\d+$/, "");
-  const totalBytes = session.sizeBytes;
-  const secondPage = Math.round(totalBytes / 2);
+  const entries = sampleConversation(session);
+  const totalBytes = Math.max(session.sizeBytes, entries.length);
+  return { entries, unit: Math.floor(totalBytes / entries.length), totalBytes };
+}
 
-  if (offset < secondPage) {
-    return {
-      turns: [
-        turn("user", `${topic}. Start by finding where it goes wrong.`, started),
-        turn("note", "", started + 4_000, { label: "Thinking" }),
-        turn("assistant", "I will look at the code that handles this first, then run the tests to see what fails.", started + 9_000),
-        turn("tool", "handle|process · path: src", started + 11_000, {
-          label: "Grep",
-          result: "src\\service.ts:42:  export async function handle(request: Request) {\nsrc\\service.ts:88:  function process(items: Item[]) {",
-        }),
-        turn("tool", `${cwd}\\src\\service.ts`, started + 14_000, {
-          label: "Read",
-          result: 'import { db } from "./db";\nimport { log } from "./log";\n\nexport async function handle(request: Request) {\n  const items = await db.query(request.filter);',
-          resultOmitted: 3_214,
-        }),
-        turn("tool", "npm test -- service · description: Run the service tests", started + 31_000, {
-          label: "Bash",
-          result: "FAIL  src/service.test.ts\n  ✕ keeps the order of items (12 ms)\n\nTests: 1 failed, 14 passed, 15 total",
-          failed: true,
-        }),
-        turn(
-          "assistant",
-          "The test that fails is about ordering. `process` sorts the items by id, but the caller expects them in the order they arrived.\n\nTwo ways to fix it:\n\n1. Stop sorting in `process` and sort where a sorted list is needed.\n2. Keep the sort and carry the original position along.\n\nThe first is smaller and matches what the test describes. Shall I go ahead with it?",
-          started + 2 * minute,
-        ),
-        turn("user", "Yes, the first one. Keep the change small.", started + 5 * minute),
-      ],
-      offset: 0,
-      nextOffset: secondPage,
-      totalBytes,
-      masked: false,
-      skippedLines: 0,
-    };
-  }
-
+function samplePage(entries: SessionTurn[], from: number, to: number, unit: number, totalBytes: number): SessionPage {
+  const turns = entries.slice(from, to);
   return {
-    turns: [
-      turn("tool", `${cwd}\\src\\service.ts`, started + 6 * minute, {
-        label: "Edit",
-        result: "The file was updated: 1 line removed.",
-      }),
-      turn("tool", "https://••••••@registry.example.invalid/api/items?token=••••••", started + 7 * minute, {
-        label: "WebFetch",
-        result: '{"items": 3, "order": "as received"}',
-      }),
-      turn("tool", "npm test -- service · description: Run the service tests", started + 8 * minute, {
-        label: "Bash",
-        result: "PASS  src/service.test.ts\n\nTests: 15 passed, 15 total",
-      }),
-      turn("note", "Keep answers short. The user prefers plain words.", started + 8 * minute + 2_000, { label: "Note added by Claude Code" }),
-      turn(
-        "assistant",
-        "Done. `process` no longer sorts, and all 15 tests pass. Nothing else was changed.",
-        started + 9 * minute,
-      ),
-      turn("user", "/compact", started + 14 * minute),
-      turn("note", "The conversation up to here was summarised to make room.", started + 14 * minute + 5_000, { label: "Compaction" }),
-      turn(
-        "note",
-        `Earlier: ${topic.toLowerCase()}. The cause was a sort in process(); it was removed and the tests pass.`,
-        started + 14 * minute + 6_000,
-        { label: "Summary of the earlier conversation" },
-      ),
-      turn("user", "Thanks. Write a line for the changelog.", started + 16 * minute),
-      turn("assistant", "Fixed: items keep the order they arrived in.", started + 16 * minute + 20_000),
-    ],
-    offset: secondPage,
-    nextOffset: null,
+    turns,
+    offset: from * unit,
+    nextOffset: to < entries.length ? to * unit : null,
     totalBytes,
-    masked: true,
+    masked: turns.some((entry) => entry.text.includes(MASK)),
     skippedLines: 0,
   };
+}
+
+/** How many entries a sample page holds when the conversation is read from its start. */
+const SAMPLE_PAGE = 14;
+
+/** One page of a sample conversation, read forward from `offset`. */
+export function sampleReadSession(id: string, offset: number): SessionPage {
+  const { entries, unit, totalBytes } = sampleEntries(id);
+  const from = Math.min(entries.length, Math.ceil(Math.max(0, offset) / unit));
+  return samplePage(entries, from, Math.min(entries.length, from + SAMPLE_PAGE), unit, totalBytes);
+}
+
+/**
+ * The page of a sample conversation that ends at `before`, or at its end. As
+ * in the app it holds whole answers: it starts where a prompt does, and only
+ * a long answer is cut.
+ */
+export function sampleReadSessionBefore(id: string, before: number | null): SessionPage {
+  const { entries, unit, totalBytes } = sampleEntries(id);
+  const to = before === null ? entries.length : Math.min(entries.length, Math.max(0, Math.floor(before / unit)));
+  let from = to;
+  while (from > 0) {
+    from -= 1;
+    const taken = to - from;
+    const opens = entries[from].role === "user" || entries[from].role === "notice";
+    if ((opens && taken >= 8) || taken >= 30) {
+      break;
+    }
+  }
+  return samplePage(entries, from, to, unit, totalBytes);
 }

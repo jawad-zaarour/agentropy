@@ -1,5 +1,6 @@
 import { CornerDownLeft, type LucideIcon, Search } from "lucide-react";
 import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
+import { hasEveryWord } from "../../lib/words";
 import { Kbd } from "./Card";
 import { Dialog } from "./Dialog";
 
@@ -30,12 +31,7 @@ interface CommandPaletteProps {
 
 /** Every word typed must appear somewhere in the action, in any order. */
 export function matchesQuery(action: PaletteAction, query: string): boolean {
-  const haystack = `${action.group} ${action.label} ${action.detail ?? ""}`.toLowerCase();
-  return query
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean)
-    .every((word) => haystack.includes(word));
+  return hasEveryWord(`${action.group} ${action.label} ${action.detail ?? ""}`, query);
 }
 
 /**

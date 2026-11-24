@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use agentropy_core::catalog::{
-    fetch_catalog_detail as core_fetch_catalog_detail,
+    Reach, fetch_catalog_detail as core_fetch_catalog_detail,
     fetch_companion_preview as core_fetch_companion_preview,
-    fetch_skill_companions as core_fetch_skill_companions, popular_catalog as core_popular_catalog,
-    search_catalog as core_search_catalog,
+    fetch_skill_companions as core_fetch_skill_companions, plugin_detail as core_plugin_detail,
+    popular_catalog as core_popular_catalog, search_catalog_within as core_search_catalog,
+    search_plugins as core_search_plugins,
 };
 use agentropy_core::providers::claude::{
     PROVIDER as CLAUDE_PROVIDER, analyze_duplicate_skills, diff_skills as core_diff_skills,
@@ -144,6 +145,30 @@ async fn read_session(
     .await
 }
 
+/// The page of a session's conversation that ends at `before` bytes into its
+/// transcript, or at its end when no number is given: the newest part first.
+/// It holds whole answers, each from its prompt to its end.
+#[tauri::command]
+async fn read_session_before(
+    state: State<'_>,
+    id: String,
+    before: Option<u64>,
+) -> Result<agentropy_core::SessionPage, String> {
+    let shared = state.inner().clone();
+    background(move || {
+        let entity = locked(&shared.last_scan)
+            .as_ref()
+            .and_then(|inventory| inventory.entities.iter().find(|e| e.id == id).cloned())
+            .ok_or("This session is no longer in the inventory. Rescan and try again.")?;
+        if entity.provider != CLAUDE_PROVIDER {
+            return Err("Conversations of this tool cannot be read yet.".to_string());
+        }
+        agentropy_core::providers::claude::read_session_before(&shared.host, &entity, before)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
 /// Switch editing on or off. The app starts with it off on every launch.
 #[tauri::command]
 fn set_editing(state: State<'_>, enabled: bool) -> bool {
@@ -190,7 +215,11 @@ fn queue_plan(shared: &Shared, provider_id: &str, change: &Change) -> Result<Pen
     })
 }
 
-fn provider_for_change<'a>(change: &Change, entities: &'a [Entity]) -> Result<&'a str, String> {
+fn provider_for_change<'a>(change: &'a Change, entities: &'a [Entity]) -> Result<&'a str, String> {
+    // A plugin does not exist here yet: the change itself names the tool that installs it.
+    if let Change::InstallPlugin { provider, .. } = change {
+        return Ok(provider.as_str());
+    }
     let target_id = match change {
         Change::EditMarkdown { entity_id, .. }
         | Change::UpdateHook { entity_id, .. }
@@ -205,7 +234,8 @@ fn provider_for_change<'a>(change: &Change, entities: &'a [Entity]) -> Result<&'
         Change::CreateSkill { .. }
         | Change::CreateAgent { .. }
         | Change::CreateRule { .. }
-        | Change::CreateHook { .. } => None,
+        | Change::CreateHook { .. }
+        | Change::InstallPlugin { .. } => None,
     };
     if let Some(id) = target_id {
         let entity = entities
@@ -354,47 +384,71 @@ async fn get_hook_edit_draft(state: State<'_>, id: String) -> Result<HookInput, 
     .await
 }
 
-/// Search open web registries (`skills.sh`, `aitmpl.com`) and optionally live
-/// GitHub repositories (`include_github`) for skills, subagents, and hooks.
+/// Search the catalog for skills, subagents, hooks and plugins.
+///
+/// Skills, subagents and hooks come from open web registries (`skills.sh`,
+/// `aitmpl.com`) and, on request, live GitHub repositories. Plugins come from
+/// the tool itself. With `at_hand`, nothing is fetched: only what is already
+/// in memory is searched, which is what keeps up with typing.
 #[tauri::command]
 async fn search_catalog(
     state: State<'_>,
     kind: CatalogKind,
     query: String,
     include_github: bool,
+    at_hand: Option<bool>,
 ) -> Result<CatalogSearchResult, String> {
     let shared = state.inner().clone();
+    let reach = if at_hand.unwrap_or(false) {
+        Reach::AtHand
+    } else {
+        Reach::Everything
+    };
     background(move || {
-        Ok(core_search_catalog(
-            &shared.host,
-            kind,
-            &query,
-            include_github,
-        ))
+        Ok(if kind == CatalogKind::Plugin {
+            core_search_plugins(&shared.registry, &shared.host, &query, reach)
+        } else {
+            core_search_catalog(&shared.host, kind, &query, include_github, reach)
+        })
     })
     .await
 }
 
-/// The most-installed skills, subagents or hooks in the open registry index:
-/// what the catalog screen lists before anything has been typed.
+/// What the catalog lists before anything has been typed: the most-installed
+/// skills, subagents or hooks of the open registry index, or the first
+/// plugins of the tool's own list.
 #[tauri::command]
 async fn popular_catalog(
     state: State<'_>,
     kind: CatalogKind,
 ) -> Result<CatalogSearchResult, String> {
     let shared = state.inner().clone();
-    background(move || Ok(core_popular_catalog(&shared.host, kind))).await
+    background(move || {
+        Ok(if kind == CatalogKind::Plugin {
+            core_search_plugins(&shared.registry, &shared.host, "", Reach::Everything)
+        } else {
+            core_popular_catalog(&shared.host, kind)
+        })
+    })
+    .await
 }
 
-/// Fetch raw Markdown or parsed Hook details for a selected catalog item so the
-/// user can inspect it before installing.
+/// Fetch raw Markdown, a parsed hook, or what is known about a plugin, for a
+/// selected catalog item, so the user can inspect it before installing.
 #[tauri::command]
 async fn fetch_catalog_detail(
     state: State<'_>,
     item: CatalogItem,
 ) -> Result<CatalogDetail, String> {
     let shared = state.inner().clone();
-    background(move || core_fetch_catalog_detail(&shared.host, &item)).await
+    background(move || {
+        if item.kind == CatalogKind::Plugin {
+            core_plugin_detail(&shared.registry, &shared.host, &item)
+        } else {
+            core_fetch_catalog_detail(&shared.host, &item)
+        }
+    })
+    .await
 }
 
 /// Download a single companion file inside a skill folder (`references/*.md`, etc.) for preview.
@@ -665,6 +719,7 @@ pub fn run() {
             disk_fingerprint,
             read_entity,
             read_session,
+            read_session_before,
             set_editing,
             plan_delete,
             plan_change,

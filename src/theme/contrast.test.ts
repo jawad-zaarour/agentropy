@@ -70,6 +70,18 @@ describe.each(THEME_NAMES)("%s theme", (name) => {
     expect(contrastRatio(theme.onPrimary, theme.primary)).toBeGreaterThanOrEqual(AAA_TEXT);
   });
 
+  it("chart colours stand out from the surfaces a chart is drawn on", () => {
+    // The three were checked together for colour-blind readers with the data-viz palette validator.
+    // Here: each is a mark that can be seen. Names and numbers are always written beside the bars.
+    const series = [theme.series1, theme.series2, theme.series3];
+    expect(new Set(series.map((colour) => colour.toUpperCase())).size).toBe(3);
+    for (const colour of series) {
+      for (const background of [theme.surface, theme.raised]) {
+        expect(contrastRatio(colour, background), `${colour} on ${background}`).toBeGreaterThanOrEqual(2.4);
+      }
+    }
+  });
+
   it("the focus ring is visible on every background", () => {
     for (const [, background] of backgrounds) {
       expect(contrastRatio(theme.accent, background)).toBeGreaterThanOrEqual(AA_NON_TEXT);

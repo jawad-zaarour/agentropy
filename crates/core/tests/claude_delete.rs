@@ -511,7 +511,7 @@ fn nothing_to_do_and_unsupported_requests_say_so() {
     }
 
     // Kinds with no delete yet say so.
-    for kind in [Kind::Command, Kind::Plugin, Kind::Setting] {
+    for kind in [Kind::Command, Kind::Setting] {
         let item = inventory.entities.iter().find(|e| e.kind == kind).unwrap();
         assert!(
             matches!(

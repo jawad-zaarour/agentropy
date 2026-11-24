@@ -10,6 +10,7 @@ import { Segmented, type SegmentOption } from "../../components/ui/Segmented";
 import type { Entity, Kind, Scope } from "../../lib/api";
 import { formatBytes, formatCount, formatRelative, formatTime, KIND_LABEL, plural, SCOPE_LABEL } from "../../lib/format";
 import { USAGE_KINDS, type Usage } from "../../lib/usage";
+import { hasEveryWord } from "../../lib/words";
 import { type Group, type Grouper, groupLines, type Line } from "./grouping";
 import {
   compareEntities,
@@ -91,11 +92,9 @@ const NO_IDS: ReadonlySet<string> = new Set();
 const TOOL_SELECT =
   "h-7 max-w-52 shrink-0 cursor-pointer rounded-md border bg-surface px-1.5 text-xs text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent";
 
+/** Every word typed has to be somewhere in the row, in any order: `app review` finds the skill code-review of the project app. */
 function matches(entity: Entity, needle: string, projectName: string): boolean {
-  return [entity.name, entity.description ?? "", entity.source.path, projectName, SCOPE_LABEL[entity.scope], entity.status]
-    .join("\n")
-    .toLowerCase()
-    .includes(needle);
+  return hasEveryWord([entity.name, entity.description ?? "", entity.source.path, projectName, SCOPE_LABEL[entity.scope], entity.status].join("\n"), needle);
 }
 
 /** The quieter second line of a row: what tells this item apart from its neighbours. */
@@ -110,6 +109,23 @@ function secondLine(entity: Entity): string {
     if (parts.length > 0) {
       return parts.join(" · ");
     }
+  }
+  if (entity.kind === "plugin") {
+    // One plugin can be installed in several places: the place tells its rows apart.
+    const { installScope, projectPath, version, marketplace } = entity.attrs;
+    const folder = typeof projectPath === "string" ? (projectPath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "") : "";
+    const place =
+      installScope === "project"
+        ? `For the project ${folder}`
+        : installScope === "local"
+          ? `For you alone, in the project ${folder}`
+          : installScope === "synced"
+            ? "From your account"
+            : installScope === "managed"
+              ? "From your organisation"
+              : "For every project";
+    const parts = [place, typeof version === "string" && version ? `version ${version}` : null, typeof marketplace === "string" && marketplace ? marketplace : null];
+    return parts.filter((part): part is string => part !== null).join(" · ");
   }
   return entity.description?.trim() || entity.source.path;
 }

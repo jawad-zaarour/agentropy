@@ -2,6 +2,7 @@
 import type { CatalogCompanionFile } from "./CatalogCompanionFile";
 import type { CatalogHookFile } from "./CatalogHookFile";
 import type { HookInput } from "./HookInput";
+import type { PluginDetail } from "./PluginDetail";
 
 export type CatalogDetail = { content: string | null, description: string | null, sourceUrl: string | null, hookPreset: HookInput | null, companionFiles: Array<CatalogCompanionFile>, 
 /**
@@ -12,4 +13,8 @@ hookFiles: Array<CatalogHookFile>,
  * What the user should know about a hook's files before installing: one
  * that the command names and the catalog does not provide, say.
  */
-hookNotes: Array<string>, };
+hookNotes: Array<string>, 
+/**
+ * For a plugin: what is known about it before it is installed.
+ */
+plugin: PluginDetail | null, };

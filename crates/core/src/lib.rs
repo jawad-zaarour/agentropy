@@ -24,6 +24,7 @@ pub mod paths;
 pub mod provider;
 pub mod providers;
 pub mod safety;
+pub mod search;
 
 pub use host::{CommandOutput, Host, HostError, Os, ProcessState, ReadError};
 pub use inventory::{Inventory, KindCount, ProviderReport, scan_all};

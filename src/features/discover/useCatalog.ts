@@ -15,7 +15,10 @@ import {
   searchCatalog,
 } from "../../lib/api";
 
-const SEARCH_DELAY_MS = 350;
+/** How long typing has to pause before what is in memory is searched: short, so results follow the typing. */
+const QUICK_DELAY_MS = 90;
+/** How long typing has to pause before sources on the network are asked. */
+const FULL_DELAY_MS = 350;
 const MIN_QUERY = 2;
 /** Previews kept in memory. Oldest out first, so browsing never grows without bound. */
 const MAX_CACHED = 24;
@@ -32,7 +35,7 @@ function remember<V>(cache: Map<string, V>, key: string, value: V) {
 
 export interface CatalogResults {
   items: CatalogItem[];
-  /** True while a request is out. */
+  /** True while a request is out. Results that are already there stay listed. */
   loading: boolean;
   /** What went wrong online. Results from the sources that did answer are still listed. */
   error: string | null;
@@ -44,7 +47,12 @@ export interface CatalogResults {
 
 /**
  * Results for a query: the most installed entries while the query is empty,
- * search results once two characters are typed. Typing is debounced.
+ * search results once two characters are typed.
+ *
+ * A search answers in two steps. First from what is already in memory (the
+ * registry's index, the tool's list of plugins): that takes a moment and
+ * follows the typing. Then, when typing pauses and a source on the network
+ * has more to say (skills.sh, GitHub), from everything.
  */
 export function useCatalogResults(kind: CatalogKind, query: string, includeGithub: boolean): CatalogResults {
   const trimmed = query.trim();
@@ -59,22 +67,66 @@ export function useCatalogResults(kind: CatalogKind, query: string, includeGithu
 
   useEffect(() => {
     const current = ++sequence.current;
+    const isCurrent = () => current === sequence.current;
     setState((before) => ({ ...before, loading: true, error: null }));
-    const request = () =>
-      (mode === "search" ? searchCatalog(kind, trimmed, includeGithub) : popularCatalog(kind))
+    const failed = (error: unknown) => {
+      if (isCurrent()) {
+        setState({ items: [], loading: false, error: errorText(error) });
+      }
+    };
+    const timers: number[] = [];
+
+    if (mode === "popular") {
+      // One cached request: no need to wait for typing to settle.
+      timers.push(
+        window.setTimeout(() => {
+          popularCatalog(kind)
+            .then((result) => {
+              if (isCurrent()) {
+                setState({ items: result.items, loading: false, error: result.onlineError });
+              }
+            })
+            .catch(failed);
+        }, 0),
+      );
+      return () => timers.forEach((timer) => window.clearTimeout(timer));
+    }
+
+    const everything = () => {
+      searchCatalog(kind, trimmed, includeGithub)
         .then((result) => {
-          if (current === sequence.current) {
+          if (isCurrent()) {
             setState({ items: result.items, loading: false, error: result.onlineError });
           }
         })
-        .catch((error: unknown) => {
-          if (current === sequence.current) {
-            setState({ items: [], loading: false, error: errorText(error) });
-          }
-        });
-    // The popular list is one cached request: no need to wait for typing to settle.
-    const timer = window.setTimeout(() => void request(), mode === "search" ? SEARCH_DELAY_MS : 0);
-    return () => window.clearTimeout(timer);
+        .catch(failed);
+    };
+    const started = Date.now();
+    timers.push(
+      window.setTimeout(() => {
+        searchCatalog(kind, trimmed, includeGithub, true)
+          .then((quick) => {
+            if (!isCurrent()) {
+              return;
+            }
+            if (quick.complete) {
+              setState({ items: quick.items, loading: false, error: quick.onlineError });
+              return;
+            }
+            // Something is listed at once; what was listed before stays until there is.
+            if (quick.items.length > 0) {
+              setState({ items: quick.items, loading: true, error: null });
+            }
+            timers.push(window.setTimeout(everything, Math.max(0, FULL_DELAY_MS - (Date.now() - started))));
+          })
+          .catch(() => {
+            if (isCurrent()) {
+              timers.push(window.setTimeout(everything, Math.max(0, FULL_DELAY_MS - (Date.now() - started))));
+            }
+          });
+      }, QUICK_DELAY_MS),
+    );
+    return () => timers.forEach((timer) => window.clearTimeout(timer));
   }, [kind, trimmed, includeGithub, mode, attempt]);
 
   const retry = useCallback(() => setAttempt((value) => value + 1), []);

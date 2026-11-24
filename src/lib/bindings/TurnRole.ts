@@ -3,4 +3,4 @@
 /**
  * Who or what one entry of a conversation comes from.
  */
-export type TurnRole = "user" | "assistant" | "tool" | "note";
+export type TurnRole = "user" | "notice" | "assistant" | "tool" | "note" | "done";

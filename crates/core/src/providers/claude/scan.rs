@@ -1035,6 +1035,8 @@ impl<'a> Scanner<'a> {
         let details = json!({
             "version": version,
             "installScope": install.get("scope"),
+            // For a plugin installed for one project: the project's folder.
+            "projectPath": install.get("projectPath"),
             "installedAt": install.get("installedAt"),
             "lastUpdated": install.get("lastUpdated"),
         });
@@ -1090,6 +1092,29 @@ impl<'a> Scanner<'a> {
             ..Origin::user()
         };
         let mut entity = self.new_entity(Kind::Plugin, origin, name, root, Some(id.to_string()));
+        // One plugin can be installed in several places: for every project,
+        // and again for one project. Each install is an item of its own, so
+        // each can be told apart and removed. They share the plugin's folder,
+        // so the place goes into the id.
+        let place = |key: &str| details.get(key).and_then(Value::as_str).unwrap_or("");
+        let (install_scope, project_path) = (place("installScope"), place("projectPath"));
+        if matches!(install_scope, "project" | "local") {
+            entity.id = entity_id(
+                Kind::Plugin,
+                &entity.source.path,
+                Some(&format!(
+                    "{id}|{install_scope}|{}",
+                    project_key(project_path, self.host.os)
+                )),
+                self.host.os,
+            );
+        }
+        // What the plugin provides is listed once, under the first of its installs.
+        let listed_before = self
+            .out
+            .entities
+            .iter()
+            .any(|other| other.kind == Kind::Plugin && other.source.path == entity.source.path);
         let stats = dir_stats(root);
         entity.size_bytes = stats.bytes;
         let manifest = self
@@ -1112,6 +1137,9 @@ impl<'a> Scanner<'a> {
         let plugin_entity_id = entity.id.clone();
         self.out.entities.push(entity);
 
+        if listed_before {
+            return;
+        }
         if !exists {
             self.diagnostic(
                 Level::Warn,

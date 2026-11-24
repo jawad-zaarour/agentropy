@@ -18,6 +18,8 @@ function item(id: string, installs: number | null, source: CatalogItem["source"]
     downloadUrl: null,
     content: null,
     hookPreset: null,
+    provider: "claude",
+    version: null,
   };
 }
 

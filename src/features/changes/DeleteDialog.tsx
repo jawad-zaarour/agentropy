@@ -35,6 +35,12 @@ const WORDING: Partial<Record<Kind, Wording>> = {
     working: "Keeping a copy, then asking Claude Code to remove it…",
     confirm: "Remove server",
   },
+  plugin: {
+    title: "Uninstall plugin",
+    planning: "Working out how Claude Code uninstalls this plugin. Nothing is changed yet.",
+    working: "Asking Claude Code to uninstall it…",
+    confirm: "Uninstall plugin",
+  },
 };
 
 const PROJECT_WORDING: Wording = {
@@ -56,12 +62,14 @@ export function deleteWording(entity: Entity): Wording {
 export function DeleteDialog({ entity, onClose, onDone }: DeleteDialogProps) {
   const wording = deleteWording(entity);
   const runPlan = useCallback(() => planDelete(entity.id), [entity.id]);
+  // A plugin is known by the id Claude Code lists it under, not by the folder it is kept in.
+  const pluginId = entity.kind === "plugin" && typeof entity.attrs.pluginId === "string" ? entity.attrs.pluginId : null;
 
   return (
     <PlanDialog
       title={wording.title}
       subject={entity.name}
-      subtitle={entity.source.path}
+      subtitle={pluginId ?? entity.source.path}
       planningMessage={wording.planning}
       workingMessage={wording.working}
       confirmLabel={wording.confirm}

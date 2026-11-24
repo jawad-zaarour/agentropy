@@ -24,6 +24,9 @@
   --color-violet-soft: var(--violet-soft);
   --color-teal: var(--teal);
   --color-teal-soft: var(--teal-soft);
+  --color-series-1: var(--series-1);
+  --color-series-2: var(--series-2);
+  --color-series-3: var(--series-3);
 
   /* One typeface for the whole interface: a monospace keeps the engineering feel. */
   --font-mono: "Geist Mono Variable", "JetBrains Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
@@ -67,6 +70,9 @@
   --violet-soft: #efe8fe;
   --teal: #0f6b64;
   --teal-soft: #dbf3f0;
+  --series-1: #2a78d6;
+  --series-2: #eb6834;
+  --series-3: #1baf7a;
 }
 
 /* Element defaults sit in the base layer, so a utility class on an element always wins. */
@@ -75,6 +81,27 @@
   body,
   #root {
     height: 100%;
+  }
+
+  /*
+   * The window itself never scrolls: every screen fills it and scrolls its own
+   * lists. Without this, a label that only screen readers see (`sr-only`,
+   * which is positioned absolutely) inside a long list sticks out below the
+   * window, and the whole page can be scrolled into emptiness. `clip` rather
+   * than `hidden`: a clipped box cannot be scrolled by a script or by focus
+   * either. `relative` makes the root the box such a label is measured from,
+   * so that it is the root that clips it. Dialogs and menus are fixed to the
+   * window and are not clipped.
+   */
+  html,
+  body {
+    overflow: hidden;
+  }
+
+  #root {
+    position: relative;
+    overflow: hidden;
+    overflow: clip;
   }
 
   body {

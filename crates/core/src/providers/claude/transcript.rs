@@ -18,6 +18,20 @@
 //! a byte offset, line by line, and a line longer than [`MAX_LINE`] is passed
 //! over without being held in memory.
 //!
+//! A conversation can be read from either end:
+//!
+//! - [`read_page`] reads forward from an offset, and stops when the page holds
+//!   enough to read;
+//! - [`read_page_before`] reads the page that ends at an offset, or at the end
+//!   of the transcript. Such a page starts where a prompt starts, so it holds
+//!   whole answers: a prompt, the work that followed and how long it took.
+//!   Only an answer too large for one page is cut, and then at a place where
+//!   no tool is parted from what it returned.
+//!
+//! Every entry carries the time of its record, a tool also the time its
+//! result came back, and the last entry of a response what the response used.
+//! That is what a timeline of the session is drawn from.
+//!
 //! Everything that leaves this module is masked first: what a tool was given
 //! goes through [`mask_json`], and all text through [`mask_url`]. A secret
 //! pasted into the conversation as plain words is not recognisable, and is
@@ -28,11 +42,13 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use serde::Deserialize;
 use serde_json::Value;
 
+use super::sessions::{LenientBool, LenientString, Present};
 use crate::host::{Host, ReadError};
 use crate::mask::{mask_json, mask_url};
-use crate::model::{Entity, Kind, SessionPage, SessionTurn, TurnRole};
+use crate::model::{Entity, Kind, SessionPage, SessionTurn, TurnRole, TurnTokens};
 
 /// The longest line that is read. A longer one is passed over with a note.
 const MAX_LINE: usize = 4 * 1024 * 1024;
@@ -43,6 +59,11 @@ const PAGE_TEXT: usize = 96 * 1024;
 /// or this much of the file, whichever comes first. The last bound keeps a
 /// page quick where the transcript holds nothing to show for a long stretch.
 const PAGE_SCAN: u64 = 16 * 1024 * 1024;
+/// A page read from the end holds whole answers, so one long answer makes a
+/// long page. Past this many records the answer is cut.
+const BACK_MAX_RECORDS: usize = 1500;
+/// How much of the file is read at once while looking for line starts.
+const BLOCK: u64 = 256 * 1024;
 
 /// How much of a prompt or an answer is shown.
 const TEXT_CHARS: usize = 6000;
@@ -58,11 +79,29 @@ const MASK_WINDOW: usize = 64 * 1024;
 const THINKING: &str = "Thinking";
 const INJECTED: &str = "Note added by Claude Code";
 const SUMMARY: &str = "Summary of the earlier conversation";
+const TASK_NOTICE: &str = "Background task";
+const SENT_NOTICE: &str = "Sent by Claude Code";
 
 /// One page of a session's conversation, starting at `offset` bytes into its
 /// transcript. The window passes an item of the last scan and a number; the
 /// path comes from the item.
 pub fn read_session(host: &Host, entity: &Entity, offset: u64) -> Result<SessionPage, ReadError> {
+    read_page(transcript_of(host, entity)?, offset)
+}
+
+/// The page of a session's conversation that ends at `before` bytes into its
+/// transcript, or at its end: the newest part first. The page's `offset` is
+/// where it starts, and so where the page before it ends.
+pub fn read_session_before(
+    host: &Host,
+    entity: &Entity,
+    before: Option<u64>,
+) -> Result<SessionPage, ReadError> {
+    read_page_before(transcript_of(host, entity)?, before)
+}
+
+/// The transcript of a session that may be read.
+fn transcript_of<'a>(host: &Host, entity: &'a Entity) -> Result<&'a Path, ReadError> {
     if entity.kind != Kind::Session {
         return Err(ReadError::Unsupported("Item is not a session.".to_string()));
     }
@@ -73,7 +112,7 @@ pub fn read_session(host: &Host, entity: &Entity, offset: u64) -> Result<Session
     if host.is_denied(path) {
         return Err(ReadError::Denied);
     }
-    read_page(path, offset)
+    Ok(path)
 }
 
 fn read_error(error: io::Error) -> ReadError {
@@ -89,6 +128,40 @@ fn read_error(error: io::Error) -> ReadError {
 /// next one, so any number is safe to pass. The page says where the next one
 /// starts; following that from zero visits every line exactly once.
 pub fn read_page(path: &Path, offset: u64) -> Result<SessionPage, ReadError> {
+    read_from(path, offset, Until::Full)
+}
+
+/// Read the page of the transcript at `path` that ends at `before`, or at the
+/// end of the file.
+///
+/// The page ends on a whole line: an offset inside a line moves back to the
+/// start of that line, so any number is safe to pass. It starts where a
+/// prompt starts whenever one is in reach. Following each page's `offset`
+/// from the end visits every line exactly once, the newest first.
+pub fn read_page_before(path: &Path, before: Option<u64>) -> Result<SessionPage, ReadError> {
+    let (start, end) = {
+        let mut file = File::open(path).map_err(read_error)?;
+        let total = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        let mut lines = LineFinder::default();
+        let end = lines
+            .page_end(&mut file, before, total)
+            .map_err(read_error)?;
+        let start = lines.page_start(&mut file, end).map_err(read_error)?;
+        (start, end)
+    };
+    read_from(path, start, Until::Offset(end))
+}
+
+/// Where the reading of a page stops.
+#[derive(Clone, Copy)]
+enum Until {
+    /// When the page holds enough to read.
+    Full,
+    /// At this offset, the start of a line.
+    Offset(u64),
+}
+
+fn read_from(path: &Path, offset: u64, until: Until) -> Result<SessionPage, ReadError> {
     let mut file = File::open(path).map_err(read_error)?;
     let total_bytes = file.metadata().map(|meta| meta.len()).unwrap_or(0);
     let mut position = offset.min(total_bytes);
@@ -113,7 +186,11 @@ pub fn read_page(path: &Path, offset: u64) -> Result<SessionPage, ReadError> {
     let mut page = PageBuilder::default();
     let mut next_offset = None;
     loop {
-        if page.is_full() || position - start >= PAGE_SCAN {
+        let enough = match until {
+            Until::Full => page.is_full() || position - start >= PAGE_SCAN,
+            Until::Offset(end) => position >= end,
+        };
+        if enough {
             if position < total_bytes {
                 next_offset = Some(position);
             }
@@ -210,6 +287,176 @@ fn next_line(
     }
 }
 
+/// Finds where lines start, going backwards through a file. It keeps the
+/// block it read last, so that a run of short lines costs one read.
+#[derive(Default)]
+struct LineFinder {
+    /// The bytes of the file from `at` on.
+    block: Vec<u8>,
+    at: u64,
+}
+
+impl LineFinder {
+    /// The place of the last newline before `position`, if there is one.
+    fn newline_before(&mut self, file: &mut File, position: u64) -> io::Result<Option<u64>> {
+        let mut position = position;
+        while position > 0 {
+            let held = self.at < position && position <= self.at + self.block.len() as u64;
+            if !held {
+                let from = position.saturating_sub(BLOCK);
+                self.block.resize((position - from) as usize, 0);
+                file.seek(SeekFrom::Start(from))?;
+                file.read_exact(&mut self.block)?;
+                self.at = from;
+            }
+            let upto = (position - self.at) as usize;
+            if let Some(found) = self.block[..upto].iter().rposition(|byte| *byte == b'\n') {
+                return Ok(Some(self.at + found as u64));
+            }
+            position = self.at;
+        }
+        Ok(None)
+    }
+
+    /// The bytes from `start` to `end`, when the block read last holds them.
+    fn held(&self, start: u64, end: u64) -> Option<&[u8]> {
+        let inside = start >= self.at && end <= self.at + self.block.len() as u64;
+        inside.then(|| &self.block[(start - self.at) as usize..(end - self.at) as usize])
+    }
+
+    /// Where a page that should end at `before` does end: at the start of a
+    /// line, or at the end of the file.
+    fn page_end(&mut self, file: &mut File, before: Option<u64>, total: u64) -> io::Result<u64> {
+        let end = before.unwrap_or(total).min(total);
+        if end == 0 || end == total {
+            return Ok(end);
+        }
+        // Inside a line: the page ends where that line starts.
+        Ok(self.newline_before(file, end)?.map_or(0, |at| at + 1))
+    }
+
+    /// Where the page that ends at `end` starts.
+    ///
+    /// Lines are taken from the end until the page holds enough records, and
+    /// then on to the prompt that opens the answer they belong to. When the
+    /// next answer back does not fit, the page starts at the last prompt
+    /// found and that answer is left for the page before. An answer that does
+    /// not fit a page of its own is cut where the assistant starts a response
+    /// after something came back, so no tool on the page is without its result.
+    fn page_start(&mut self, file: &mut File, end: u64) -> io::Result<u64> {
+        let mut line: Vec<u8> = Vec::new();
+        let mut cursor = end;
+        let mut records = 0usize;
+        // The start of the line after the one looked at, when the assistant wrote it.
+        let mut after: Option<u64> = None;
+        // The earliest prompt found: from there the page holds whole answers.
+        let mut whole: Option<u64> = None;
+        // The earliest place found where an answer can be cut.
+        let mut inside: Option<u64> = None;
+        while cursor > 0 {
+            let start = self
+                .newline_before(file, cursor - 1)?
+                .map_or(0, |at| at + 1);
+            let length = cursor - start;
+            let what = if length > MAX_LINE as u64 {
+                LineIs::Other
+            } else if let Some(bytes) = self.held(start, cursor) {
+                glance(bytes)
+            } else {
+                line.resize(length as usize, 0);
+                file.seek(SeekFrom::Start(start))?;
+                file.read_exact(&mut line)?;
+                glance(&line)
+            };
+            cursor = start;
+            match what {
+                LineIs::Prompt => {
+                    records += 1;
+                    if records >= PAGE_TURNS {
+                        return Ok(start);
+                    }
+                    whole = Some(start);
+                    after = None;
+                }
+                LineIs::Assistant => {
+                    records += 1;
+                    after = Some(start);
+                }
+                LineIs::Returned => {
+                    records += 1;
+                    if let Some(response) = after.take() {
+                        inside = Some(response);
+                    }
+                }
+                LineIs::Other => {}
+            }
+            if end - cursor >= PAGE_SCAN || records >= BACK_MAX_RECORDS {
+                return Ok(whole.or(inside).unwrap_or(cursor));
+            }
+        }
+        Ok(0)
+    }
+}
+
+/// What a line of a transcript is, for finding where a page starts.
+#[derive(Debug, PartialEq, Eq)]
+enum LineIs {
+    /// It opens an answer: a prompt, or a notice the assistant works on.
+    Prompt,
+    /// The assistant wrote it.
+    Assistant,
+    /// Something that came back to the assistant: what a tool returned, a note.
+    Returned,
+    /// Not part of the conversation.
+    Other,
+}
+
+/// The few fields that say what a line is. The rest of the line is passed
+/// over without being kept.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Glance {
+    #[serde(rename = "type")]
+    kind: LenientString,
+    #[serde(rename = "isSidechain")]
+    is_sidechain: LenientBool,
+    #[serde(rename = "toolUseResult")]
+    tool_use_result: Present,
+    #[serde(rename = "sourceToolAssistantUUID")]
+    source_tool_assistant_uuid: LenientString,
+}
+
+fn glance(line: &[u8]) -> LineIs {
+    let Ok(seen) = serde_json::from_slice::<Glance>(line.trim_ascii()) else {
+        return LineIs::Other;
+    };
+    if seen.is_sidechain.0 == Some(true) {
+        return LineIs::Other;
+    }
+    match seen.kind.0.as_deref() {
+        Some("assistant") => LineIs::Assistant,
+        Some("user") if seen.tool_use_result.0 || seen.source_tool_assistant_uuid.0.is_some() => {
+            LineIs::Returned
+        }
+        // Whether it opens an answer is what the reader itself makes of it.
+        Some("user") => match parse(line) {
+            Parsed::Record(record) if opens_answer(&record) => LineIs::Prompt,
+            _ => LineIs::Returned,
+        },
+        _ => LineIs::Other,
+    }
+}
+
+/// True when the record is shown as a prompt or as a notice.
+fn opens_answer(record: &Value) -> bool {
+    let mut probe = PageBuilder::default();
+    probe.absorb(record);
+    probe
+        .turns
+        .iter()
+        .any(|turn| matches!(turn.role, TurnRole::User | TurnRole::Notice))
+}
+
 enum Parsed {
     Record(Value),
     Blank,
@@ -265,11 +512,11 @@ fn summarise(input: &Value) -> String {
     const LEADING: &[&str] = &[
         "command",
         "file_path",
-        "path",
         "notebook_path",
         "pattern",
         "query",
         "url",
+        "path",
         "skill",
         "subagent_type",
         "description",
@@ -341,6 +588,9 @@ struct PageBuilder {
     turns: Vec<SessionTurn>,
     /// The tool calls on this page, by id: the entry their result belongs to.
     calls: HashMap<String, usize>,
+    /// The responses of the model on this page, by id: the entry that says
+    /// what the response used.
+    responses: HashMap<String, usize>,
     /// How much text the page holds so far.
     shown: usize,
     masked: bool,
@@ -390,6 +640,9 @@ impl PageBuilder {
             result_omitted: 0,
             failed: false,
             timestamp: timestamp.map(str::to_string),
+            ended: None,
+            duration_ms: None,
+            tokens: None,
         });
         self.turns.len() - 1
     }
@@ -420,6 +673,11 @@ impl PageBuilder {
                 "The conversation up to here was summarised to make room.",
                 timestamp,
             ),
+            // Claude Code writes down how long the work on a prompt took.
+            Some("system") if !sidechain && text_of(record, "subtype") == Some("turn_duration") => {
+                let index = self.push(TurnRole::Done, None, "", NOTE_CHARS, timestamp);
+                self.turns[index].duration_ms = record.get("durationMs").and_then(Value::as_u64);
+            }
             _ => {}
         }
     }
@@ -427,8 +685,10 @@ impl PageBuilder {
     fn user(&mut self, record: &Value, timestamp: Option<&str>) {
         let meta = is_set(record, "isMeta");
         let summary = is_set(record, "isCompactSummary");
+        // Who the record comes from, where Claude Code says so.
+        let sender = record.pointer("/origin/kind").and_then(Value::as_str);
         match record.pointer("/message/content") {
-            Some(Value::String(text)) => self.typed(text, meta, summary, timestamp),
+            Some(Value::String(text)) => self.typed(text, meta, summary, sender, timestamp),
             Some(Value::Array(blocks)) => {
                 let mut typed = String::new();
                 let mut add = |part: &str| {
@@ -450,23 +710,41 @@ impl PageBuilder {
                         _ => {}
                     }
                 }
-                self.typed(&typed, meta, summary, timestamp);
+                self.typed(&typed, meta, summary, sender, timestamp);
             }
             _ => {}
         }
     }
 
     /// Text in a `user` record. Most of the time the user typed it; sometimes
-    /// Claude Code put it there, and then it is shown as a note.
-    fn typed(&mut self, text: &str, meta: bool, summary: bool, timestamp: Option<&str>) {
+    /// Claude Code put it there, and then it is shown as a note, or as a
+    /// notice when the assistant goes to work on it.
+    fn typed(
+        &mut self,
+        text: &str,
+        meta: bool,
+        summary: bool,
+        sender: Option<&str>,
+        timestamp: Option<&str>,
+    ) {
         let text = text.trim();
         if text.is_empty() {
             return;
         }
+        let of_a_task =
+            sender == Some("task-notification") || text.starts_with("<task-notification>");
         if summary {
             self.note(SUMMARY, text, timestamp);
         } else if meta || text.starts_with("<system-reminder>") {
             self.note(INJECTED, text, timestamp);
+        } else if of_a_task || sender.is_some_and(|kind| kind != "human") {
+            // Nobody typed this: a background task finished, or another part
+            // of Claude Code spoke in the user's place.
+            let label = if of_a_task { TASK_NOTICE } else { SENT_NOTICE };
+            let said = between(text, "<summary>", "</summary>")
+                .filter(|summary| !summary.is_empty())
+                .unwrap_or(text);
+            self.push(TurnRole::Notice, Some(label), said, NOTE_CHARS, timestamp);
         } else if let Some(name) = between(text, "<command-name>", "</command-name>") {
             // A slash command, as Claude Code writes it down.
             let arguments = between(text, "<command-args>", "</command-args>").unwrap_or("");
@@ -485,13 +763,20 @@ impl PageBuilder {
     }
 
     fn assistant(&mut self, record: &Value, timestamp: Option<&str>) {
+        // An error of the model's service is written down as an answer.
+        let failed = is_set(record, "isApiErrorMessage");
         let content = record.pointer("/message/content");
         let Some(blocks) = content.and_then(Value::as_array) else {
-            if let Some(text) = content.and_then(Value::as_str) {
-                self.said(text, timestamp);
+            if let Some(text) = content.and_then(Value::as_str)
+                && let Some(index) = self.said(text, failed, timestamp)
+            {
+                self.used(record, index);
             }
             return;
         };
+        // The entry this record ends with: what the response used goes there.
+        let mut last: Option<usize> = None;
+        let mut thought_for = record.get("thinkingDurationMs").and_then(Value::as_u64);
         let mut text = String::new();
         for block in blocks {
             match text_of(block, "type") {
@@ -504,37 +789,97 @@ impl PageBuilder {
                     }
                 }
                 Some("thinking" | "redacted_thinking") => {
-                    self.said(&std::mem::take(&mut text), timestamp);
-                    self.thinking(timestamp);
+                    self.said(&std::mem::take(&mut text), failed, timestamp);
+                    last = Some(self.thinking(thought_for.take(), timestamp));
                 }
                 Some("tool_use" | "server_tool_use" | "mcp_tool_use") => {
-                    self.said(&std::mem::take(&mut text), timestamp);
-                    self.tool_call(block, timestamp);
+                    self.said(&std::mem::take(&mut text), failed, timestamp);
+                    last = Some(self.tool_call(block, timestamp));
                 }
                 _ => {}
             }
         }
-        self.said(&text, timestamp);
-    }
-
-    fn said(&mut self, text: &str, timestamp: Option<&str>) {
-        if !text.trim().is_empty() {
-            self.push(TurnRole::Assistant, None, text, TEXT_CHARS, timestamp);
+        last = self.said(&text, failed, timestamp).or(last);
+        if let Some(index) = last {
+            self.used(record, index);
         }
     }
 
+    /// Text the assistant wrote. Gives the entry, when there is something to show.
+    fn said(&mut self, text: &str, failed: bool, timestamp: Option<&str>) -> Option<usize> {
+        if text.trim().is_empty() {
+            return None;
+        }
+        let index = self.push(TurnRole::Assistant, None, text, TEXT_CHARS, timestamp);
+        self.turns[index].failed = failed;
+        Some(index)
+    }
+
     /// What the assistant thought is not shown, only that it did. Several
-    /// thoughts in a row are one mark.
-    fn thinking(&mut self, timestamp: Option<&str>) {
+    /// thoughts in a row are one mark, which ends when the last of them does.
+    fn thinking(&mut self, lasted: Option<u64>, timestamp: Option<&str>) -> usize {
         let repeated = self.turns.last().is_some_and(|turn| {
             turn.role == TurnRole::Note && turn.label.as_deref() == Some(THINKING)
         });
         if !repeated {
             self.note(THINKING, "", timestamp);
         }
+        let index = self.turns.len() - 1;
+        let mark = &mut self.turns[index];
+        if repeated && timestamp.is_some() {
+            mark.timestamp = timestamp.map(str::to_string);
+        }
+        if let Some(lasted) = lasted {
+            mark.duration_ms = Some(mark.duration_ms.unwrap_or(0).saturating_add(lasted));
+        }
+        index
     }
 
-    fn tool_call(&mut self, block: &Value, timestamp: Option<&str>) {
+    /// What a response of the model used goes on the last entry it made. The
+    /// transcript repeats the numbers on every part of a response, so they
+    /// are taken away from the part that had them before.
+    fn used(&mut self, record: &Value, index: usize) {
+        let Some(usage) = record
+            .pointer("/message/usage")
+            .filter(|usage| usage.is_object())
+        else {
+            return;
+        };
+        let count = |key: &str| {
+            let tokens = usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+            u32::try_from(tokens).unwrap_or(u32::MAX)
+        };
+        let tokens = TurnTokens {
+            input: count("input_tokens"),
+            output: count("output_tokens"),
+            cache_read: count("cache_read_input_tokens"),
+            cache_write: count("cache_creation_input_tokens"),
+        };
+        if tokens == TurnTokens::default() {
+            return;
+        }
+        let response = record.pointer("/message/id").and_then(Value::as_str);
+        let earlier = response.and_then(|id| self.responses.insert(id.to_string(), index));
+        match earlier {
+            // The same entry again, for the same response: the newer numbers.
+            Some(entry) if entry == index => {}
+            Some(entry) => self.turns[entry].tokens = None,
+            None => {}
+        }
+        let entry = &mut self.turns[index];
+        entry.tokens = match entry.tokens {
+            // Two responses ended on one entry: thoughts that became one mark.
+            Some(held) if earlier != Some(index) => Some(TurnTokens {
+                input: held.input.saturating_add(tokens.input),
+                output: held.output.saturating_add(tokens.output),
+                cache_read: held.cache_read.saturating_add(tokens.cache_read),
+                cache_write: held.cache_write.saturating_add(tokens.cache_write),
+            }),
+            _ => Some(tokens),
+        };
+    }
+
+    fn tool_call(&mut self, block: &Value, timestamp: Option<&str>) -> usize {
         let name = text_of(block, "name").unwrap_or("tool");
         let mut input = block.get("input").cloned().unwrap_or(Value::Null);
         if mask_json(&mut input) {
@@ -550,6 +895,7 @@ impl PageBuilder {
         if let Some(id) = text_of(block, "id") {
             self.calls.insert(id.to_string(), index);
         }
+        index
     }
 
     /// What a tool returned goes with its call. When the call was on an
@@ -569,6 +915,7 @@ impl PageBuilder {
         turn.result = Some(result);
         turn.result_omitted = omitted;
         turn.failed = failed;
+        turn.ended = timestamp.map(str::to_string);
     }
 }
 
@@ -863,6 +1210,13 @@ mod tests {
 
         let bash = &page.turns[4];
         assert_eq!(bash.text, "npm test --silent · description: Run the tests");
+        // What is searched for comes before where.
+        let search = json!({ "path": "src", "pattern": "sort\\(", "output_mode": "content" });
+        assert_eq!(summarise(&search), "sort\\( · path: src");
+        assert_eq!(
+            summarise(&json!({ "path": "C:\\work\\app" })),
+            "C:\\work\\app"
+        );
         assert_eq!(bash.result.as_deref(), Some("1 failed"));
         assert!(bash.failed);
 
@@ -928,6 +1282,8 @@ mod tests {
         assert!(shape[1].1.contains("5.0 MB"), "{}", shape[1].1);
         assert_eq!(shape[2], (TurnRole::Assistant, "after"));
         assert_eq!(page.skipped_lines, 0);
+        // Read from the end, the long record is passed over in the same way.
+        assert_eq!(read_page_before(&file, None).unwrap().turns, page.turns);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -956,10 +1312,21 @@ mod tests {
             attrs: json!({}),
         };
         assert_eq!(read_session(&host, &entity, 0).unwrap().turns.len(), 1);
+        assert_eq!(
+            read_session_before(&host, &entity, None)
+                .unwrap()
+                .turns
+                .len(),
+            1
+        );
 
         entity.sensitive = true;
         assert!(matches!(
             read_session(&host, &entity, 0),
+            Err(ReadError::Sensitive)
+        ));
+        assert!(matches!(
+            read_session_before(&host, &entity, None),
             Err(ReadError::Sensitive)
         ));
         entity.sensitive = false;
@@ -969,5 +1336,706 @@ mod tests {
             Err(ReadError::Unsupported(_))
         ));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A record written `second` seconds past nine.
+    fn at(second: u32, mut record: Value) -> String {
+        record["timestamp"] = json!(format!(
+            "2026-11-12T09:{:02}:{:02}.000Z",
+            second / 60,
+            second % 60
+        ));
+        record.to_string()
+    }
+
+    fn prompt(text: &str) -> Value {
+        json!({ "type": "user", "origin": { "kind": "human" }, "message": { "role": "user", "content": text } })
+    }
+
+    /// One part of a response of the model. Every part repeats what the response used.
+    fn part(response: &str, block: Value, output: u32) -> Value {
+        json!({ "type": "assistant", "message": { "id": response, "role": "assistant", "content": [block],
+            "usage": { "input_tokens": 2, "output_tokens": output, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 50 } } })
+    }
+
+    fn call(id: &str, name: &str) -> Value {
+        json!({ "type": "tool_use", "id": id, "name": name, "input": { "file_path": format!("C:\\work\\{id}.ts") } })
+    }
+
+    fn returned(id: &str, text: &str) -> Value {
+        json!({ "type": "user", "toolUseResult": { "ok": true }, "message": { "content": [
+            { "type": "tool_result", "tool_use_id": id, "content": text }
+        ] } })
+    }
+
+    fn finished(ms: u64) -> Value {
+        json!({ "type": "system", "subtype": "turn_duration", "durationMs": ms })
+    }
+
+    /// Every page of a transcript, from its end: the newest page first.
+    fn all_pages_back(file: &Path) -> Vec<SessionPage> {
+        let mut pages = Vec::new();
+        let mut before = None;
+        loop {
+            let page = read_page_before(file, before).unwrap();
+            let start = page.offset;
+            pages.push(page);
+            if start == 0 {
+                break;
+            }
+            assert!(before.is_none_or(|end| start < end), "paging does not move");
+            before = Some(start);
+        }
+        pages
+    }
+
+    /// The pages put together again, oldest entry first.
+    fn in_order(pages: &[SessionPage]) -> Vec<SessionTurn> {
+        pages
+            .iter()
+            .rev()
+            .flat_map(|page| page.turns.iter().cloned())
+            .collect()
+    }
+
+    /// The whole transcript as one page.
+    fn whole(file: &Path) -> SessionPage {
+        let size = fs::metadata(file).unwrap().len();
+        read_from(file, 0, Until::Offset(size)).unwrap()
+    }
+
+    fn opens(turn: &SessionTurn) -> bool {
+        matches!(turn.role, TurnRole::User | TurnRole::Notice)
+    }
+
+    #[test]
+    fn read_from_the_end_a_page_holds_whole_answers() {
+        let dir = scratch("back");
+        let mut lines = Vec::new();
+        for n in 0..40u32 {
+            let second = n * 60;
+            lines.push(at(second, prompt(&format!("prompt {n}"))));
+            lines.push(at(
+                second + 5,
+                part(
+                    &format!("r{n}a"),
+                    json!({ "type": "thinking", "thinking": "private" }),
+                    100,
+                ),
+            ));
+            lines.push(at(
+                second + 6,
+                part(&format!("r{n}a"), call(&format!("t{n}"), "Read"), 100),
+            ));
+            lines.push(at(second + 9, returned(&format!("t{n}"), "content")));
+            lines.push(at(
+                second + 20,
+                part(
+                    &format!("r{n}b"),
+                    json!({ "type": "text", "text": format!("answer {n}") }),
+                    300,
+                ),
+            ));
+            lines.push(at(second + 20, finished(20_000)));
+        }
+        let file = write(&dir, &lines);
+
+        let pages = all_pages_back(&file);
+        assert!(pages.len() > 2, "{} page(s)", pages.len());
+        // The first page read is the end of the conversation.
+        assert_eq!(pages[0].next_offset, None);
+        assert_eq!(pages[0].turns.last().unwrap().role, TurnRole::Done);
+        assert_eq!(
+            pages[0]
+                .turns
+                .iter()
+                .rfind(|turn| opens(turn))
+                .unwrap()
+                .text,
+            "prompt 39"
+        );
+        for page in &pages {
+            // A page starts with a prompt and ends when an answer does.
+            assert!(
+                opens(&page.turns[0]),
+                "starts with {:?}",
+                page.turns[0].role
+            );
+            assert_eq!(page.turns.last().unwrap().role, TurnRole::Done);
+            for tool in page.turns.iter().filter(|turn| turn.role == TurnRole::Tool) {
+                assert_eq!(tool.label.as_deref(), Some("Read"));
+                assert_eq!(tool.result.as_deref(), Some("content"));
+            }
+        }
+        // Each page ends where the one read before it starts.
+        for pair in pages.windows(2) {
+            assert_eq!(pair[1].next_offset, Some(pair[0].offset));
+        }
+        assert_eq!(pages.last().unwrap().offset, 0);
+        // Put together, the pages are the conversation: nothing twice, nothing missing.
+        assert_eq!(in_order(&pages), whole(&file).turns);
+        let prompts: Vec<String> = in_order(&pages)
+            .into_iter()
+            .filter(opens)
+            .map(|turn| turn.text)
+            .collect();
+        let expected: Vec<String> = (0..40).map(|n| format!("prompt {n}")).collect();
+        assert_eq!(prompts, expected);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_answer_too_long_for_a_page_is_cut_where_no_tool_loses_its_result() {
+        let dir = scratch("cut");
+        let mut lines = vec![at(0, prompt("do a lot"))];
+        let rounds = 900u32;
+        for n in 0..rounds {
+            // Two tools called in one response; their results come back after both calls.
+            let response = format!("r{n}");
+            lines.push(at(1, part(&response, call(&format!("a{n}"), "Read"), 50)));
+            lines.push(at(1, part(&response, call(&format!("b{n}"), "Grep"), 50)));
+            lines.push(at(2, returned(&format!("a{n}"), "first")));
+            lines.push(at(2, returned(&format!("b{n}"), "second")));
+        }
+        lines.push(at(
+            3,
+            part("last", json!({ "type": "text", "text": "all done" }), 20),
+        ));
+        lines.push(at(3, finished(3_000)));
+        let file = write(&dir, &lines);
+
+        let pages = all_pages_back(&file);
+        assert!(pages.len() >= 3, "{} page(s)", pages.len());
+        for (index, page) in pages.iter().enumerate() {
+            let oldest = index == pages.len() - 1;
+            // Only the oldest page has the prompt; the others start where a response does.
+            assert_eq!(opens(&page.turns[0]), oldest);
+            if !oldest {
+                assert_eq!(page.turns[0].label.as_deref(), Some("Read"));
+            }
+            for tool in page.turns.iter().filter(|turn| turn.role == TurnRole::Tool) {
+                assert!(
+                    tool.label.is_some(),
+                    "a result without its call on page {index}"
+                );
+                assert!(
+                    tool.result.is_some(),
+                    "a call without its result on page {index}"
+                );
+            }
+            assert!(
+                page.turns.len() <= BACK_MAX_RECORDS + 4,
+                "{} entries",
+                page.turns.len()
+            );
+        }
+        let all = in_order(&pages);
+        assert_eq!(all, whole(&file).turns);
+        let tools = all
+            .iter()
+            .filter(|turn| turn.role == TurnRole::Tool)
+            .count();
+        assert_eq!(tools, 2 * rounds as usize);
+        // A response is counted once, however many parts and pages it has.
+        let written: u64 = all
+            .iter()
+            .filter_map(|turn| turn.tokens)
+            .map(|tokens| u64::from(tokens.output))
+            .sum();
+        assert_eq!(written, u64::from(rounds) * 50 + 20);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn short_answers_after_a_long_one_are_a_page_of_their_own() {
+        let dir = scratch("after-long");
+        let mut lines = vec![at(0, prompt("do a lot"))];
+        for n in 0..1000u32 {
+            lines.push(at(
+                1,
+                part(&format!("r{n}"), call(&format!("t{n}"), "Read"), 50),
+            ));
+            lines.push(at(2, returned(&format!("t{n}"), "content")));
+        }
+        lines.push(at(3, finished(3_000)));
+        for n in 0..3u32 {
+            lines.push(at(10 + n, prompt(&format!("short {n}"))));
+            lines.push(at(
+                11 + n,
+                part(
+                    &format!("s{n}"),
+                    json!({ "type": "text", "text": format!("answer {n}") }),
+                    20,
+                ),
+            ));
+            lines.push(at(11 + n, finished(1_000)));
+        }
+        let file = write(&dir, &lines);
+
+        let pages = all_pages_back(&file);
+        // The newest page is the three short answers, whole: the long one is not cut to fill it.
+        let newest: Vec<&str> = pages[0]
+            .turns
+            .iter()
+            .filter(|turn| opens(turn))
+            .map(|turn| turn.text.as_str())
+            .collect();
+        assert_eq!(newest, ["short 0", "short 1", "short 2"]);
+        assert_eq!(pages[0].turns.len(), 9);
+        // The long answer follows on pages of its own, cut where a response starts.
+        assert!(pages.len() >= 3, "{} page(s)", pages.len());
+        assert_eq!(pages[1].turns.last().unwrap().role, TurnRole::Done);
+        assert_eq!(pages[1].turns[0].role, TurnRole::Tool);
+        assert_eq!(pages.last().unwrap().turns[0].text, "do a lot");
+        assert_eq!(in_order(&pages), whole(&file).turns);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_end_of_a_page_read_backwards_is_safe_for_any_number() {
+        let dir = scratch("back-align");
+        let lines = [user("one"), said("two"), user("three")];
+        let file = write(&dir, &lines);
+        let second_line = lines[0].len() as u64 + 1;
+        let third_line = second_line + lines[1].len() as u64 + 1;
+        let size = fs::metadata(&file).unwrap().len();
+
+        let texts = |before: Option<u64>| -> Vec<String> {
+            let page = read_page_before(&file, before).unwrap();
+            page.turns.into_iter().map(|turn| turn.text).collect()
+        };
+        // From the end, at the end, and past it: the same page.
+        for before in [None, Some(size), Some(size + 1000), Some(u64::MAX)] {
+            assert_eq!(texts(before), ["one", "two", "three"], "before {before:?}");
+        }
+        // At the start of a line: the lines before it.
+        assert_eq!(texts(Some(third_line)), ["one", "two"]);
+        assert_eq!(texts(Some(second_line)), ["one"]);
+        // Inside a line: that line is not on the page.
+        assert_eq!(texts(Some(third_line + 3)), ["one", "two"]);
+        assert_eq!(texts(Some(size - 1)), ["one", "two"]);
+        assert_eq!(texts(Some(third_line - 1)), ["one"]);
+        let page = read_page_before(&file, Some(third_line + 3)).unwrap();
+        assert_eq!((page.offset, page.next_offset), (0, Some(third_line)));
+        // Inside the first line and at the very start: nothing, and no error.
+        for before in [0, 1, second_line - 1] {
+            let page = read_page_before(&file, Some(before)).unwrap();
+            assert!(page.turns.is_empty(), "before {before}");
+            assert_eq!(page.offset, 0);
+        }
+
+        // A session that is running: a record still being written is left for later,
+        let half = r#"{"type":"user","message":{"content":"half a pro"#;
+        fs::write(&file, format!("{}\n{}\n{half}", user("one"), said("two"))).unwrap();
+        assert_eq!(texts(None), ["one", "two"]);
+        // and a last record that is whole is shown, newline or not.
+        fs::write(&file, format!("{}\n{}", user("one"), said("two"))).unwrap();
+        assert_eq!(texts(None), ["one", "two"]);
+        // A single line, an empty transcript, and one that is not there.
+        fs::write(&file, user("alone")).unwrap();
+        assert_eq!(texts(None), ["alone"]);
+        fs::write(&file, "").unwrap();
+        let empty = read_page_before(&file, None).unwrap();
+        assert!(empty.turns.is_empty() && empty.offset == 0 && empty.next_offset.is_none());
+        assert!(matches!(
+            read_page_before(&dir.join("gone.jsonl"), None),
+            Err(ReadError::NotFound)
+        ));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn steps_carry_their_times_and_a_response_is_counted_once() {
+        let dir = scratch("times");
+        let mut thought = part(
+            "r1",
+            json!({ "type": "thinking", "thinking": "private" }),
+            194,
+        );
+        thought["thinkingDurationMs"] = json!(1500);
+        let file = write(
+            &dir,
+            &[
+                at(0, prompt("fix it")),
+                at(6, thought),
+                at(7, part("r1", call("t1", "Read"), 194)),
+                at(9, returned("t1", "content")),
+                at(
+                    15,
+                    part("r2", json!({ "type": "text", "text": "Done." }), 452),
+                ),
+                at(15, finished(15_200)),
+            ],
+        );
+        let page = read_page_before(&file, None).unwrap();
+        let roles: Vec<TurnRole> = page.turns.iter().map(|turn| turn.role).collect();
+        assert_eq!(
+            roles,
+            [
+                TurnRole::User,
+                TurnRole::Note,
+                TurnRole::Tool,
+                TurnRole::Assistant,
+                TurnRole::Done
+            ]
+        );
+        let stamp = |second: u32| Some(format!("2026-11-12T09:00:{second:02}.000Z"));
+
+        let thinking = &page.turns[1];
+        assert_eq!(thinking.label.as_deref(), Some(THINKING));
+        assert_eq!(
+            (thinking.timestamp.clone(), thinking.duration_ms),
+            (stamp(6), Some(1500))
+        );
+        // What the response used is on its last part, not on both.
+        assert_eq!(thinking.tokens, None);
+
+        let tool = &page.turns[2];
+        assert_eq!(
+            (tool.timestamp.clone(), tool.ended.clone()),
+            (stamp(7), stamp(9))
+        );
+        let used = TurnTokens {
+            input: 2,
+            output: 194,
+            cache_read: 1000,
+            cache_write: 50,
+        };
+        assert_eq!(tool.tokens, Some(used));
+
+        let answer = &page.turns[3];
+        assert_eq!(
+            answer.tokens,
+            Some(TurnTokens {
+                output: 452,
+                ..used
+            })
+        );
+        assert_eq!(answer.ended, None);
+
+        let done = &page.turns[4];
+        assert_eq!(
+            (done.timestamp.clone(), done.duration_ms),
+            (stamp(15), Some(15_200))
+        );
+        assert_eq!(page.turns[0].duration_ms, None);
+
+        // Read forward, the same entries come out.
+        assert_eq!(read_page(&file, 0).unwrap().turns, page.turns);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_nobody_typed_is_a_notice_and_an_error_of_the_service_is_marked() {
+        let dir = scratch("notice");
+        let task = "<task-notification>\n<task-id>x1</task-id>\n<status>completed</status>\n<summary>Agent \"docs\" finished</summary>\n</task-notification>";
+        let lines = [
+            json!({ "type": "user", "origin": { "kind": "task-notification", "producer": "session-task" },
+                "message": { "content": task } })
+            .to_string(),
+            // An older transcript says nothing about who sent it.
+            user(task),
+            json!({ "type": "user", "origin": { "kind": "channel" }, "message": { "content": "ping from a channel" } })
+                .to_string(),
+            json!({ "type": "user", "origin": { "kind": "human" }, "message": { "content": "typed by me" } })
+                .to_string(),
+            // A field of the wrong type is treated as absent.
+            json!({ "type": "user", "origin": "nobody", "message": { "content": "typed as well" } }).to_string(),
+            json!({ "type": "assistant", "isApiErrorMessage": true,
+                "message": { "content": [{ "type": "text", "text": "API Error: 529 overloaded" }] } })
+            .to_string(),
+            said("fine again"),
+        ];
+        let file = write(&dir, &lines);
+        let page = read_page(&file, 0).unwrap();
+        let shape: Vec<(TurnRole, Option<&str>, &str, bool)> = page
+            .turns
+            .iter()
+            .map(|turn| {
+                (
+                    turn.role,
+                    turn.label.as_deref(),
+                    turn.text.as_str(),
+                    turn.failed,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (
+                    TurnRole::Notice,
+                    Some(TASK_NOTICE),
+                    "Agent \"docs\" finished",
+                    false
+                ),
+                (
+                    TurnRole::Notice,
+                    Some(TASK_NOTICE),
+                    "Agent \"docs\" finished",
+                    false
+                ),
+                (
+                    TurnRole::Notice,
+                    Some(SENT_NOTICE),
+                    "ping from a channel",
+                    false
+                ),
+                (TurnRole::User, None, "typed by me", false),
+                (TurnRole::User, None, "typed as well", false),
+                (TurnRole::Assistant, None, "API Error: 529 overloaded", true),
+                (TurnRole::Assistant, None, "fine again", false),
+            ]
+        );
+
+        // What a line is, when a page is looked for from the end.
+        let seen: Vec<LineIs> = lines.iter().map(|line| glance(line.as_bytes())).collect();
+        assert_eq!(
+            seen,
+            [
+                LineIs::Prompt,
+                LineIs::Prompt,
+                LineIs::Prompt,
+                LineIs::Prompt,
+                LineIs::Prompt,
+                LineIs::Assistant,
+                LineIs::Assistant,
+            ]
+        );
+        let others = [
+            (returned("t1", "content").to_string(), LineIs::Returned),
+            (
+                json!({ "type": "user", "isMeta": true, "message": { "content": "<system-reminder>x</system-reminder>" } }).to_string(),
+                LineIs::Returned,
+            ),
+            (user("[Request interrupted by user]"), LineIs::Returned),
+            (
+                json!({ "type": "user", "isSidechain": true, "message": { "content": "task for a subagent" } }).to_string(),
+                LineIs::Other,
+            ),
+            (finished(10).to_string(), LineIs::Other),
+            (json!({ "type": "brand-new-record" }).to_string(), LineIs::Other),
+            ("this is not json".to_string(), LineIs::Other),
+            ("[1, 2, 3]".to_string(), LineIs::Other),
+            (String::new(), LineIs::Other),
+        ];
+        for (line, expected) in others {
+            assert_eq!(glance(line.as_bytes()), expected, "{line}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_from_either_end_a_transcript_of_any_shape_gives_the_same_conversation() {
+        let dir = scratch("shapes");
+        // A fixed sequence of numbers that looks random: the same transcript every run.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut roll = |sides: u64| -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % sides
+        };
+        let mut lines = Vec::new();
+        let mut second = 0u32;
+        let mut tool = 0u32;
+        for n in 0..320u32 {
+            second += 30;
+            match roll(12) {
+                0 => lines.push(at(second, json!({ "type": "user", "origin": { "kind": "task-notification" },
+                    "message": { "content": format!("<task-notification><summary>task {n} finished</summary></task-notification>") } }))),
+                1 => lines.push(at(second, json!({ "type": "user", "message": { "content":
+                    format!("<command-name>/cmd{n}</command-name>\n<command-args></command-args>") } }))),
+                _ => lines.push(at(second, prompt(&format!("prompt {n}")))),
+            }
+            for round in 0..roll(7) {
+                let response = format!("r{n}-{round}");
+                if roll(2) == 0 {
+                    lines.push(at(
+                        second + 1,
+                        part(
+                            &response,
+                            json!({ "type": "thinking", "thinking": "private" }),
+                            80,
+                        ),
+                    ));
+                }
+                if roll(4) == 0 {
+                    lines.push(at(
+                        second + 1,
+                        part(
+                            &response,
+                            json!({ "type": "text", "text": format!("working on {n}.{round}") }),
+                            80,
+                        ),
+                    ));
+                }
+                let calls = 1 + roll(3);
+                let ids: Vec<String> = (0..calls)
+                    .map(|_| {
+                        tool += 1;
+                        format!("t{tool}")
+                    })
+                    .collect();
+                for id in &ids {
+                    lines.push(at(second + 2, part(&response, call(id, "Bash"), 80)));
+                }
+                // What does not belong to the conversation is scattered through it.
+                match roll(9) {
+                    0 => lines.push("this is not json".to_string()),
+                    1 => lines.push(String::new()),
+                    2 => lines.push(json!({ "type": "brand-new-record", "payload": [1, 2, 3] }).to_string()),
+                    3 => lines.push(json!({ "type": "user", "isSidechain": true, "message": { "content": "for a subagent" } }).to_string()),
+                    _ => {}
+                }
+                for id in &ids {
+                    lines.push(at(second + 3, returned(id, &format!("result of {id}"))));
+                }
+                if roll(10) == 0 {
+                    lines.push(at(second + 3, json!({ "type": "user", "isMeta": true,
+                        "message": { "content": "<system-reminder>keep it short</system-reminder>" } })));
+                }
+            }
+            match roll(8) {
+                0 => lines.push(at(second + 5, json!({ "type": "user", "message": { "content": "[Request interrupted by user]" } }))),
+                1 => {}
+                _ => {
+                    lines.push(at(second + 5, part(&format!("r{n}-end"), json!({ "type": "text", "text": format!("answer {n}") }), 200)));
+                    lines.push(at(second + 5, finished(5_000)));
+                }
+            }
+        }
+        let file = write(&dir, &lines);
+
+        let reference = whole(&file);
+        assert!(
+            reference.turns.len() > 1500,
+            "{} entries",
+            reference.turns.len()
+        );
+        let back = all_pages_back(&file);
+        assert!(back.len() > 10, "{} page(s)", back.len());
+        assert_eq!(in_order(&back), reference.turns);
+        let skipped: u32 = back.iter().map(|page| page.skipped_lines).sum();
+        assert_eq!(skipped, reference.skipped_lines);
+        assert!(skipped > 0);
+        for page in &back {
+            assert!(
+                opens(&page.turns[0]),
+                "a page starts with {:?}",
+                page.turns[0].role
+            );
+        }
+
+        // Read forward, a page can end between a tool and what it returned;
+        // what was typed and what was answered is the same either way.
+        let said = |turns: &[SessionTurn]| -> Vec<(TurnRole, String)> {
+            turns
+                .iter()
+                .filter(|turn| {
+                    matches!(
+                        turn.role,
+                        TurnRole::User | TurnRole::Notice | TurnRole::Assistant | TurnRole::Done
+                    )
+                })
+                .map(|turn| (turn.role, turn.text.clone()))
+                .collect()
+        };
+        let forward: Vec<SessionTurn> = all_pages(&file)
+            .into_iter()
+            .flat_map(|page| page.turns)
+            .collect();
+        assert_eq!(said(&forward), said(&reference.turns));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A check against a real transcript, for whoever changes the reader:
+    ///
+    /// `AGENTROPY_TRANSCRIPT=<path> cargo test -p agentropy-core --release real_transcript -- --ignored --nocapture`
+    ///
+    /// It prints counts and times, never what was said.
+    #[test]
+    #[ignore = "needs a transcript: set AGENTROPY_TRANSCRIPT to its path"]
+    fn real_transcript_reads_the_same_from_either_end() {
+        let Some(path) = std::env::var_os("AGENTROPY_TRANSCRIPT") else {
+            return;
+        };
+        let file = Path::new(&path);
+        let size = fs::metadata(file).unwrap().len();
+
+        let started = std::time::Instant::now();
+        let newest = read_page_before(file, None).unwrap();
+        let first_page = started.elapsed();
+        let pages = all_pages_back(file);
+        let all_pages = started.elapsed();
+        let back = in_order(&pages);
+        let reference = whole(file);
+
+        let count = |role: TurnRole| back.iter().filter(|turn| turn.role == role).count();
+        let orphans = |turns: &[SessionTurn]| {
+            turns
+                .iter()
+                .filter(|turn| turn.role == TurnRole::Tool && turn.label.is_none())
+                .count()
+        };
+        let unanswered = back
+            .iter()
+            .filter(|turn| {
+                turn.role == TurnRole::Tool && turn.label.is_some() && turn.result.is_none()
+            })
+            .count();
+        let written: u64 = back
+            .iter()
+            .filter_map(|turn| turn.tokens)
+            .map(|tokens| u64::from(tokens.output))
+            .sum();
+        let inside = pages
+            .iter()
+            .filter(|page| !page.turns.first().is_some_and(opens))
+            .count();
+        let largest = pages.iter().map(|page| page.turns.len()).max().unwrap_or(0);
+        let untimed = back.iter().filter(|turn| turn.timestamp.is_none()).count();
+
+        println!(
+            "size                      {:.1} MB",
+            size as f64 / 1_048_576.0
+        );
+        println!(
+            "newest page               {} entries in {first_page:?}",
+            newest.turns.len()
+        );
+        println!(
+            "every page from the end   {} pages in {all_pages:?}",
+            pages.len()
+        );
+        println!("entries                   {}", back.len());
+        println!(
+            "prompts {} · notices {} · answers {} · tools {} · notes {} · ends {}",
+            count(TurnRole::User),
+            count(TurnRole::Notice),
+            count(TurnRole::Assistant),
+            count(TurnRole::Tool),
+            count(TurnRole::Note),
+            count(TurnRole::Done)
+        );
+        println!("largest page              {largest} entries");
+        println!("pages starting inside an answer  {inside}");
+        println!(
+            "results without their call       {} (one page: {})",
+            orphans(&back),
+            orphans(&reference.turns)
+        );
+        println!("calls without a result           {unanswered}");
+        println!("entries without a time           {untimed}");
+        println!("tokens written                   {written}");
+        println!(
+            "lines passed over                {}",
+            reference.skipped_lines
+        );
+        println!(
+            "same as read in one page         {}",
+            back == reference.turns
+        );
+        assert_eq!(back.len(), reference.turns.len());
     }
 }

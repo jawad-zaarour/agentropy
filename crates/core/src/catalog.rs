@@ -23,6 +23,8 @@ use crate::model::{
     CatalogCompanionFile, CatalogDetail, CatalogHookFile, CatalogItem, CatalogKind,
     CatalogSearchResult, CatalogSource, HookHandlerType, HookInput, Scope, SkillExtraFile,
 };
+use crate::provider::Registry;
+use crate::search::Index;
 
 const AITMPL_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const TREE_MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -169,6 +171,19 @@ struct AitmplMetaFile {
     bytes: Option<u64>,
 }
 
+/// How far a search may go for its answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Only what is already in memory: nothing is fetched. This is what keeps
+    /// up with typing.
+    AtHand,
+    /// Every source, the network included.
+    Everything,
+}
+
+/// A source has nothing in memory yet. Not a failure: the full search fetches it.
+pub(crate) const NOT_AT_HAND: &str = "not fetched yet";
+
 /// Search open web registries (`skills.sh`, `aitmpl.com`) and optionally live GitHub
 /// repositories (`include_github`) for `kind` matching `query`.
 ///
@@ -179,17 +194,42 @@ pub fn search_catalog(
     query: &str,
     include_github: bool,
 ) -> CatalogSearchResult {
+    search_catalog_within(host, kind, query, include_github, Reach::Everything)
+}
+
+/// [`search_catalog`], going only as far as `reach` allows.
+///
+/// With [`Reach::AtHand`] nothing is fetched: the answer comes from the
+/// indexes that are already in memory, in the time it takes to rank them.
+/// `complete` says whether that was every source there is for this question;
+/// when it is not, the same question with [`Reach::Everything`] adds the rest.
+pub fn search_catalog_within(
+    host: &Host,
+    kind: CatalogKind,
+    query: &str,
+    include_github: bool,
+    reach: Reach,
+) -> CatalogSearchResult {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return CatalogSearchResult {
             items: Vec::new(),
             online_error: None,
+            complete: true,
         };
     }
+    let at_hand = reach == Reach::AtHand;
 
     // Direct `owner/repo` or `https://github.com/owner/repo` inspection.
     if let Some((owner, repo, sub_filter)) = parse_repo_query(trimmed) {
-        return match load_repo_paths(host, &owner, &repo) {
+        let paths = if at_hand {
+            cached_repo_blobs(host, &owner, &repo)
+                .map(|blobs| blobs.into_iter().map(|blob| blob.path).collect())
+                .ok_or_else(|| NOT_AT_HAND.to_string())
+        } else {
+            load_repo_paths(host, &owner, &repo)
+        };
+        return match paths {
             Ok(paths) => {
                 let mut items = items_from_repo_paths(&owner, &repo, kind, &paths);
                 if !sub_filter.is_empty() {
@@ -200,30 +240,46 @@ pub fn search_catalog(
                 CatalogSearchResult {
                     items,
                     online_error: None,
+                    complete: true,
                 }
             }
             Err(err) => CatalogSearchResult {
                 items: Vec::new(),
-                online_error: Some(err),
+                online_error: (!at_hand).then_some(err),
+                complete: !at_hand,
             },
         };
     }
 
     let mut candidates = Vec::new();
     let mut errors = Vec::new();
+    // False when a source that has something to say was not asked.
+    let mut complete = true;
 
     std::thread::scope(|scope| {
-        let skillssh_handle = if kind == CatalogKind::Skill {
+        // skills.sh answers one question at a time: it has no index to keep.
+        let skillssh_handle = if kind == CatalogKind::Skill && !at_hand {
             Some(scope.spawn(|| search_skills_sh(host, trimmed)))
         } else {
             None
         };
+        if kind == CatalogKind::Skill && at_hand {
+            complete = false;
+        }
 
-        let aitmpl_handle = scope.spawn(|| search_aitmpl(host, kind, trimmed));
+        let aitmpl_handle = scope.spawn(|| search_aitmpl(host, kind, reach));
 
         let voltagent_handle = if kind == CatalogKind::Agent {
             Some(scope.spawn(|| {
-                let paths = load_repo_paths(host, "VoltAgent", "awesome-claude-code-subagents")?;
+                let paths: Vec<String> = if at_hand {
+                    cached_repo_blobs(host, "VoltAgent", "awesome-claude-code-subagents")
+                        .ok_or_else(|| NOT_AT_HAND.to_string())?
+                        .into_iter()
+                        .map(|blob| blob.path)
+                        .collect()
+                } else {
+                    load_repo_paths(host, "VoltAgent", "awesome-claude-code-subagents")?
+                };
                 Ok::<Vec<CatalogItem>, String>(items_from_repo_paths(
                     "VoltAgent",
                     "awesome-claude-code-subagents",
@@ -235,11 +291,14 @@ pub fn search_catalog(
             None
         };
 
-        let github_handle = if include_github {
+        let github_handle = if include_github && !at_hand {
             Some(scope.spawn(|| search_github_repos(host, kind, trimmed)))
         } else {
             None
         };
+        if include_github && at_hand {
+            complete = false;
+        }
 
         if let Some(handle) = skillssh_handle {
             match handle
@@ -256,13 +315,16 @@ pub fn search_catalog(
             .unwrap_or_else(|_| Err("aitmpl worker panicked".into()))
         {
             Ok(list) => candidates.extend(list),
+            Err(err) if err == NOT_AT_HAND => complete = false,
             Err(err) => errors.push(err),
         }
 
-        if let Some(handle) = voltagent_handle
-            && let Ok(Ok(list)) = handle.join()
-        {
-            candidates.extend(list);
+        if let Some(handle) = voltagent_handle {
+            match handle.join() {
+                Ok(Ok(list)) => candidates.extend(list),
+                Ok(Err(err)) if err == NOT_AT_HAND => complete = false,
+                _ => {}
+            }
         }
 
         if let Some(handle) = github_handle {
@@ -288,7 +350,66 @@ pub fn search_catalog(
     CatalogSearchResult {
         items: ranked,
         online_error,
+        complete,
     }
+}
+
+/// The plugins the tools on this machine offer that match `query`. With an
+/// empty query: the first of each tool's list.
+///
+/// Each tool lists its own plugins ([`Provider::plugin_search`]): the catalog
+/// only puts the answers together. A tool that has none is passed over; when
+/// none of them answered, the first reason is reported.
+pub fn search_plugins(
+    registry: &Registry,
+    host: &Host,
+    query: &str,
+    reach: Reach,
+) -> CatalogSearchResult {
+    let mut items = Vec::new();
+    let mut errors = Vec::new();
+    let mut complete = true;
+    for provider in registry.iter() {
+        match provider.plugin_search(host, query.trim(), reach) {
+            Ok(found) => items.extend(found),
+            Err(reason) if reason == NOT_AT_HAND => complete = false,
+            Err(reason) => errors.push(reason),
+        }
+    }
+    items.truncate(MAX_RESULTS);
+    CatalogSearchResult {
+        online_error: if items.is_empty() {
+            errors.into_iter().next()
+        } else {
+            None
+        },
+        items,
+        complete,
+    }
+}
+
+/// What is known about one plugin before it is installed, from the tool that offers it.
+pub fn plugin_detail(
+    registry: &Registry,
+    host: &Host,
+    item: &CatalogItem,
+) -> Result<CatalogDetail, String> {
+    registry
+        .get(&item.provider)
+        .ok_or_else(|| format!("agentropy does not know the tool '{}'.", item.provider))?
+        .plugin_detail(host, item)
+}
+
+/// The first entries of a list that is already in the order to show it in,
+/// such as the plugins a tool lists: when nothing has been typed, its own
+/// order is the best there is. Entries with a count go by it.
+pub(crate) fn first_of_catalog(items: &[CatalogItem]) -> Vec<CatalogItem> {
+    let mut order: Vec<&CatalogItem> = items.iter().collect();
+    if items.iter().any(|item| item.installs.is_some()) {
+        // Stable: entries without a count keep the order they came in.
+        order.sort_by_key(|item| std::cmp::Reverse(item.installs.unwrap_or(0)));
+    }
+    order.into_iter().take(MAX_POPULAR).cloned().collect()
 }
 
 /// The most-installed entries of a kind in the open registry index: what the
@@ -298,7 +419,7 @@ pub fn search_catalog(
 /// uses. Only `aitmpl.com` publishes a full index with download counts, so it
 /// is the only source here; `skills.sh` and GitHub answer searches.
 pub fn popular_catalog(host: &Host, kind: CatalogKind) -> CatalogSearchResult {
-    match search_aitmpl(host, kind, "") {
+    match search_aitmpl(host, kind, Reach::Everything) {
         Ok(mut items) => {
             items.sort_by(|a, b| {
                 b.installs
@@ -310,11 +431,13 @@ pub fn popular_catalog(host: &Host, kind: CatalogKind) -> CatalogSearchResult {
             CatalogSearchResult {
                 items,
                 online_error: None,
+                complete: true,
             }
         }
         Err(err) => CatalogSearchResult {
             items: Vec::new(),
             online_error: Some(err),
+            complete: true,
         },
     }
 }
@@ -332,6 +455,7 @@ pub fn fetch_catalog_detail(host: &Host, item: &CatalogItem) -> Result<CatalogDe
                 companion_files: Vec::new(),
                 hook_files: Vec::new(),
                 hook_notes: Vec::new(),
+                plugin: None,
             });
         }
         let url = item
@@ -351,6 +475,7 @@ pub fn fetch_catalog_detail(host: &Host, item: &CatalogItem) -> Result<CatalogDe
             companion_files: Vec::new(),
             hook_files,
             hook_notes,
+            plugin: None,
         });
     }
 
@@ -364,6 +489,7 @@ pub fn fetch_catalog_detail(host: &Host, item: &CatalogItem) -> Result<CatalogDe
             companion_files: Vec::new(),
             hook_files: Vec::new(),
             hook_notes: Vec::new(),
+            plugin: None,
         });
     }
 
@@ -388,6 +514,7 @@ pub fn fetch_catalog_detail(host: &Host, item: &CatalogItem) -> Result<CatalogDe
             companion_files: companions,
             hook_files: Vec::new(),
             hook_notes: Vec::new(),
+            plugin: None,
         });
     }
 
@@ -415,6 +542,7 @@ pub fn fetch_catalog_detail(host: &Host, item: &CatalogItem) -> Result<CatalogDe
             companion_files: companions,
             hook_files: Vec::new(),
             hook_notes: Vec::new(),
+            plugin: None,
         });
     }
 
@@ -432,6 +560,7 @@ pub fn fetch_catalog_detail(host: &Host, item: &CatalogItem) -> Result<CatalogDe
         companion_files: Vec::new(),
         hook_files: Vec::new(),
         hook_notes: Vec::new(),
+        plugin: None,
     })
 }
 
@@ -558,7 +687,8 @@ fn fetch_aitmpl_skill_detail(
         companion_files: companions,
             hook_files: Vec::new(),
             hook_notes: Vec::new(),
-    })
+plugin: None,
+})
 }
 
 /// Resolve a `skills.sh` entry (`owner/repo` + `skill_id`) to its raw `SKILL.md`
@@ -782,34 +912,47 @@ fn search_skills_sh(host: &Host, query: &str) -> Result<Vec<CatalogItem>, String
             download_url: None,
             content: None,
             hook_preset: None,
+            provider: crate::model::default_catalog_provider(),
+            version: None,
         });
     }
     Ok(out)
 }
 
-fn search_aitmpl(host: &Host, kind: CatalogKind, _query: &str) -> Result<Vec<CatalogItem>, String> {
-    let type_slug = match kind {
-        CatalogKind::Skill => "skills",
-        CatalogKind::Agent => "agents",
-        CatalogKind::Hook => "hooks",
+/// The name of a kind in the registry's index, for the kinds it lists.
+/// Plugins are not there: they come from the tool's own marketplaces.
+fn aitmpl_type(kind: CatalogKind) -> Option<&'static str> {
+    match kind {
+        CatalogKind::Skill => Some("skills"),
+        CatalogKind::Agent => Some("agents"),
+        CatalogKind::Hook => Some("hooks"),
+        CatalogKind::Plugin => None,
+    }
+}
+
+fn search_aitmpl(host: &Host, kind: CatalogKind, reach: Reach) -> Result<Vec<CatalogItem>, String> {
+    let Some(type_slug) = aitmpl_type(kind) else {
+        return Ok(Vec::new());
     };
-    let entries = load_aitmpl_entries(host, type_slug)?;
+    let entries = match reach {
+        Reach::Everything => load_aitmpl_entries(host, type_slug)?,
+        // While the user types, only what is already here is searched.
+        Reach::AtHand => match cached_aitmpl_entries(host, type_slug) {
+            Some(entries) => entries,
+            None => return Err(NOT_AT_HAND.to_string()),
+        },
+    };
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
-        let raw_url = match kind {
-            CatalogKind::Skill => format!(
-                "https://raw.githubusercontent.com/davila7/claude-code-templates/main/cli-tool/components/skills/{}/SKILL.md",
-                entry.path
-            ),
-            CatalogKind::Agent => format!(
-                "https://raw.githubusercontent.com/davila7/claude-code-templates/main/cli-tool/components/agents/{}",
-                entry.path
-            ),
-            CatalogKind::Hook => format!(
-                "https://raw.githubusercontent.com/davila7/claude-code-templates/main/cli-tool/components/hooks/{}",
-                entry.path
-            ),
-        };
+        let raw_url = format!(
+            "https://raw.githubusercontent.com/davila7/claude-code-templates/main/cli-tool/components/{type_slug}/{}{}",
+            entry.path,
+            if kind == CatalogKind::Skill {
+                "/SKILL.md"
+            } else {
+                ""
+            }
+        );
         out.push(CatalogItem {
             id: format!("aitmpl:{type_slug}:{}", entry.path),
             kind,
@@ -829,18 +972,26 @@ fn search_aitmpl(host: &Host, kind: CatalogKind, _query: &str) -> Result<Vec<Cat
             download_url: Some(raw_url),
             content: None,
             hook_preset: None,
+            provider: crate::model::default_catalog_provider(),
+            version: None,
         });
     }
     Ok(out)
 }
 
+/// The registry's index for a kind, when it was fetched a short while ago.
+fn cached_aitmpl_entries(host: &Host, type_slug: &str) -> Option<Vec<CompactCatalogEntry>> {
+    if host.is_fixture() {
+        return None;
+    }
+    let cache = AITMPL_CACHE.lock().ok()?;
+    let cached = cache.get(type_slug)?;
+    (cached.fetched_at.elapsed() < CACHE_TTL).then(|| cached.entries.clone())
+}
+
 fn load_aitmpl_entries(host: &Host, type_slug: &str) -> Result<Vec<CompactCatalogEntry>, String> {
-    if !host.is_fixture()
-        && let Ok(cache) = AITMPL_CACHE.lock()
-        && let Some(cached) = cache.get(type_slug)
-        && cached.fetched_at.elapsed() < CACHE_TTL
-    {
-        return Ok(cached.entries.clone());
+    if let Some(entries) = cached_aitmpl_entries(host, type_slug) {
+        return Ok(entries);
     }
 
     let url = format!("https://www.aitmpl.com/api/v1/catalog/{type_slug}.json");
@@ -891,6 +1042,8 @@ fn search_github_repos(
         CatalogKind::Skill => "claude skills",
         CatalogKind::Agent => "claude subagents OR agents",
         CatalogKind::Hook => "claude code hooks",
+        // Plugins are installed from marketplaces the tool knows, not from a file in a repository.
+        CatalogKind::Plugin => return Ok(Vec::new()),
     };
     let encoded = url_encode(&format!("{kind_hint} {query}"));
     let url =
@@ -942,14 +1095,21 @@ fn load_repo_paths(host: &Host, owner: &str, repo: &str) -> Result<Vec<String>, 
     Ok(blobs.into_iter().map(|b| b.path).collect())
 }
 
+/// The file list of a repository, when it was fetched a short while ago.
+fn cached_repo_blobs(host: &Host, owner: &str, repo: &str) -> Option<Vec<RepoBlob>> {
+    if host.is_fixture() {
+        return None;
+    }
+    let key = format!("{owner}/{repo}").to_lowercase();
+    let cache = TREE_CACHE.lock().ok()?;
+    let cached = cache.get(&key)?;
+    (cached.fetched_at.elapsed() < CACHE_TTL).then(|| cached.blobs.clone())
+}
+
 fn load_repo_blobs(host: &Host, owner: &str, repo: &str) -> Result<Vec<RepoBlob>, String> {
     let key = format!("{owner}/{repo}").to_lowercase();
-    if !host.is_fixture()
-        && let Ok(cache) = TREE_CACHE.lock()
-        && let Some(cached) = cache.get(&key)
-        && cached.fetched_at.elapsed() < CACHE_TTL
-    {
-        return Ok(cached.blobs.clone());
+    if let Some(blobs) = cached_repo_blobs(host, owner, repo) {
+        return Ok(blobs);
     }
 
     let url = format!("https://api.github.com/repos/{owner}/{repo}/git/trees/HEAD?recursive=1");
@@ -1009,6 +1169,8 @@ fn items_from_repo_paths(
     for path in paths {
         let lower = path.to_lowercase();
         match kind {
+            // A plugin is installed from a marketplace the tool knows, not from one file.
+            CatalogKind::Plugin => break,
             CatalogKind::Skill => {
                 if !lower.ends_with("/skill.md") && lower != "skill.md" {
                     continue;
@@ -1045,6 +1207,8 @@ fn items_from_repo_paths(
                     )),
                     content: None,
                     hook_preset: None,
+                    provider: crate::model::default_catalog_provider(),
+                    version: None,
                 });
             }
             CatalogKind::Agent => {
@@ -1098,6 +1262,8 @@ fn items_from_repo_paths(
                     )),
                     content: None,
                     hook_preset: None,
+                    provider: crate::model::default_catalog_provider(),
+                    version: None,
                 });
             }
             CatalogKind::Hook => {
@@ -1137,6 +1303,8 @@ fn items_from_repo_paths(
                     )),
                     content: None,
                     hook_preset: None,
+                    provider: crate::model::default_catalog_provider(),
+                    version: None,
                 });
             }
         }
@@ -1144,113 +1312,47 @@ fn items_from_repo_paths(
     out
 }
 
-/// Rank, filter, and deduplicate candidates against `query`.
-fn rank_and_filter(candidates: Vec<CatalogItem>, query: &str) -> Vec<CatalogItem> {
-    let q_tokens = tokenize(query);
-    if q_tokens.is_empty() {
-        return Vec::new();
+/// The words of catalog entries, cut once for searching.
+pub(crate) fn index_of(items: &[CatalogItem]) -> Index {
+    let mut index = Index::with_capacity(items.len());
+    for item in items {
+        let mut labels: Vec<&str> = vec![&item.category, &item.author];
+        labels.extend(item.tags.iter().map(String::as_str));
+        index.add(
+            &[&item.slug, &item.name],
+            &labels,
+            &item.description,
+            item.installs.unwrap_or(0),
+        );
     }
+    index
+}
 
-    let mut best_by_key: HashMap<(String, String), (f64, CatalogItem)> = HashMap::new();
-
-    for item in candidates {
-        let base_score = relevance_score(&item, &q_tokens);
-        if base_score <= 0.0 {
+/// The entries that match `query`, best first.
+///
+/// The matching and the order are the search engine's ([`crate::search`]).
+/// What is added here is what a catalog needs on top: the same entry found
+/// in two sources is shown once, and the list is cut to a length a person reads.
+pub(crate) fn top_hits(items: &[CatalogItem], index: &Index, query: &str) -> Vec<CatalogItem> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut ranked = Vec::new();
+    for hit in index.search(query) {
+        let item = &items[hit.index];
+        // Best first, so the first of two is the one to keep.
+        if !seen.insert((item.author.to_lowercase(), item.slug.to_lowercase())) {
             continue;
         }
-        let pop_bonus = item
-            .installs
-            .map(|n| ((n as f64) + 1.0).log10() * 8.0)
-            .unwrap_or(0.0);
-        let total = base_score + pop_bonus;
-
-        let dedup_key = (item.author.to_lowercase(), item.slug.to_lowercase());
-        match best_by_key.get_mut(&dedup_key) {
-            Some((existing_score, existing_item)) => {
-                if total > *existing_score {
-                    *existing_score = total;
-                    *existing_item = item;
-                }
-            }
-            None => {
-                best_by_key.insert(dedup_key, (total, item));
-            }
+        ranked.push(item.clone());
+        if ranked.len() >= MAX_RESULTS {
+            break;
         }
     }
-
-    let mut scored: Vec<(f64, CatalogItem)> = best_by_key.into_values().collect();
-    scored.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.1.name.cmp(&b.1.name))
-    });
-    scored
-        .into_iter()
-        .take(MAX_RESULTS)
-        .map(|(_, item)| item)
-        .collect()
+    ranked
 }
 
-fn relevance_score(item: &CatalogItem, q_tokens: &[String]) -> f64 {
-    let name_words = tokenize(&format!("{} {}", item.slug, item.name));
-    let meta_words = tokenize(&format!("{} {}", item.category, item.author));
-    let desc_words: HashSet<String> = tokenize(&item.description).into_iter().collect();
-
-    let mut score = 0.0;
-    for q in q_tokens {
-        let mut token_pts = 0.0;
-
-        if name_words.iter().any(|w| w == q) {
-            token_pts = 130.0;
-        } else if name_words.iter().any(|w| safe_word_match(w, q)) {
-            token_pts = 75.0;
-        } else if meta_words.iter().any(|w| safe_word_match(w, q)) {
-            token_pts = 45.0;
-        } else if desc_words.contains(q)
-            || (q.len() >= 4 && desc_words.iter().any(|w| safe_word_match(w, q)))
-        {
-            token_pts = 25.0;
-        }
-
-        // Every query word must match somewhere so multi-word queries stay relevant
-        // and unrelated fuzzy items from upstream APIs are discarded.
-        if token_pts == 0.0 {
-            return 0.0;
-        }
-        score += token_pts;
-    }
-
-    if item.slug.eq_ignore_ascii_case(&q_tokens.join("-")) {
-        score += 90.0;
-    }
-    score
-}
-
-/// Word-aware prefix/compound matching that avoids classic programming language traps
-/// like `"java"` matching `"javascript"` or `"c"` matching `"css"`.
-fn safe_word_match(word: &str, q: &str) -> bool {
-    if word == q {
-        return true;
-    }
-    if q == "java" && word.starts_with("javascript") {
-        return false;
-    }
-    if q.len() >= 4 && word.starts_with(q) {
-        return true;
-    }
-    // Allow compound words like `springboot` <-> `spring` or `boot`.
-    if q.len() >= 4 && word.len() >= 6 && word.ends_with(q) {
-        return true;
-    }
-    false
-}
-
-fn tokenize(text: &str) -> Vec<String> {
-    text.to_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
+/// Rank, filter, and deduplicate candidates against `query`.
+fn rank_and_filter(candidates: Vec<CatalogItem>, query: &str) -> Vec<CatalogItem> {
+    top_hits(&candidates, &index_of(&candidates), query)
 }
 
 /// The most files a hook brings along.
@@ -1701,6 +1803,8 @@ mod tests {
             download_url: None,
             content: None,
             hook_preset: None,
+            provider: crate::model::default_catalog_provider(),
+            version: None,
         };
         let detail = fetch_catalog_detail(&host, &skill_item).unwrap();
         assert_eq!(
@@ -1737,7 +1841,9 @@ mod tests {
             download_url: Some("https://raw.githubusercontent.com/davila7/claude-code-templates/main/cli-tool/components/hooks/automation/build-on-change.json".to_string()),
             content: None,
             hook_preset: None,
-        };
+provider: crate::model::default_catalog_provider(),
+ version: None,
+};
         let hook_detail = fetch_catalog_detail(&host, &hook_item).unwrap();
         let preset = hook_detail.hook_preset.unwrap();
         assert_eq!(preset.event, "PostToolUse");
@@ -1767,6 +1873,8 @@ mod tests {
             download_url: Some(format!("{HOOKS}{path}")),
             content: None,
             hook_preset: None,
+            provider: crate::model::default_catalog_provider(),
+            version: None,
         }
     }
 

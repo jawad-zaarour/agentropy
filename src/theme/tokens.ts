@@ -43,6 +43,14 @@ export interface ThemeTokens {
   /** Project-local scope. */
   teal: string;
   tealSoft: string;
+  /**
+   * The colours of a chart's marks, in a fixed order: the first series is
+   * always `series1`. They are picked to be told apart by colour-blind
+   * readers too, and are never used for text.
+   */
+  series1: string;
+  series2: string;
+  series3: string;
 }
 
 export const THEMES: Record<ThemeName, ThemeTokens> = {
@@ -69,6 +77,9 @@ export const THEMES: Record<ThemeName, ThemeTokens> = {
     violetSoft: "#EFE8FE",
     teal: "#0F6B64",
     tealSoft: "#DBF3F0",
+    series1: "#2A78D6",
+    series2: "#EB6834",
+    series3: "#1BAF7A",
   },
   dark: {
     bg: "#0A0A0B",
@@ -93,6 +104,9 @@ export const THEMES: Record<ThemeName, ThemeTokens> = {
     violetSoft: "#2A1F4D",
     teal: "#5EEAD4",
     tealSoft: "#0E2F2B",
+    series1: "#3987E5",
+    series2: "#D95926",
+    series3: "#199E70",
   },
 };
 
@@ -122,6 +136,9 @@ const CSS_VARIABLES: Record<keyof ThemeTokens, string> = {
   violetSoft: "--violet-soft",
   teal: "--teal",
   tealSoft: "--teal-soft",
+  series1: "--series-1",
+  series2: "--series-2",
+  series3: "--series-3",
 };
 
 const THEME_KEY = "agentropy.theme";
