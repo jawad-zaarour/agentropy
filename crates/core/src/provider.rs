@@ -1,15 +1,28 @@
-//! The provider interface: one tool family is one self-contained module.
+//! The provider interface: one tool is one self-contained module.
 
-use crate::catalog::Reach;
+use crate::catalog::{NO_PLUGINS, Reach};
 use crate::host::{Host, ReadError};
 use crate::model::{
-    Body, Capabilities, CatalogDetail, CatalogItem, Detection, Entity, Page, ProviderInfo,
-    RunningInstance, Scan, ScanRequest, Template, WatchPath,
+    Body, Capabilities, CatalogDetail, CatalogItem, Detection, Entity, HookInput, McpEditDraft,
+    Page, ProviderInfo, RunningInstance, Scan, ScanRequest, Scope, SessionFrom, SessionPage,
+    Template, WatchPath,
 };
 use crate::providers::claude::ClaudeProvider;
+use crate::providers::{antigravity, codex};
 use crate::safety::{Change, ChangePlan, OwnedPaths, PlanError};
+use crate::transfer::Portable;
 
-/// One tool family (for example "Claude": the Claude Code CLI and the Claude
+/// Where something handed over from another tool is to go.
+#[derive(Clone, Copy, Debug)]
+pub struct Landing<'a> {
+    pub scope: Scope,
+    pub project: Option<&'a str>,
+    /// The name to give it. `None`: the name it has.
+    pub new_name: Option<&'a str>,
+    pub overwrite: bool,
+}
+
+/// One tool (for example "Claude": the Claude Code CLI and the Claude
 /// desktop app).
 ///
 /// Providers never change anything themselves. To change something they
@@ -24,12 +37,59 @@ pub trait Provider: Send + Sync {
     /// Per item kind: can it be read, created, edited, deleted?
     fn capabilities(&self) -> Capabilities;
 
-    /// Everything this provider can find. Must return partial results rather
-    /// than fail: problems go into `Scan::diagnostics`.
+    /// Everything this provider can find, the inside of the project folders
+    /// it names included. Must return partial results rather than fail:
+    /// problems go into `Scan::diagnostics`.
     fn scan(&self, host: &Host, request: &ScanRequest) -> Scan;
 
-    /// Heavy content on demand: a file's text, one page of a transcript.
+    /// What this provider's own places hold inside the project folders that
+    /// other tools named and this one did not. `projects` are the folders as
+    /// they were recorded. A project one tool has worked in often holds what
+    /// another tool reads: a skill copied to Codex shows up there even if
+    /// Codex never ran in it. The folders are the other tools' to report:
+    /// only what is in them is listed here.
+    fn scan_projects(&self, _host: &Host, _projects: &[String]) -> Scan {
+        Scan::default()
+    }
+
+    /// Heavy content on demand: a file's text.
     fn read(&self, host: &Host, entity: &Entity, page: Page) -> Result<Body, ReadError>;
+
+    /// One page of a session's conversation, shortened and masked for reading.
+    fn read_session(
+        &self,
+        _host: &Host,
+        _entity: &Entity,
+        _from: SessionFrom,
+    ) -> Result<SessionPage, ReadError> {
+        Err(ReadError::Unsupported(
+            "Conversations of this tool cannot be read yet.".to_string(),
+        ))
+    }
+
+    /// What the form for changing an MCP server starts from: names, never values.
+    fn mcp_draft(
+        &self,
+        _host: &Host,
+        _entity: &Entity,
+        _entities: &[Entity],
+    ) -> Result<McpEditDraft, ReadError> {
+        Err(ReadError::Unsupported(
+            "MCP servers of this tool cannot be changed here yet.".to_string(),
+        ))
+    }
+
+    /// What the form for changing a hook starts from.
+    fn hook_draft(
+        &self,
+        _host: &Host,
+        _entity: &Entity,
+        _entities: &[Entity],
+    ) -> Result<HookInput, ReadError> {
+        Err(ReadError::Unsupported(
+            "Hooks of this tool cannot be changed here yet.".to_string(),
+        ))
+    }
 
     /// Turn a requested change into a list of operations. A dry run by
     /// design: it may ask the tool what it *would* do, but changes nothing.
@@ -40,6 +100,33 @@ pub trait Provider: Send + Sync {
         change: &Change,
         entities: &[Entity],
     ) -> Result<ChangePlan, PlanError>;
+
+    /// One of this tool's items in a form another tool can take: what it
+    /// says, without how this tool happens to write it down.
+    fn export(
+        &self,
+        _host: &Host,
+        _entity: &Entity,
+        _entities: &[Entity],
+    ) -> Result<Portable, PlanError> {
+        Err(PlanError::Unsupported(
+            "This kind of item cannot be copied to another tool yet.".to_string(),
+        ))
+    }
+
+    /// The plan that writes something handed over from another tool into
+    /// this tool's own place and form.
+    fn import(
+        &self,
+        _host: &Host,
+        _item: &Portable,
+        _landing: Landing<'_>,
+        _entities: &[Entity],
+    ) -> Result<ChangePlan, PlanError> {
+        Err(PlanError::Unsupported(
+            "This tool cannot take this kind of item from another tool yet.".to_string(),
+        ))
+    }
 
     /// What belongs to the tool: its data folders, and the tool's own files
     /// inside the projects found by the scan. The executor refuses to copy,
@@ -80,12 +167,12 @@ pub trait Provider: Send + Sync {
         _query: &str,
         _reach: Reach,
     ) -> Result<Vec<CatalogItem>, String> {
-        Err("This tool has no plugins to offer.".to_string())
+        Err(NO_PLUGINS.to_string())
     }
 
     /// What is known about one plugin of the catalog before it is installed.
     fn plugin_detail(&self, _host: &Host, _item: &CatalogItem) -> Result<CatalogDetail, String> {
-        Err("This tool has no plugins to offer.".to_string())
+        Err(NO_PLUGINS.to_string())
     }
 }
 
@@ -95,10 +182,15 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Every provider built into this version.
+    /// Every provider built into this version. The order is the order tools
+    /// are shown in, and decides who lists a file that several tools read.
     pub fn builtin() -> Registry {
         Registry {
-            providers: vec![Box::new(ClaudeProvider)],
+            providers: vec![
+                Box::new(ClaudeProvider),
+                codex::provider(),
+                antigravity::provider(),
+            ],
         }
     }
 

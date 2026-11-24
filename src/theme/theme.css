@@ -12,6 +12,7 @@
   --color-line-strong: var(--line-strong);
   --color-primary: var(--primary);
   --color-on-primary: var(--on-primary);
+  --color-accent-on-primary: var(--accent-on-primary);
   --color-accent: var(--accent);
   --color-accent-soft: var(--accent-soft);
   --color-success: var(--success);
@@ -58,6 +59,7 @@
   --line-strong: #858582;
   --primary: #0a0a0a;
   --on-primary: #ffffff;
+  --accent-on-primary: #84adff;
   --accent: #1d4ed8;
   --accent-soft: #e6edfe;
   --success: #166534;

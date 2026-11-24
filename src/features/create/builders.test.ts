@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { Entity } from "../../lib/api";
+import type { Entity, Kind } from "../../lib/api";
+import { KIND_META } from "../../lib/kinds";
 import { sampleInventory, samplePopularCatalog, sampleSearchCatalog } from "../../lib/sample";
 import { deleteWording } from "../changes/DeleteDialog";
 import { buildAgentMarkdown, buildRuleMarkdown, buildSkillMarkdown, findExisting, findExistingFile, nameProblem, slugNote, toSlug } from "./builders";
@@ -161,6 +162,18 @@ describe("catalog & hook support", () => {
     const hook = sampleInventory().entities.find((e) => e.kind === "hook");
     expect(hook).toBeDefined();
     expect(deleteWording(hook!).confirm).toBe("Remove hook");
+  });
+
+  it("names what is removed: only a project's dialog speaks of a project's records", () => {
+    const some = sampleInventory().entities[0];
+    for (const kind of Object.keys(KIND_META) as Kind[]) {
+      if (KIND_META[kind].remove === null) {
+        continue;
+      }
+      const wording = deleteWording({ ...some, kind });
+      expect(wording.title === "Delete project records", kind).toBe(kind === "project");
+    }
+    expect(deleteWording({ ...some, kind: "command" })).toMatchObject({ title: "Delete command", confirm: "Delete command" });
   });
 
   it("lists the most installed registry entries first when nothing is typed", () => {

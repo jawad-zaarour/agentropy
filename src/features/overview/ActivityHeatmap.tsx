@@ -11,6 +11,8 @@ interface ActivityHeatmapProps {
   nowMs: number;
   /** When given, a day with sessions can be chosen (click, Enter or Space). */
   onSelectDay?: (day: ActivityDay) => void;
+  /** Claude Code's sessions are among those counted: it is the tool that deletes its old ones by itself. */
+  withClaude?: boolean;
   className?: string;
 }
 
@@ -41,7 +43,7 @@ function Mark({ level }: { level: number }) {
  * week, one square per day. The same facts are written out in a sentence, in
  * the legend and in each square's name.
  */
-export function ActivityHeatmap({ entities, nowMs, onSelectDay, className = "" }: ActivityHeatmapProps) {
+export function ActivityHeatmap({ entities, nowMs, onSelectDay, withClaude = true, className = "" }: ActivityHeatmapProps) {
   const grid = useMemo(() => buildActivity(entities, nowMs), [entities, nowMs]);
   const projectNames = useMemo(() => {
     const names = new Map<string, string>();
@@ -109,7 +111,7 @@ export function ActivityHeatmap({ entities, nowMs, onSelectDay, className = "" }
     <Card title="Activity" icon={CalendarDays} description={`Sessions per day, last ${ACTIVITY_WEEKS} weeks`} className={className}>
       {!anySession ? (
         <EmptyState icon={CalendarDays} title="No sessions yet">
-          Run Claude Code in a folder, then rescan. Each day you work shows up here.
+          Run one of your AI tools in a folder, then rescan. Each day you work shows up here.
         </EmptyState>
       ) : (
         <div className="flex flex-wrap items-start gap-x-10 gap-y-4 p-4">
@@ -212,8 +214,14 @@ export function ActivityHeatmap({ entities, nowMs, onSelectDay, className = "" }
               </ul>
             )}
             <p className="max-w-prose text-dim">
-              A session counts on the day it started and on the day it was last active. Only sessions still on disk are counted: Claude Code deletes old
-              transcripts (the <code className="text-fg">cleanupPeriodDays</code> setting), so earlier work is missing.
+              A session counts on the day it started and on the day it was last active. Only sessions still on disk are counted
+              {withClaude ? (
+                <>
+                  : Claude Code deletes old transcripts (the <code className="text-fg">cleanupPeriodDays</code> setting), so earlier work is missing.
+                </>
+              ) : (
+                "."
+              )}
               {oldest !== null && ` The oldest session on disk started on ${oldest}.`}
               {grid.earlier > 0 && ` ${plural(grid.earlier, "session")} on disk ${grid.earlier === 1 ? "is" : "are"} older than this calendar goes back.`}
             </p>

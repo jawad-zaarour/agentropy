@@ -37,9 +37,10 @@ import { formatBytes, KIND_LABEL, KIND_ONE, KIND_ORDER, SCOPE_LABEL } from "../l
 import { CATALOG_KINDS, CREATE_KINDS, type CreateTarget, KIND_META } from "../lib/kinds";
 import { revealLabel } from "../lib/platform";
 import { indexOverrides } from "../lib/precedence";
+import { installedTools, readBy, scopeInventory, sharesOf, toolsOf, toolWord } from "../lib/tools";
 import { usageByEntity } from "../lib/usage";
-import { findCreated } from "./created";
-import { useDuplicates, useInventory, useNarrow, useRoute, useStoredFlag, useThemeMode, useTrash } from "./hooks";
+import { findCreated, toolNamedBy } from "./created";
+import { useDuplicates, useInventory, useNarrow, useRoute, useStoredFlag, useStoredText, useThemeMode, useTrash } from "./hooks";
 import { currentView, HOME, listOf, type View } from "./routes";
 import { Sidebar } from "./Sidebar";
 import { BASE_HINTS, MAP_HINTS, StatusBar } from "./StatusBar";
@@ -54,7 +55,7 @@ const CreateDialogs = lazy(() => import("../features/create/CreateDialogs"));
 
 type Prompt =
   | { type: "enable-editing"; nextAction?: () => void; onCancel?: () => void }
-  | { type: "delete"; entity: Entity }
+  | { type: "delete"; entity: Entity; provider?: string }
   | { type: "plan"; title: string; subject: string; change: Change }
   | { type: "delete-forever"; entry: TrashEntry };
 
@@ -96,7 +97,15 @@ export default function App() {
   const [mapReveal, setMapReveal] = useState<string | null>(null);
   /** Where the catalog installs by default: set when it was opened from a project. */
   const [installTarget, setInstallTarget] = useState<CreateTarget | null>(null);
+  /** The tool the catalog installs for by default: set when it was opened from a dialog for that tool. */
+  const [installTool, setInstallTool] = useState<string | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useStoredFlag("sidebarCollapsed", false);
+  /** The tool the screens are narrowed to. Empty, or a tool that is gone: every tool. */
+  const [toolId, setToolId] = useStoredText("tool", "");
+  const tools = useMemo(() => installedTools(inventory), [inventory]);
+  const tool = useMemo(() => tools.find((item) => item.id === toolId) ?? null, [tools, toolId]);
+  /** What the screens show. Dialogs and the search still see every tool's things. */
+  const shown = useMemo(() => (inventory ? scopeInventory(inventory, tool) : null), [inventory, tool]);
   const narrow = useNarrow(NARROW_WIDTH);
   const filterRef = useRef<HTMLInputElement>(null);
   const newMenu = useMenu();
@@ -241,22 +250,42 @@ export default function App() {
     });
   }
 
-  async function afterDelete(entity: Entity, receipt: Receipt) {
+  async function afterDelete(entity: Entity, receipt: Receipt, provider?: string) {
     setPrompt(null);
     const [result] = await refreshAll();
     // The scan took a moment: act on the screen the user is on now.
     const now = currentView();
+    const one = KIND_ONE[entity.kind];
+    const its = toolWord(tools.find((item) => item.id === (provider ?? entity.provider)));
+    if (entity.kind === "project") {
+      // A project stays listed while another tool keeps records of it, or while it holds something:
+      // what counts is that the records that were to go are gone.
+      const after = result?.entities.find((item) => item.id === entity.id);
+      const shares = after ? sharesOf(after) : {};
+      const left = provider ? (shares[provider]?.sessions ?? 0) : Object.values(shares).reduce((sum, share) => sum + share.sessions, 0);
+      const whose = provider ? `${its}'s` : "the tools'";
+      const kept =
+        receipt.trashId === null ? "There was nothing to keep a copy of." : `A copy (${formatBytes(receipt.keptBytes)}) is in the trash for 30 days.`;
+      setNotice({
+        tone: left > 0 ? "warn" : "ok",
+        text:
+          left > 0
+            ? `Not all of ${whose} records of ${entity.name} could be removed: ${left} session(s) are still there. Rescan with F5.`
+            : `Removed ${whose} records of ${entity.name}. ${kept}`,
+        actions: followUps(null, receipt),
+      });
+      return;
+    }
     if (now.type === "kind" && now.selected === entity.id) {
       navigate({ ...now, selected: null });
     }
     const stillListed = result?.entities.some((item) => item.id === entity.id) ?? false;
-    const one = KIND_ONE[entity.kind];
     const actions = followUps(null, receipt);
     if (stillListed) {
       const said = receipt.toolOutput.trim();
       setNotice({
         tone: "warn",
-        text: `The ${one} ${entity.name} is still listed after the change.${said ? ` Claude Code said: ${said}` : " Rescan with F5."}`,
+        text: `The ${one} ${entity.name} is still listed after the change.${said ? ` ${its} said: ${said}` : " Rescan with F5."}`,
         actions,
       });
       return;
@@ -269,10 +298,10 @@ export default function App() {
     const kept =
       receipt.trashId === null ? "There was nothing to keep a copy of." : `A copy (${formatBytes(receipt.keptBytes)}) is in the trash for 30 days.`;
     const done =
-      entity.kind === "project"
-        ? `Removed Claude Code's records of ${entity.name}.`
-        : entity.kind === "mcp-server"
-          ? `Claude Code removed the server ${entity.name}.`
+      entity.kind === "mcp-server"
+          ? entity.provider === "claude"
+            ? `Claude Code removed the server ${entity.name}.`
+            : `Removed the server ${entity.name} from ${its}'s settings.`
           : entity.kind === "hook"
             ? `Removed the hook ${entity.name}.`
             : `Moved the ${one} ${entity.name} to the trash.`;
@@ -285,11 +314,16 @@ export default function App() {
     const [result] = await refreshAll();
     setReloadToken((token) => token + 1);
 
-    const created = result ? findCreated(change, before, result.entities) : null;
+    const created = result ? findCreated(change, before, result.entities, tools) : null;
     // The scan took a moment, and the user may have moved on: act on the screen they are on now.
     const now = currentView();
-    const inItsList = created !== null && now.type === "kind" && now.kind === created.kind;
-    if (created && now.type === "map") {
+    // With the screens narrowed to one tool, an item made for another is not on them: it is not
+    // selected in a list that does not show it. The notice offers to go to where it is.
+    const elsewhere = created !== null && tool !== null && !readBy(created, tool);
+    const inItsList = created !== null && !elsewhere && now.type === "kind" && now.kind === created.kind;
+    if (created && elsewhere) {
+      // Nothing to select here.
+    } else if (created && now.type === "map") {
       // Show the new item where it was added: on the map.
       setMapReveal(created.id);
     } else if (created && now.type === "kind" && inItsList) {
@@ -297,7 +331,19 @@ export default function App() {
       navigate({ ...now, project: now.project === created.project ? now.project : null, selected: created.id });
     }
     const actions = followUps(created, receipt) ?? [];
-    if (created && !inItsList && now.type !== "map") {
+    if (created && elsewhere) {
+      const readers = toolsOf(created, tools);
+      const its = readers.find((item) => item.id === toolNamedBy(change)) ?? readers[0];
+      if (its) {
+        actions.unshift({
+          label: `Show in ${its.name}`,
+          run: () => {
+            setToolId(its.id);
+            showInList(created);
+          },
+        });
+      }
+    } else if (created && !inItsList && now.type !== "map") {
       actions.unshift({ label: `Open in ${KIND_LABEL[created.kind].toLowerCase()}`, run: () => showInList(created) });
     }
     if (change.change === "delete") {
@@ -368,9 +414,10 @@ export default function App() {
     navigate({ type: "map", focus: null });
   }
 
-  function discover(kind: CatalogKind, target?: CreateTarget) {
+  function discover(kind: CatalogKind, target?: CreateTarget, toolId?: string) {
     setModal(null);
     setInstallTarget(target ?? null);
+    setInstallTool(toolId ?? null);
     navigate({ type: "discover", kind });
   }
 
@@ -388,18 +435,23 @@ export default function App() {
     const kinds = new Set(chosen.map((entity) => entity.kind));
     const [only] = kinds;
     const subject = kinds.size === 1 ? `${chosen.length} ${KIND_LABEL[only].toLowerCase()}` : `${chosen.length} items`;
-    submitChange("Delete", subject, { change: "delete", entityIds: chosen.map((entity) => entity.id) });
+    // With the screens narrowed to a tool, a project loses that tool's records and no other's.
+    submitChange("Delete", subject, { change: "delete", entityIds: chosen.map((entity) => entity.id), ...(tool ? { provider: tool.id } : {}) });
   }
 
   const bench: Workbench = {
     editing,
+    tools,
+    tool,
     navigate,
     create: (kind, target) => setModal({ type: "create", kind, target }),
     discover,
     editMcp: (entity) => setModal({ type: "edit-mcp", entity }),
     editHook: (entity) => setModal({ type: "edit-hook", entity }),
     copy: (entity) => setModal({ type: "copy", entity }),
-    remove: (entity) => withEditing(() => setPrompt({ type: "delete", entity })),
+    // A project is every tool's: with the screens narrowed to one, it is that tool's records that go,
+    // whether the removal was asked for in a menu, with the Delete key or on the map.
+    remove: (entity, toolId) => withEditing(() => setPrompt({ type: "delete", entity, provider: toolId ?? (entity.kind === "project" ? tool?.id : undefined) })),
     removeMany,
     reveal: (entityId) => void reveal(entityId),
     showInMap,
@@ -420,13 +472,15 @@ export default function App() {
     }
     return names;
   }, [inventory]);
-  const grouper = useMemo(() => (inventory ? makeGrouper(inventory) : undefined), [inventory]);
+  const grouper = useMemo(() => (shown ? makeGrouper(shown) : undefined), [shown]);
+  // Duplicates are looked for among Claude Code's skills: with another tool chosen there are none to show.
+  const duplicateGroups = useMemo(() => (tool === null || tool.id === "claude" ? duplicates.groups : []), [tool, duplicates.groups]);
   const duplicateIds = useMemo(
-    () => new Set(duplicates.groups.flatMap((group) => group.members.map((member) => member.entityId))),
-    [duplicates.groups],
+    () => new Set(duplicateGroups.flatMap((group) => group.members.map((member) => member.entityId))),
+    [duplicateGroups],
   );
-  const usage = useMemo(() => usageByEntity(inventory?.entities ?? []), [inventory]);
-  const overrides = useMemo(() => indexOverrides(inventory?.entities ?? []), [inventory]);
+  const usage = useMemo(() => usageByEntity(shown?.entities ?? []), [shown]);
+  const overrides = useMemo(() => indexOverrides(shown?.entities ?? []), [shown]);
 
   /** Where "New" puts things: the project a list is narrowed to, when it is. */
   const contextTarget: CreateTarget | undefined =
@@ -547,6 +601,7 @@ export default function App() {
   })();
 
   function screen() {
+    const inventory = shown;
     if (inventory === null) {
       return scanState.phase === "error" ? (
         <EmptyState
@@ -571,9 +626,9 @@ export default function App() {
     }
     switch (view.type) {
       case "overview":
-        return <Overview inventory={inventory} duplicates={duplicates.groups} usage={usage} overrides={overrides} />;
+        return <Overview inventory={inventory} duplicates={duplicateGroups} usage={usage} overrides={overrides} />;
       case "duplicates":
-        return <DuplicatesView groups={duplicates.groups} loading={duplicates.loading} onRefresh={() => void refreshDuplicates()} />;
+        return <DuplicatesView groups={duplicateGroups} loading={duplicates.loading} onRefresh={() => void refreshDuplicates()} />;
       case "trash":
         return (
           <TrashView
@@ -599,7 +654,13 @@ export default function App() {
       case "discover":
         return (
           <Suspense fallback={<ScreenLoading />}>
-            <DiscoverView kind={view.kind} onKind={(kind) => navigate({ type: "discover", kind })} entities={inventory.entities} target={installTarget} />
+            <DiscoverView
+              kind={view.kind}
+              onKind={(kind) => navigate({ type: "discover", kind })}
+              entities={entities}
+              target={installTarget}
+              toolId={installTool ?? tool?.id ?? null}
+            />
           </Suspense>
         );
       case "kind":
@@ -624,7 +685,7 @@ export default function App() {
             projectNames={projectNames}
             usage={usage}
             grouper={grouper ?? makeGrouper(inventory)}
-            duplicateCount={duplicates.groups.length}
+            duplicateCount={duplicateGroups.length}
             filterRef={filterRef}
             reloadToken={reloadToken}
           />
@@ -632,6 +693,12 @@ export default function App() {
     }
   }
 
+  const duplicateCount = duplicateGroups.length;
+  // The status bar counts what the screens show.
+  const shownState =
+    scanState.phase === "done" && shown && tool
+      ? { ...scanState, items: shown.entities.length, bytes: shown.disk.reduce((sum, entry) => sum + entry.bytes, 0) }
+      : scanState;
   const collapsed = narrow || sidebarCollapsed;
   const entities = inventory?.entities ?? [];
 
@@ -647,9 +714,12 @@ export default function App() {
         </a>
 
         <Sidebar
-          inventory={inventory}
+          inventory={shown}
+          tools={tools}
+          tool={tool}
+          onTool={(next) => setToolId(next ?? "")}
           trashCount={trash.entries.length}
-          duplicateCount={duplicates.groups.length}
+          duplicateCount={duplicateCount}
           view={view}
           onView={navigate}
           onOpenPalette={() => setPaletteOpen(true)}
@@ -664,7 +734,12 @@ export default function App() {
             icon={here.icon}
             title={here.title}
             crumb={here.crumb}
-            badge={isTauri() ? null : <Badge tone="warn">Sample data</Badge>}
+            badge={
+              <>
+                {tool && <Badge>{tool.name}</Badge>}
+                {!isTauri() && <Badge tone="warn">Sample data</Badge>}
+              </>
+            }
             scanning={scanState.phase === "scanning"}
             onRescan={() => void refreshAll()}
             editing={editing}
@@ -675,7 +750,7 @@ export default function App() {
             {screen()}
           </main>
           <StatusBar
-            state={scanState}
+            state={shownState}
             hints={view.type === "map" ? MAP_HINTS : BASE_HINTS}
             changedOnDisk={changedOnDisk}
             onRescan={() => void refreshAll()}
@@ -726,7 +801,12 @@ export default function App() {
         )}
 
         {prompt?.type === "delete" && (
-          <DeleteDialog entity={prompt.entity} onClose={() => setPrompt(null)} onDone={(entity, receipt) => void afterDelete(entity, receipt)} />
+          <DeleteDialog
+            entity={prompt.entity}
+            provider={prompt.provider}
+            onClose={() => setPrompt(null)}
+            onDone={(entity, receipt) => void afterDelete(entity, receipt, prompt.provider)}
+          />
         )}
 
         {prompt?.type === "plan" && (

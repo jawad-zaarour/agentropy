@@ -1,5 +1,6 @@
 import { ChartNoAxesGantt, Info, Maximize2, MessagesSquare, Minimize2, RefreshCw } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useWorkbench } from "../../app/workbench";
 import { Badge } from "../../components/ui/Badge";
 import { Button, IconButton } from "../../components/ui/Button";
 import { Eyebrow } from "../../components/ui/Card";
@@ -9,12 +10,15 @@ import { errorText, readSession, readSessionBefore, type SessionPage } from "../
 import { plural } from "../../lib/format";
 import { entryMatches, SessionMessages } from "./SessionMessages";
 import { firstPage, type Loaded, morePages, nextCursor, type Order, readShare } from "./sessionPages";
+import { SpeakerContext, speakerOf } from "./sessionParts";
 import { SessionTimeline } from "./SessionTimeline";
 import { type Exchange, exchangesOf, totalsOf } from "./timeline";
 
 interface SessionReaderProps {
   /** The session to read: an item of the last scan. */
   entityId: string;
+  /** The tool the session belongs to. Left out: Claude. */
+  provider?: string;
   /** Changes when the files may have changed: the conversation is read again. */
   reloadToken?: number;
   /** The conversation has the whole width of the window. */
@@ -90,7 +94,9 @@ function exchangeMatches(exchange: Exchange, needle: string, openerOnly: boolean
  * A session's conversation, a page at a time: what was typed, what Claude
  * answered, the tools that ran in between, and how long each took. Read-only.
  */
-export function SessionReader({ entityId, reloadToken = 0, wide = false, onToggleWide }: SessionReaderProps) {
+export function SessionReader({ entityId, provider, reloadToken = 0, wide = false, onToggleWide }: SessionReaderProps) {
+  const { tools } = useWorkbench();
+  const speaker = useMemo(() => speakerOf(provider, tools.find((tool) => tool.id === provider)?.name), [provider, tools]);
   const [view, setView] = useRemembered<View>("agentropy.session.view", "timeline", ["timeline", "messages"]);
   const [order, setOrder] = useRemembered<Order>("agentropy.session.order", "newest", ["newest", "oldest"]);
   const [mine, setMine] = useRemembered<"yes" | "no">("agentropy.session.onlyMine", "no", ["yes", "no"]);
@@ -263,9 +269,13 @@ export function SessionReader({ entityId, reloadToken = 0, wide = false, onToggl
       {shown.length > 0 &&
         (view === "timeline" ? (
           // What is open is named by places, which mean something else in the other order.
-          <SessionTimeline key={order} exchanges={shown} totals={totals} complete={!more} anchorOf={anchorOf} cutFirst={cutFirst} />
+          <SpeakerContext.Provider value={speaker}>
+            <SessionTimeline key={order} exchanges={shown} totals={totals} complete={!more} anchorOf={anchorOf} cutFirst={cutFirst} />
+          </SpeakerContext.Provider>
         ) : (
-          <SessionMessages key={order} exchanges={shown} needle={needle} onlyMine={onlyMine} anchorOf={anchorOf} cutFirst={cutFirst} />
+          <SpeakerContext.Provider value={speaker}>
+            <SessionMessages key={order} exchanges={shown} needle={needle} onlyMine={onlyMine} anchorOf={anchorOf} cutFirst={cutFirst} />
+          </SpeakerContext.Provider>
         ))}
 
       {error !== null && (
@@ -310,7 +320,7 @@ export function SessionReader({ entityId, reloadToken = 0, wide = false, onToggl
       <p className="mt-4 flex gap-2 rounded-md bg-raised px-3 py-2 text-xs text-dim">
         <Info size={13} aria-hidden="true" className="mt-0.5 shrink-0" />
         <span>
-          Claude Code keeps conversations in an internal format that can change with any release, so this view may miss things. Tool calls are
+          {speaker.program} keeps conversations in a format of its own that can change with any release, so this view may miss things. Tool calls are
           shortened and thinking is left out. Times are the ones the transcript records. Keys and passwords are masked where they can be
           recognised; a secret typed into the conversation as plain words is shown as written.
         </span>

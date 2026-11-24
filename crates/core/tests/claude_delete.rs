@@ -275,8 +275,106 @@ fn has_session(inventory: &Inventory, id_prefix: &str) -> bool {
 fn plan_delete(host: &Host, inventory: &Inventory, id: &str) -> Result<ChangePlan, PlanError> {
     let change = Change::Delete {
         entity_ids: vec![id.to_string()],
+        provider: None,
     };
     ClaudeProvider.plan(host, &change, &inventory.entities)
+}
+
+/// Codex worked in a folder Claude Code knows: its session is listed for the
+/// project too, in Codex's own store.
+fn add_a_codex_session(sandbox: &Sandbox, folder: &str) -> PathBuf {
+    let rollout = sandbox
+        .root
+        .join("home")
+        .join(".codex")
+        .join("sessions")
+        .join("2026")
+        .join("11")
+        .join("12")
+        .join("rollout-2026-11-12T09-00-00-one.jsonl");
+    fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+    let lines = [
+        serde_json::json!({ "timestamp": "2026-11-12T09:00:00.000Z", "type": "session_meta", "payload": { "id": "codex-one", "cwd": folder } }),
+        serde_json::json!({ "timestamp": "2026-11-12T09:00:01.000Z", "type": "event_msg", "payload": { "type": "task_started" } }),
+    ];
+    fs::write(&rollout, lines.map(|line| format!("{line}\n")).concat()).unwrap();
+    rollout
+}
+
+/// A project is one item for every tool that works in it, and its size is the
+/// sum of theirs. A plan of Claude Code's counts what Claude Code keeps.
+#[test]
+fn a_plan_for_several_projects_counts_only_what_claude_code_keeps_of_them() {
+    let kept_line = |sandbox: &Sandbox| {
+        let host = sandbox.host();
+        let inventory = sandbox.scan(&host);
+        let change = Change::Delete {
+            entity_ids: vec![
+                project(&inventory, "gone").id.clone(),
+                project(&inventory, "app").id.clone(),
+            ],
+            provider: None,
+        };
+        let plan = ClaudeProvider
+            .plan(&host, &change, &inventory.entities)
+            .unwrap();
+        plan.steps
+            .iter()
+            .find(|step| step.starts_with("What is removed"))
+            .cloned()
+            .unwrap_or_else(|| panic!("no size in {:?}", plan.steps))
+    };
+    let claude_alone = kept_line(&Sandbox::new());
+
+    // Claude Code has only an entry for `gone`; Codex has a session there.
+    let shared = Sandbox::new();
+    add_a_codex_session(&shared, "C:\\work\\gone");
+    let host = shared.host();
+    let gone_size = project(&shared.scan(&host), "gone").size_bytes;
+    assert!(gone_size > 0, "the project counts the other tool's session");
+    assert_eq!(kept_line(&shared), claude_alone);
+}
+
+#[test]
+fn what_another_tool_keeps_of_a_project_is_not_claude_codes_to_remove() {
+    let sandbox = Sandbox::new();
+    let rollout = add_a_codex_session(&sandbox, "C:\\work\\app");
+    let host = sandbox.host();
+    let inventory = sandbox.scan(&host);
+    let app = project(&inventory, "app");
+    assert!(
+        inventory.entities.iter().any(|entity| {
+            entity.kind == Kind::Session
+                && entity.provider == "codex"
+                && entity.project == app.project
+        }),
+        "the other tool's session is listed for the project"
+    );
+
+    // Claude Code's records are planned as they are on a machine with Claude
+    // Code alone: the other tool's session is neither kept nor removed.
+    let plan = plan_delete(&host, &inventory, &app.id).unwrap();
+    assert!(
+        plan.steps[0].contains("Keep a copy of 1 session(s)"),
+        "{:?}",
+        plan.steps
+    );
+    let [FileOp::Backup { path: kept_folder }, FileOp::RunTool { .. }] = plan.ops.as_slice() else {
+        panic!("unexpected operations: {:?}", plan.ops);
+    };
+    assert_eq!(Path::new(kept_folder), sandbox.folder("C--work-app"));
+
+    let executor = sandbox.executor();
+    executor.set_read_only(false);
+    apply(&executor, &host, &plan).unwrap();
+    assert!(rollout.is_file(), "Codex's session is where it was");
+    let after = sandbox.scan(&host);
+    assert!(
+        after
+            .entities
+            .iter()
+            .any(|entity| entity.kind == Kind::Session && entity.provider == "codex")
+    );
 }
 
 #[test]
@@ -510,21 +608,24 @@ fn nothing_to_do_and_unsupported_requests_say_so() {
         other => panic!("expected nothing to do, got {other:?}"),
     }
 
-    // Kinds with no delete yet say so.
-    for kind in [Kind::Command, Kind::Setting] {
-        let item = inventory.entities.iter().find(|e| e.kind == kind).unwrap();
-        assert!(
-            matches!(
-                plan_delete(&host, &inventory, &item.id),
-                Err(PlanError::Unsupported(_))
-            ),
-            "{kind:?} must not be deletable yet"
-        );
-    }
+    // A kind with no delete yet says so.
+    let setting = inventory
+        .entities
+        .iter()
+        .find(|e| e.kind == Kind::Setting)
+        .unwrap();
+    assert!(
+        matches!(
+            plan_delete(&host, &inventory, &setting.id),
+            Err(PlanError::Unsupported(_))
+        ),
+        "a settings file must not be deletable yet"
+    );
 
     // Several ids that are no longer in the inventory: nothing can be removed.
     let two = Change::Delete {
         entity_ids: vec!["a".into(), "b".into()],
+        provider: None,
     };
     assert!(matches!(
         ClaudeProvider.plan(&host, &two, &inventory.entities),
@@ -546,12 +647,68 @@ fn deletion_is_offered_only_for_the_kinds_that_have_a_plan() {
         match capability.kind {
             Kind::Project | Kind::Session => assert_eq!(capability.delete, Support::Yes),
             // Offered, but not for every item of the kind.
-            Kind::Skill | Kind::Memory | Kind::Agent | Kind::Hook | Kind::McpServer => {
+            Kind::Skill
+            | Kind::Memory
+            | Kind::Agent
+            | Kind::Command
+            | Kind::Hook
+            | Kind::McpServer
+            // Uninstalled by Claude Code's own command: what it says it can do matches the plan it has.
+            | Kind::Plugin => {
                 assert!(matches!(capability.delete, Support::Experimental { .. }))
             }
             _ => assert!(matches!(capability.delete, Support::No { .. })),
         }
     }
+}
+
+/// A command is a file of your own, like a subagent: it can be copied here, so
+/// it can be removed here.
+#[test]
+fn a_command_goes_to_the_trash_and_comes_back() {
+    let sandbox = Sandbox::new();
+    let host = sandbox.host();
+    let inventory = sandbox.scan(&host);
+    let command = inventory
+        .entities
+        .iter()
+        .find(|entity| entity.kind == Kind::Command && entity.name == "git:commit")
+        .expect("the fixture's command");
+    let file = sandbox
+        .config()
+        .join("commands")
+        .join("git")
+        .join("commit.md");
+    assert!(file.is_file());
+
+    let plan = plan_delete(&host, &inventory, &command.id).unwrap();
+    assert_eq!(plan.summary, "Delete command git:commit");
+    assert!(plan.reversible);
+    let [FileOp::Trash { path }] = plan.ops.as_slice() else {
+        panic!("unexpected operations: {:?}", plan.ops);
+    };
+    assert_eq!(Path::new(path), file);
+
+    let executor = sandbox.executor();
+    executor.set_read_only(false);
+    apply(&executor, &host, &plan).unwrap();
+    assert!(!file.exists());
+    assert!(
+        !sandbox
+            .scan(&host)
+            .entities
+            .iter()
+            .any(|entity| entity.kind == Kind::Command && entity.name == "git:commit")
+    );
+    // Gone already: nothing to plan a second time.
+    assert!(matches!(
+        plan_delete(&host, &inventory, &command.id),
+        Err(PlanError::NothingToDo(_))
+    ));
+
+    let trash = executor.trash().list();
+    executor.trash().restore(&trash[0].id).unwrap();
+    assert!(file.is_file());
 }
 
 #[test]
@@ -1644,6 +1801,7 @@ fn several_items_are_deleted_with_one_plan_and_one_trash_entry() {
             // Selected twice: counted once.
             own_skill.id.clone(),
         ],
+        provider: None,
     };
     let plan = ClaudeProvider
         .plan(&host, &change, &inventory.entities)
@@ -1698,6 +1856,7 @@ fn several_items_are_deleted_with_one_plan_and_one_trash_entry() {
         &host,
         &Change::Delete {
             entity_ids: vec![plugin_skill.id.clone(), hook.id.clone()],
+            provider: None,
         },
         &restored.entities,
     );
@@ -1710,7 +1869,10 @@ fn several_items_are_deleted_with_one_plan_and_one_trash_entry() {
     assert!(matches!(
         ClaudeProvider.plan(
             &host,
-            &Change::Delete { entity_ids: vec![] },
+            &Change::Delete {
+                entity_ids: vec![],
+                provider: None
+            },
             &restored.entities
         ),
         Err(PlanError::NothingToDo(_))
@@ -1740,7 +1902,14 @@ fn an_item_inside_another_selected_item_is_kept_once() {
             entity_ids.reverse();
         }
         let plan = ClaudeProvider
-            .plan(&host, &Change::Delete { entity_ids }, &inventory.entities)
+            .plan(
+                &host,
+                &Change::Delete {
+                    entity_ids,
+                    provider: None,
+                },
+                &inventory.entities,
+            )
             .unwrap();
 
         assert_eq!(plan.summary, "Delete 2 items");

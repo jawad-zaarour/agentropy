@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::Own;
 use super::markdown::{is_symlink, resolve_claude_root, validate_slug};
 use crate::fsutil::{path_string, stem_of};
 use crate::host::Host;
@@ -10,7 +11,7 @@ use crate::safety::{ChangePlan, FileOp, PlanError, TRASH_DAYS};
 
 pub(super) fn plan_create(
     host: &Host,
-    entities: &[Entity],
+    entities: Own<'_>,
     scope: Scope,
     project: Option<&str>,
     slug: &str,
@@ -75,7 +76,7 @@ pub(super) fn plan_create(
 
 pub(super) fn plan_copy(
     host: &Host,
-    entities: &[Entity],
+    entities: Own<'_>,
     source: &Entity,
     target_scope: Scope,
     target_project: Option<&str>,

@@ -16,16 +16,17 @@ use agentropy_core::catalog::{
     search_plugins as core_search_plugins,
 };
 use agentropy_core::providers::claude::{
-    PROVIDER as CLAUDE_PROVIDER, analyze_duplicate_skills, diff_skills as core_diff_skills,
-    get_hook_edit_draft as core_hook_draft, get_mcp_edit_draft as core_mcp_draft,
+    analyze_duplicate_skills, diff_skills as core_diff_skills,
 };
 use agentropy_core::safety::{
-    Change, ChangePlan, Executor, PendingPlan, Receipt, RestoreReport, Trash, TrashEntry,
+    Change, ChangePlan, Executor, OwnedPaths, PendingPlan, Receipt, RestoreReport, Trash,
+    TrashEntry,
 };
+use agentropy_core::transfer::{self, Routed};
 use agentropy_core::{
     Body, CatalogCompanionFile, CatalogDetail, CatalogItem, CatalogKind, CatalogSearchResult,
     DuplicateSkillGroup, Entity, HookInput, Host, Inventory, McpEditDraft, Page, Registry,
-    ScanRequest, SkillDiff, SkillExtraFile, scan_all,
+    ScanRequest, SessionFrom, SessionPage, SkillDiff, SkillExtraFile, scan_all,
 };
 
 const EDITING_OFF: &str = "Editing is off. Switch it on in the top bar first.";
@@ -34,7 +35,8 @@ const EDITING_OFF: &str = "Editing is off. Switch it on in the top bar first.";
 /// plan can run at most once.
 struct Pending {
     plan_id: String,
-    provider: String,
+    /// The tools whose files the plan touches.
+    routed: Routed,
     plan: ChangePlan,
 }
 
@@ -121,52 +123,41 @@ async fn read_entity(state: State<'_>, id: String) -> Result<Body, String> {
     .await
 }
 
-/// One page of a session's conversation, read from a byte offset of its
-/// transcript. The window passes the id of a session from the last scan and a
-/// number: the core finds the file, shortens what it shows and masks secrets.
-#[tauri::command]
-async fn read_session(
-    state: State<'_>,
-    id: String,
-    offset: u64,
-) -> Result<agentropy_core::SessionPage, String> {
-    let shared = state.inner().clone();
-    background(move || {
-        let entity = locked(&shared.last_scan)
-            .as_ref()
-            .and_then(|inventory| inventory.entities.iter().find(|e| e.id == id).cloned())
-            .ok_or("This session is no longer in the inventory. Rescan and try again.")?;
-        if entity.provider != CLAUDE_PROVIDER {
-            return Err("Conversations of this tool cannot be read yet.".to_string());
-        }
-        agentropy_core::providers::claude::read_session(&shared.host, &entity, offset)
-            .map_err(|error| error.to_string())
-    })
-    .await
+/// One page of a session's conversation, read by the tool the session
+/// belongs to. The window passes the id of a session from the last scan and a
+/// place a page gave it before: the core finds the file, shortens what it
+/// shows and masks secrets.
+fn session_page(shared: &Shared, id: &str, from: SessionFrom) -> Result<SessionPage, String> {
+    let entity = locked(&shared.last_scan)
+        .as_ref()
+        .and_then(|inventory| inventory.entities.iter().find(|e| e.id == id).cloned())
+        .ok_or("This session is no longer in the inventory. Rescan and try again.")?;
+    shared
+        .registry
+        .get(&entity.provider)
+        .ok_or("The provider for this item is not available.")?
+        .read_session(&shared.host, &entity, from)
+        .map_err(|error| error.to_string())
 }
 
-/// The page of a session's conversation that ends at `before` bytes into its
-/// transcript, or at its end when no number is given: the newest part first.
-/// It holds whole answers, each from its prompt to its end.
+/// The page of a conversation that starts at `offset`: the oldest part first.
+#[tauri::command]
+async fn read_session(state: State<'_>, id: String, offset: u64) -> Result<SessionPage, String> {
+    let shared = state.inner().clone();
+    background(move || session_page(&shared, &id, SessionFrom::Start(offset))).await
+}
+
+/// The page of a conversation that ends at `before`, or at its end when no
+/// place is given: the newest part first. It holds whole answers, each from
+/// its prompt to its end.
 #[tauri::command]
 async fn read_session_before(
     state: State<'_>,
     id: String,
     before: Option<u64>,
-) -> Result<agentropy_core::SessionPage, String> {
+) -> Result<SessionPage, String> {
     let shared = state.inner().clone();
-    background(move || {
-        let entity = locked(&shared.last_scan)
-            .as_ref()
-            .and_then(|inventory| inventory.entities.iter().find(|e| e.id == id).cloned())
-            .ok_or("This session is no longer in the inventory. Rescan and try again.")?;
-        if entity.provider != CLAUDE_PROVIDER {
-            return Err("Conversations of this tool cannot be read yet.".to_string());
-        }
-        agentropy_core::providers::claude::read_session_before(&shared.host, &entity, before)
-            .map_err(|error| error.to_string())
-    })
-    .await
+    background(move || session_page(&shared, &id, SessionFrom::End(before))).await
 }
 
 /// Switch editing on or off. The app starts with it off on every launch.
@@ -186,24 +177,35 @@ fn last_scan_entities(shared: &Shared) -> Result<Vec<Entity>, String> {
         .ok_or_else(|| "Scan first.".to_string())
 }
 
-fn queue_plan(shared: &Shared, provider_id: &str, change: &Change) -> Result<PendingPlan, String> {
+/// What the tools a plan involves own between them. The executor confines
+/// the plan to that.
+fn owned_by(shared: &Shared, routed: &Routed, entities: &[Entity]) -> Result<OwnedPaths, String> {
+    let mut owned = OwnedPaths::default();
+    for id in std::iter::once(&routed.planner).chain(&routed.also) {
+        let provider = shared
+            .registry
+            .get(id)
+            .ok_or("The provider for this item is not available.")?;
+        owned = owned.with(provider.owned_paths(&shared.host, entities));
+    }
+    Ok(owned)
+}
+
+/// Work out what a change would do, with the tool it is for, and keep the
+/// plan until the user decides.
+fn queue_plan(shared: &Shared, change: &Change) -> Result<PendingPlan, String> {
     if shared.executor.is_read_only() {
         return Err(EDITING_OFF.to_string());
     }
     let entities = last_scan_entities(shared)?;
-    let provider = shared
-        .registry
-        .get(provider_id)
-        .ok_or("The provider for this item is not available.")?;
-    let plan = provider
-        .plan(&shared.host, change, &entities)
+    let (plan, routed) = transfer::plan(&shared.registry, &shared.host, change, &entities)
         .map_err(|error| error.to_string())?;
 
     let plan_id = format!("plan-{}", shared.next_plan.fetch_add(1, Ordering::SeqCst));
     let mut waiting = locked(&shared.pending);
     waiting.push(Pending {
         plan_id: plan_id.clone(),
-        provider: provider_id.to_string(),
+        routed,
         plan: plan.clone(),
     });
     if waiting.len() > MAX_PENDING {
@@ -215,54 +217,24 @@ fn queue_plan(shared: &Shared, provider_id: &str, change: &Change) -> Result<Pen
     })
 }
 
-fn provider_for_change<'a>(change: &'a Change, entities: &'a [Entity]) -> Result<&'a str, String> {
-    // A plugin does not exist here yet: the change itself names the tool that installs it.
-    if let Change::InstallPlugin { provider, .. } = change {
-        return Ok(provider.as_str());
-    }
-    let target_id = match change {
-        Change::EditMarkdown { entity_id, .. }
-        | Change::UpdateHook { entity_id, .. }
-        | Change::SetEnabled { entity_id, .. }
-        | Change::CopyItem { entity_id, .. }
-        | Change::PromoteSkill {
-            source_entity_id: entity_id,
-            ..
-        } => Some(entity_id.as_str()),
-        Change::UpsertMcp { input } => input.source_entity_id.as_deref(),
-        Change::Delete { entity_ids } => entity_ids.first().map(String::as_str),
-        Change::CreateSkill { .. }
-        | Change::CreateAgent { .. }
-        | Change::CreateRule { .. }
-        | Change::CreateHook { .. }
-        | Change::InstallPlugin { .. } => None,
-    };
-    if let Some(id) = target_id {
-        let entity = entities
-            .iter()
-            .find(|entity| entity.id == id)
-            .ok_or("This item is no longer in the inventory. Rescan and try again.")?;
-        Ok(entity.provider.as_str())
-    } else {
-        Ok(CLAUDE_PROVIDER)
-    }
-}
-
 /// Work out what deleting an item would do, without doing it.
 #[tauri::command]
-async fn plan_delete(state: State<'_>, id: String) -> Result<PendingPlan, String> {
+async fn plan_delete(
+    state: State<'_>,
+    id: String,
+    provider: Option<String>,
+) -> Result<PendingPlan, String> {
     let shared = state.inner().clone();
     background(move || {
-        let entities = last_scan_entities(&shared)?;
-        let provider_id = entities
-            .iter()
-            .find(|entity| entity.id == id)
-            .map(|entity| entity.provider.clone())
-            .ok_or("This item is no longer in the inventory. Rescan and try again.")?;
-        let change = Change::Delete {
-            entity_ids: vec![id],
-        };
-        queue_plan(&shared, &provider_id, &change)
+        // `provider` matters for a project, which several tools can keep
+        // records of: it names the tool whose records are removed.
+        queue_plan(
+            &shared,
+            &Change::Delete {
+                entity_ids: vec![id],
+                provider,
+            },
+        )
     })
     .await
 }
@@ -271,12 +243,7 @@ async fn plan_delete(state: State<'_>, id: String) -> Result<PendingPlan, String
 #[tauri::command]
 async fn plan_change(state: State<'_>, change: Change) -> Result<PendingPlan, String> {
     let shared = state.inner().clone();
-    background(move || {
-        let entities = last_scan_entities(&shared)?;
-        let provider_id = provider_for_change(&change, &entities)?.to_string();
-        queue_plan(&shared, &provider_id, &change)
-    })
-    .await
+    background(move || queue_plan(&shared, &change)).await
 }
 
 /// Save an edited Markdown item directly, keeping a 30-day backup in Trash and
@@ -294,26 +261,17 @@ async fn save_markdown(
             return Err(EDITING_OFF.to_string());
         }
         let entities = last_scan_entities(&shared)?;
-        let entity = entities
-            .iter()
-            .find(|e| e.id == entity_id)
-            .ok_or("This item is no longer in the inventory. Rescan and try again.")?;
-        let provider = shared
-            .registry
-            .get(&entity.provider)
-            .ok_or("The provider for this item is not available.")?;
         let change = Change::EditMarkdown {
             entity_id,
             new_text,
             expected_hash,
         };
-        let plan = provider
-            .plan(&shared.host, &change, &entities)
+        let (plan, routed) = transfer::plan(&shared.registry, &shared.host, &change, &entities)
             .map_err(|error| error.to_string())?;
-        let owned = provider.owned_paths(&shared.host, &entities);
+        let owned = owned_by(&shared, &routed, &entities)?;
         shared
             .executor
-            .apply(&shared.host, &entity.provider, &plan, &owned)
+            .apply(&shared.host, &routed.planner, &plan, &owned)
             .map_err(|error| error.to_string())
     })
     .await
@@ -363,7 +321,12 @@ async fn get_mcp_edit_draft(state: State<'_>, id: String) -> Result<McpEditDraft
             .iter()
             .find(|e| e.id == id)
             .ok_or("This MCP server is no longer in the inventory.")?;
-        core_mcp_draft(&shared.host, entity).map_err(|e| e.to_string())
+        shared
+            .registry
+            .get(&entity.provider)
+            .ok_or("The provider for this item is not available.")?
+            .mcp_draft(&shared.host, entity, &entities)
+            .map_err(|e| e.to_string())
     })
     .await
 }
@@ -379,7 +342,12 @@ async fn get_hook_edit_draft(state: State<'_>, id: String) -> Result<HookInput, 
             .iter()
             .find(|e| e.id == id)
             .ok_or("This hook is no longer in the inventory. Rescan and try again.")?;
-        core_hook_draft(entity).map_err(|e| e.to_string())
+        shared
+            .registry
+            .get(&entity.provider)
+            .ok_or("The provider for this item is not available.")?
+            .hook_draft(&shared.host, entity, &entities)
+            .map_err(|e| e.to_string())
     })
     .await
 }
@@ -627,19 +595,15 @@ async fn apply_plan(
             }
             waiting.remove(position)
         };
-        let provider = shared
-            .registry
-            .get(&pending.provider)
-            .ok_or("The provider for this item is not available.")?;
-        // The executor confines the change to what belongs to the tool.
+        // The executor confines the change to what belongs to the tools it is for.
         let entities = locked(&shared.last_scan)
             .as_ref()
             .map(|inventory| inventory.entities.clone())
             .unwrap_or_default();
-        let owned = provider.owned_paths(&shared.host, &entities);
+        let owned = owned_by(&shared, &pending.routed, &entities)?;
         shared
             .executor
-            .apply(&shared.host, &pending.provider, &pending.plan, &owned)
+            .apply(&shared.host, &pending.routed.planner, &pending.plan, &owned)
             .map_err(|error| error.to_string())
     })
     .await

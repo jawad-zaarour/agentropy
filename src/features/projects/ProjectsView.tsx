@@ -11,6 +11,7 @@ import { attrValue, formatBytes, formatCount, formatRelative, formatTime, KIND_L
 import { isCreateKind, KIND_META } from "../../lib/kinds";
 import { revealLabel } from "../../lib/platform";
 import { addActions, entityActions, targetOf } from "../inventory/entityActions";
+import { keepersOf, toolWord } from "../../lib/tools";
 import { OWNED_KINDS, type ProjectSort, type ProjectSummary, sortProjects, summariseProjects } from "./summary";
 
 interface ProjectsViewProps {
@@ -68,7 +69,7 @@ function ProjectCard({ project, selected, share, onSelect, onOpen, onMenu }: {
         <span className="min-w-0 flex-1 leading-tight">
           <span className="flex min-w-0 items-center gap-1.5">
             <span className="truncate text-[13px] font-semibold">{entity.name}</span>
-            {!project.folderExists && <Badge tone="warn" title="The folder is gone; only Claude Code's records remain">Folder missing</Badge>}
+            {!project.folderExists && <Badge tone="warn" title="The folder is gone; only the tools' records of it remain">Folder missing</Badge>}
             {project.openNow && <Badge tone="success">Open now</Badge>}
           </span>
           <span className="mt-0.5 block truncate text-xs text-dim" title={entity.source.path}>
@@ -129,6 +130,9 @@ function ProjectPanel({ project, inventory, className }: { project: ProjectSumma
   const { entity } = project;
   const target = targetOf(entity);
   const remove = entityActions(entity, bench, { place: "list" }).find((action) => action.tone === "danger");
+  // Who still has records of it: the tool the screens are narrowed to, or every tool that keeps some.
+  const keepers = keepersOf(entity, bench.tool ? [bench.tool] : bench.tools);
+  const keptBy = keepers.length === 0 ? "A tool" : keepers.map((tool) => toolWord(tool)).join(" and ");
 
   const sessions = useMemo(
     () =>
@@ -180,14 +184,21 @@ function ProjectPanel({ project, inventory, className }: { project: ProjectSumma
             </Button>
           )}
           {remove && (
-            <Button size="sm" variant="danger" icon={Trash2} onClick={remove.onSelect}>
+            <Button
+              size="sm"
+              variant="danger"
+              icon={Trash2}
+              disabled={remove.unavailable}
+              title={remove.unavailable ? remove.hint : undefined}
+              onClick={remove.onSelect}
+            >
               {remove.label}
             </Button>
           )}
         </div>
         {!project.folderExists && (
           <p className="mt-2.5 rounded-md bg-warn-soft px-3 py-2 text-xs text-warn">
-            This folder no longer exists. Claude Code still keeps its sessions and notes; deleting the records frees{" "}
+            This folder no longer exists. {keptBy} still {keepers.length === 1 ? "keeps" : "keep"} sessions of it; deleting the records frees{" "}
             {formatBytes(entity.sizeBytes)}.
           </p>
         )}
@@ -305,7 +316,7 @@ export function ProjectsView({ inventory, selectedId, onSelect, filterRef }: Pro
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4 p-4 lg:flex-row">
-      <Card title="Projects" icon={FolderGit2} description="Folders where you have used Claude Code" className="min-h-0 flex-[3]">
+      <Card title="Projects" icon={FolderGit2} description="Folders where you have used one of your AI tools" className="min-h-0 flex-[3]">
         <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-4 py-2.5">
           <label className="flex h-8 min-w-0 flex-1 basis-52 items-center gap-2 rounded-md border border-line-strong bg-surface px-2.5 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent">
             <Search size={14} aria-hidden="true" className="shrink-0 text-dim" />
@@ -336,7 +347,7 @@ export function ProjectsView({ inventory, selectedId, onSelect, filterRef }: Pro
 
         {all.length === 0 ? (
           <EmptyState icon={FolderGit2} title="No projects found">
-            {KIND_META.project.help} Run Claude Code in a folder and rescan.
+            {KIND_META.project.help} Run one of them in a folder and rescan.
           </EmptyState>
         ) : shown.length === 0 ? (
           <EmptyState icon={SearchX} title="Nothing matches">

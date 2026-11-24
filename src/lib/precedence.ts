@@ -45,6 +45,15 @@ function readByClaudeCode(entity: Entity): boolean {
   return !entity.source.path.endsWith("claude_desktop_config.json");
 }
 
+/**
+ * The order below is Claude Code's. What another tool reads follows that
+ * tool's own order, which is not claimed here: a skill of Codex never hides
+ * one of Claude Code, and nothing is said about which of Codex's own wins.
+ */
+function forClaudeCode(entity: Entity): boolean {
+  return entity.consumers.length === 0 ? entity.provider === "claude" : entity.consumers.includes("claude-code");
+}
+
 interface Named {
   managed: Entity[];
   user: Entity[];
@@ -57,7 +66,7 @@ interface Named {
 function byName(entities: Entity[], kind: Kind): Map<string, Named> {
   const names = new Map<string, Named>();
   for (const entity of entities) {
-    if (entity.kind !== kind || !loads(entity) || (kind === "mcp-server" && !readByClaudeCode(entity))) {
+    if (entity.kind !== kind || !forClaudeCode(entity) || !loads(entity) || (kind === "mcp-server" && !readByClaudeCode(entity))) {
       continue;
     }
     let named = names.get(entity.name);

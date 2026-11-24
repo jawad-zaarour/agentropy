@@ -8,6 +8,7 @@ import type { Entity, Kind } from "../../lib/api";
 import { KIND_LABEL, KIND_ONE } from "../../lib/format";
 import { CREATE_KINDS, type CreateKind, type CreateTarget, isEditableMcp, KIND_META } from "../../lib/kinds";
 import { revealLabel } from "../../lib/platform";
+import { keepersOf, type Tool, toolWord, whyNot } from "../../lib/tools";
 
 interface ActionOptions {
   /** The screen the actions are shown on: it decides which "show in" link is offered. */
@@ -29,7 +30,7 @@ export function entityActions(entity: Entity, bench: Workbench, { place, onFocus
     items.push({ label: "Edit hook…", icon: Pencil, onSelect: () => bench.editHook(entity) });
   }
   if (meta.copyable) {
-    items.push({ label: "Copy to…", icon: Copy, onSelect: () => bench.copy(entity) });
+    items.push({ label: bench.tools.length > 1 ? "Copy to a place or a tool…" : "Copy to…", icon: Copy, onSelect: () => bench.copy(entity) });
   }
   if (place === "list") {
     items.push({ label: "Show in map", icon: Waypoints, onSelect: () => bench.showInMap(entity) });
@@ -39,7 +40,8 @@ export function entityActions(entity: Entity, bench: Workbench, { place, onFocus
     }
     items.push({ label: "Show in list", icon: List, onSelect: () => bench.showInList(entity) });
   }
-  if (entity.kind === "plugin" && entity.status !== "broken") {
+  // Only Claude Code has a switch agentropy can turn; the other tools switch their plugins themselves.
+  if (entity.kind === "plugin" && entity.provider === "claude" && entity.status !== "broken") {
     const off = entity.status === "disabled";
     items.push({
       label: off ? "Switch on…" : "Switch off…",
@@ -53,8 +55,10 @@ export function entityActions(entity: Entity, bench: Workbench, { place, onFocus
         }),
     });
   }
-  if (meta.remove) {
-    const blocked = removalBlocked(entity);
+  if (entity.kind === "project") {
+    items.push(projectRemoval(entity, bench));
+  } else if (meta.remove) {
+    const blocked = removalBlocked(entity, bench.tools);
     items.push({
       label: meta.remove.action,
       icon: Trash2,
@@ -69,16 +73,57 @@ export function entityActions(entity: Entity, bench: Workbench, { place, onFocus
 }
 
 /**
+ * Removing a project's records. Several tools can keep some: with the screens
+ * narrowed to one tool it is that tool's records and no other's; with every
+ * tool shown, the records of all that keep some, each named in the plan.
+ */
+function projectRemoval(project: Entity, bench: Workbench): MenuItem {
+  const keepers = keepersOf(project, bench.tools);
+  const ready = bench.editing ? "Del" : "Asks to switch editing on";
+  const base = { icon: Trash2, tone: "danger" as const, separated: true };
+  if (bench.tool !== null) {
+    const keeps = keepers.some((tool) => tool.id === bench.tool?.id);
+    const toolId = bench.tool.id;
+    return {
+      ...base,
+      label: `Delete ${toolWord(bench.tool)}'s records…`,
+      unavailable: !keeps,
+      hint: keeps ? ready : `${toolWord(bench.tool)} keeps no records of it`,
+      onSelect: () => bench.remove(project, toolId),
+    };
+  }
+  if (keepers.length === 1) {
+    const [only] = keepers;
+    return { ...base, label: `Delete ${toolWord(only)}'s records…`, hint: ready, onSelect: () => bench.remove(project, only.id) };
+  }
+  return {
+    ...base,
+    label: keepers.length === 0 ? "Delete records…" : `Delete the records of ${keepers.length} tools…`,
+    unavailable: keepers.length === 0,
+    hint: keepers.length === 0 ? "No tool keeps records of it" : ready,
+    onSelect: () => bench.remove(project),
+  };
+}
+
+/**
  * Why an item can never be removed here, or null when it can be tried. These
  * are the cases the core always refuses: offering the action for them would
  * only lead to a refusal.
  */
-export function removalBlocked(entity: Entity): string | null {
+export function removalBlocked(entity: Entity, tools: Tool[] = []): string | null {
   if (entity.scope === "plugin") {
     return "Comes with a plugin";
   }
+  if (entity.scope === "builtin" && entity.provider !== "claude") {
+    return "Comes with the tool";
+  }
   if (entity.scope === "managed" || entity.scope === "builtin") {
     return "Set by your organisation";
+  }
+  // What a tool does not let agentropy remove at all, such as the sessions of the tools that keep an index of them.
+  const owner = tools.find((tool) => tool.id === entity.provider);
+  if (owner && whyNot(owner, entity.kind, "delete") !== null) {
+    return `Removed in ${owner.name} itself`;
   }
   if (entity.attrs.syncedFromAccount === true) {
     return "Synced from your account";

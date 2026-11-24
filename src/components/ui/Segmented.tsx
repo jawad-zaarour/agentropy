@@ -1,10 +1,10 @@
-import type { LucideIcon } from "lucide-react";
 import { type KeyboardEvent, useRef } from "react";
+import type { IconType } from "./ToolIcon";
 
 export interface SegmentOption<T extends string> {
   value: T;
   label: string;
-  icon?: LucideIcon;
+  icon?: IconType;
   disabled?: boolean;
   /** Tooltip, for example why an option is unavailable. */
   title?: string;
@@ -21,6 +21,8 @@ interface SegmentedProps<T extends string> {
   variant?: "track" | "ink";
   /** Stretch to the container, giving every option the same width. */
   fill?: boolean;
+  /** Show the icons alone. Each option's label is still its name, and its tooltip. */
+  iconsOnly?: boolean;
   className?: string;
 }
 
@@ -36,6 +38,7 @@ export function Segmented<T extends string>({
   size = "md",
   variant = "track",
   fill = false,
+  iconsOnly = false,
   className = "",
 }: SegmentedProps<T>) {
   const ref = useRef<HTMLDivElement>(null);
@@ -79,14 +82,15 @@ export function Segmented<T extends string>({
             data-value={option.value}
             tabIndex={active ? 0 : -1}
             disabled={option.disabled}
-            title={option.title}
+            title={option.title ?? (iconsOnly ? option.label : undefined)}
+            aria-label={iconsOnly ? option.label : undefined}
             onClick={() => onChange(option.value)}
             className={`inline-flex items-center justify-center rounded-md font-medium whitespace-nowrap transition-colors duration-150 disabled:opacity-45 ${height} ${padding} ${
               active ? chosen : "text-dim hover:text-fg"
             }`}
           >
-            {Icon && <Icon size={size === "sm" ? 12 : 13} aria-hidden="true" />}
-            <span className="truncate">{option.label}</span>
+            {Icon && <Icon size={iconsOnly ? 14 : size === "sm" ? 12 : 13} aria-hidden="true" />}
+            {!(iconsOnly && Icon) && <span className="truncate">{option.label}</span>}
           </button>
         );
       })}

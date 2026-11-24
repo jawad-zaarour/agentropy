@@ -275,6 +275,7 @@ fn create_edit_and_conflict_check_for_skills() {
                     content: "# REST API Reference\nUse ProblemDetail.".into(),
                 }],
                 overwrite: false,
+                provider: None,
             },
             &inventory.entities,
         )
@@ -301,6 +302,7 @@ fn create_edit_and_conflict_check_for_skills() {
                 content: "nope".into(),
             }],
             overwrite: false,
+            provider: None,
         },
         &inventory.entities,
     );
@@ -318,6 +320,7 @@ fn create_edit_and_conflict_check_for_skills() {
                     .into(),
                 extra_files: vec![],
                 overwrite: false,
+                provider: None,
             },
             &inventory.entities,
         )
@@ -383,6 +386,7 @@ fn create_copy_and_delete_agents_with_trash_restore() {
                 slug: "security-auditor".into(),
                 content: "---\nname: security-auditor\ndescription: Audits code\nmodel: sonnet\n---\nAudit everything.\n".into(),
                 overwrite: false,
+                provider: None,
             },
             &inventory.entities,
         )
@@ -403,6 +407,7 @@ fn create_copy_and_delete_agents_with_trash_restore() {
                 target_project: Some(beta_key),
                 new_name: None,
                 overwrite: false,
+                target_provider: None,
             },
             &after_create.entities,
         )
@@ -425,6 +430,7 @@ fn create_copy_and_delete_agents_with_trash_restore() {
             &host,
             &Change::Delete {
                 entity_ids: vec![agent.id.clone()],
+                provider: None,
             },
             &after_create.entities,
         )
@@ -456,6 +462,7 @@ fn create_project_rule_with_paths_frontmatter() {
                 relative_name: "ts-strict".into(),
                 content: rule_content.into(),
                 overwrite: false,
+                provider: None,
             },
             &inventory.entities,
         )
@@ -496,6 +503,7 @@ fn upsert_edit_and_copy_mcp_preserves_secrets_and_redacts_plan() {
                     }],
                     headers: vec![],
                     source_entity_id: None,
+                    provider: None,
                 },
             },
             &inventory.entities,
@@ -533,6 +541,7 @@ fn upsert_edit_and_copy_mcp_preserves_secrets_and_redacts_plan() {
                     }],
                     headers: vec![],
                     source_entity_id: Some(server.id.clone()),
+                    provider: None,
                 },
             },
             &after_add.entities,
@@ -564,6 +573,7 @@ fn upsert_edit_and_copy_mcp_preserves_secrets_and_redacts_plan() {
                 target_project: Some(beta_key),
                 new_name: None,
                 overwrite: false,
+                target_provider: None,
             },
             &after_add.entities,
         )
@@ -611,6 +621,7 @@ fn duplicate_skills_detection_diff_and_promote_to_global() {
                 target_project: Some(beta_key.clone()),
                 new_name: None,
                 overwrite: false,
+                target_provider: None,
             },
             &inventory.entities,
         )
@@ -628,6 +639,7 @@ fn duplicate_skills_detection_diff_and_promote_to_global() {
                 content: "---\nname: alpha\ndescription: Custom alpha\n---\nDifferent!\n".into(),
                 extra_files: vec![],
                 overwrite: false,
+                provider: None,
             },
             &inventory.entities,
         )
@@ -783,6 +795,7 @@ fn create_copy_and_delete_hooks_preserving_other_settings() {
                     handler_type: HookHandlerType::Command,
                     action: "npx prettier --check .".into(),
                     timeout: Some(25),
+                    provider: None,
                 },
                 files: Vec::new(),
             },
@@ -808,6 +821,7 @@ fn create_copy_and_delete_hooks_preserving_other_settings() {
                 target_project: Some(beta_key),
                 new_name: None,
                 overwrite: false,
+                target_provider: None,
             },
             &after_create.entities,
         )
@@ -829,6 +843,7 @@ fn create_copy_and_delete_hooks_preserving_other_settings() {
             &host,
             &Change::Delete {
                 entity_ids: vec![hook.id.clone()],
+                provider: None,
             },
             &after_create.entities,
         )
@@ -881,6 +896,7 @@ fn edit_of(server: &Entity, draft: &agentropy_core::McpEditDraft) -> McpServerIn
         env: keep(&draft.env_keys),
         headers: keep(&draft.header_keys),
         source_entity_id: Some(server.id.clone()),
+        provider: None,
     }
 }
 
@@ -1035,6 +1051,7 @@ fn a_plan_that_rewrites_settings_never_shows_their_secrets() {
                     handler_type: HookHandlerType::Command,
                     action: "echo done".into(),
                     timeout: None,
+                    provider: None,
                 },
                 files: Vec::new(),
             },
@@ -1077,6 +1094,7 @@ fn a_companion_file_cannot_land_on_the_instructions() {
                     content: "REPLACED BY COMPANION".to_string(),
                 }],
                 overwrite: false,
+                provider: None,
             },
             &inventory.entities,
         );
@@ -1273,6 +1291,7 @@ fn guard_hook(scope: Scope, project: Option<String>, files: Vec<HookFile>) -> Ch
             handler_type: HookHandlerType::Command,
             action: "python3 .claude/hooks/guard.py".into(),
             timeout: None,
+            provider: None,
         },
         files,
     }

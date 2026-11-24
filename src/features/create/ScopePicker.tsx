@@ -39,7 +39,7 @@ const HINT: Record<PickableScope, string> = {
   "project-local": "Applies to one project and stays on this machine.",
 };
 
-const NO_PROJECT = "No project folder was found in the last scan. Run Claude Code in a folder first, or choose Global.";
+const NO_PROJECT = "No project folder was found in the last scan. Run one of your AI tools in a folder first, or choose Global.";
 
 /**
  * Where a new item goes: Global (every project) or one chosen project. The

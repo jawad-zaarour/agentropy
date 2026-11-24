@@ -129,9 +129,12 @@ export function setEditing(enabled: boolean): Promise<boolean> {
   return call("set_editing", { enabled }, (data) => data.sampleSetEditing(enabled));
 }
 
-/** Work out what deleting an item would do. Changes nothing. */
-export function planDelete(id: string): Promise<PendingPlan> {
-  return call("plan_delete", { id }, (data) => data.samplePlanDelete(id));
+/**
+ * Work out what deleting an item would do. Changes nothing. For a project,
+ * `provider` names the tool whose records to remove; without it, every tool's.
+ */
+export function planDelete(id: string, provider: string | null = null): Promise<PendingPlan> {
+  return call("plan_delete", { id, provider }, (data) => data.samplePlanDelete(id, provider));
 }
 
 /** Plan any create, edit, copy, promote, or delete operation without changing disk. */

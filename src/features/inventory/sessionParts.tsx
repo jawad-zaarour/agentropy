@@ -1,9 +1,29 @@
 import { Bell, Bot, ChevronRight, User, Wrench } from "lucide-react";
-import type { ReactNode } from "react";
+import { createContext, type ReactNode, useContext } from "react";
 import { Badge } from "../../components/ui/Badge";
 import type { SessionTurn } from "../../lib/api";
 import { formatTime, plural } from "../../lib/format";
 import { shortGiven } from "./sessionText";
+
+/** Who answers in a conversation, and the program that keeps it: they differ by tool. */
+export interface Speaker {
+  assistant: string;
+  program: string;
+}
+
+const CLAUDE: Speaker = { assistant: "Claude", program: "Claude Code" };
+
+/** The speaker of a session, from the tool it belongs to. `name` is the tool's name as the core gives it. */
+export function speakerOf(provider: string | undefined, name: string | undefined): Speaker {
+  if (!provider || provider === "claude" || !name) {
+    return CLAUDE;
+  }
+  // Where a tool's name has more than one word, the first is who answers.
+  return { assistant: name.split(" ")[0], program: name };
+}
+
+/** The speaker of the conversation that is being read. */
+export const SpeakerContext = createContext<Speaker>(CLAUDE);
 
 /** The local `YYYY-MM-DD HH:MM` of a record, or null when the transcript gives no usable time. */
 export function localTime(at: string | null): string | null {
@@ -113,6 +133,7 @@ export function Opener({ turn, aside }: { turn: SessionTurn; aside?: ReactNode }
 
 /** One entry. Who it comes from is always written out; the box and the icon only add to that. */
 export function Entry({ turn }: { turn: SessionTurn }) {
+  const { assistant } = useContext(SpeakerContext);
   switch (turn.role) {
     case "user":
     case "notice":
@@ -122,7 +143,7 @@ export function Entry({ turn }: { turn: SessionTurn }) {
         <div className="px-3 py-1">
           <p className={WHO}>
             <Bot size={13} aria-hidden="true" />
-            Claude
+            {assistant}
             {turn.failed && <Badge tone="danger">Error</Badge>}
             <span className="ml-auto" />
             <Stamp at={turn.timestamp} />

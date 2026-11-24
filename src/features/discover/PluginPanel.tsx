@@ -161,7 +161,7 @@ export function PluginPanel({ item, entities, target }: PluginPanelProps) {
 
       <div className="shrink-0 space-y-2.5 border-t border-line bg-bg p-4">
         {installs.map((entity) => {
-          const blocked = removalBlocked(entity);
+          const blocked = removalBlocked(entity, bench.tools);
           return (
             <div key={entity.id} className="flex items-center gap-2 rounded-lg bg-success-soft px-3 py-1.5 text-xs">
               <PackageCheck size={14} aria-hidden="true" className="shrink-0 text-success" />

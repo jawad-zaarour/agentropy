@@ -6,6 +6,24 @@ All notable changes to agentropy are recorded here. The format follows [Keep a C
 
 ### Added
 
+- **Codex and Antigravity.** Each is found when it is installed and left out when it is not. For each: skills, subagents, commands, memory files and rules, hooks, MCP servers, settings files, plugins or extensions, projects and sessions, with the same lists, map, overview and search as for Claude.
+- **A switch between tools** at the top of the sidebar: every tool's things, or one tool's. It appears when more than one tool is installed. With every tool shown, rows carry the marks of the tools that read them.
+- **Copy to another tool.** A skill, a subagent, a command, a memory file, a hook or an MCP server can be copied from any tool to any other that has such a thing. The tool it goes to writes it in its own place and form; what cannot be carried over is named in the plan, and secret values are copied without being shown.
+- **New items for any tool.** The dialogs for a skill, a subagent, a rule or memory file, a hook and an MCP server ask which tool it is for, and show only what that tool has: its hook events, its places.
+- **Sessions of the other tools** in the session reader, with the timeline: prompts, answers, tool calls with what came back, times and tokens where the tool records them. A session of Codex or Antigravity can be removed: its files go to the trash and can be put back.
+- **A project's records, tool by tool.** With the screens narrowed to one tool, deleting a project's records removes that tool's and no other's. With every tool shown, each tool that keeps some removes its own, in one plan that names them.
+- **Discover installs for the tool you choose.** A skill or a subagent from the catalog goes to the tool the screens are narrowed to, or to the one picked beside the install button; the path shown is that tool's, and "installed" means installed for it. The catalog's hooks and plugins are Claude Code's, and the screen says so.
+- A file several tools read (`AGENTS.md`, a project's `.agents/skills`) is listed once, with all its readers, and a project several tools worked in is one project that counts the sessions of each.
+- A subagent or command written in TOML can be edited in the detail pane, like a Markdown file. What is saved is checked to be valid TOML first.
+- Each tool is shown by its own mark, in the colour of the text (`docs/logo/tools`).
+
+### Changed
+
+- `AGENTS.md` belongs to the tools that are built around it. Where Codex or Antigravity is installed, the file is listed under that tool, can be edited and removed, and names Claude Code as one of its readers.
+- The scan runs the tools side by side, then looks into every project folder any of them knows, so a skill for Codex in a project only Claude Code has worked in is found too.
+- A command of Claude Code can be copied, to another place or to another tool, and removed: its file goes to the trash.
+- A project only another tool has worked in can hold things for Claude Code (a skill in its `.claude` folder, a `CLAUDE.md`): they are listed too.
+
 - Project scaffold: Tauri 2 desktop shell, Rust core library, React + TypeScript UI.
 - The provider interface (`Provider`, `Host`, `Registry`) and the tool-neutral data model, with TypeScript types generated from Rust.
 - Claude provider, read-only: detection of Claude Code and the Claude desktop app; projects, sessions (metadata), memory, skills, commands, subagents, hooks, MCP servers, plugins and settings; disk usage per folder.
@@ -64,6 +82,7 @@ All notable changes to agentropy are recorded here. The format follows [Keep a C
 
 ### Changed
 
+- **A new logo.** The prompt and cursor give way to the letter **a** of agentropy: three loose particles close its ring and become one solid line, and its stem is the cursor. It is in the sidebar, the window, the taskbar and the installer. Its source files and the rules for using it are in [docs/design.md](docs/design.md#logo) and `docs/logo`.
 - **A new look.** The terminal-style interface is replaced by a calmer one: Geist Mono throughout, rounded cards, a black pill for what is selected, one blue accent, icons beside every kind of item, and light and dark themes. See [docs/design.md](docs/design.md).
 - Labels are written in sentence case and plain words. `user` scope is called **Global** everywhere, and subagents are called subagents everywhere.
 - Rows have two lines (the name, then what tells the item apart), and columns that say nothing are left out.

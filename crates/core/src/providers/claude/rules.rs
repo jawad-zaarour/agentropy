@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use super::Own;
 use super::markdown::{is_symlink, resolve_claude_root, validate_rule_relative_path};
 use crate::fsutil::path_string;
 use crate::host::Host;
@@ -20,7 +21,7 @@ pub(super) struct RuleRequest<'a> {
 
 pub(super) fn plan_create(
     host: &Host,
-    entities: &[Entity],
+    entities: Own<'_>,
     req: RuleRequest<'_>,
 ) -> Result<ChangePlan, PlanError> {
     let dest = resolve_rule_destination(
@@ -100,7 +101,7 @@ pub(super) fn plan_create(
 
 fn resolve_rule_destination(
     host: &Host,
-    entities: &[Entity],
+    entities: Own<'_>,
     scope: Scope,
     project: Option<&str>,
     target: RuleTarget,
@@ -129,7 +130,7 @@ fn resolve_rule_destination(
 
 pub(super) fn plan_copy(
     host: &Host,
-    entities: &[Entity],
+    entities: Own<'_>,
     source: &Entity,
     target_scope: Scope,
     target_project: Option<&str>,

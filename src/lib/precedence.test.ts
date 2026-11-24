@@ -154,3 +154,22 @@ describe("the index and the sentences", () => {
     ]);
   });
 });
+
+describe("other tools", () => {
+  it("an item of another tool neither hides one of Claude Code nor is hidden by it", () => {
+    const mine = item("skill", "review", "user");
+    const inApp = item("skill", "review", "project", "c:/work/app");
+    // The same name, for Codex: it reads its own folders, in its own order.
+    const codexGlobal = item("skill", "review", "user", null, { id: "codex-global", provider: "codex", consumers: ["codex"] });
+    const codexInApp = item("skill", "review", "project", "c:/work/app", { id: "codex-in-app", provider: "codex", consumers: ["codex"] });
+    expect(pairs([mine, inApp, codexGlobal, codexInApp])).toEqual([`${inApp.id} < ${mine.id} @ c:/work/app`]);
+    // Nothing is claimed about which of Codex's own wins.
+    expect(pairs([codexGlobal, codexInApp])).toEqual([]);
+  });
+
+  it("a file Claude Code reads beside another tool still follows Claude Code's order", () => {
+    const mine = item("skill", "review", "user", null, { consumers: ["claude-code", "claude-desktop"] });
+    const shared = item("skill", "review", "project", "c:/work/app", { provider: "codex", consumers: ["codex", "claude-code"] });
+    expect(pairs([mine, shared])).toEqual([`${shared.id} < ${mine.id} @ c:/work/app`]);
+  });
+});

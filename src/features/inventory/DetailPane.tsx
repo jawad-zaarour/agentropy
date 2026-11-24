@@ -189,7 +189,7 @@ export function DetailPane({
       .then((body) => {
         if (!cancelled) {
           setLoaded({ id: entityId, body });
-          if (body.language === "markdown") {
+          if (body.language === "markdown" || (body.language === "toml" && body.contentHash !== null)) {
             // A draft that says what the file says is over.
             fileLoaded(entityId, { text: body.text, hash: body.contentHash });
           }
@@ -218,7 +218,10 @@ export function DetailPane({
   const current = loaded?.id === entity.id ? loaded : null;
   const currentBody = current && "body" in current ? current.body : null;
   const isMarkdown = currentBody?.language === "markdown";
-  const canEdit = Boolean(isMarkdown && currentBody?.editable && onSaveMarkdown);
+  // A file written in TOML (a subagent of Codex) is text to edit, with no preview.
+  // A settings entry shown as TOML has no hash: it is a masked view, never a file to edit.
+  const isText = isMarkdown || (currentBody?.language === "toml" && currentBody.contentHash !== null);
+  const canEdit = Boolean(isText && currentBody?.editable && onSaveMarkdown);
   // Back to the preview when the item cannot be edited.
   const mode: MdMode = mdMode === "edit" && !canEdit ? "preview" : mdMode;
   /** What the content views show: the unsaved text when there is some, the file otherwise. */
@@ -342,7 +345,7 @@ export function DetailPane({
 
       {isSession && !entity.sensitive && (
         <div className="p-4">
-          <SessionReader key={entity.id} entityId={entity.id} reloadToken={reloadToken} wide={wide} onToggleWide={onToggleWide} />
+          <SessionReader key={entity.id} entityId={entity.id} provider={entity.provider} reloadToken={reloadToken} wide={wide} onToggleWide={onToggleWide} />
         </div>
       )}
 
@@ -353,13 +356,21 @@ export function DetailPane({
             <Eyebrow>Content</Eyebrow>
             {currentBody?.masked && <Badge tone="warn">Secrets masked</Badge>}
             {currentBody?.truncated && <Badge tone="warn">Truncated</Badge>}
-            {isMarkdown && currentBody && !currentBody.editable && <Badge>Read-only</Badge>}
+            {isText && currentBody && !currentBody.editable && <Badge>Read-only</Badge>}
             {draft && <Badge tone="warn">Unsaved changes</Badge>}
           </div>
-          {isMarkdown && <Segmented label="Content view" value={mode} onChange={setMdMode} options={modes} size="sm" />}
+          {isText && (
+            <Segmented
+              label="Content view"
+              value={isMarkdown || mode !== "preview" ? mode : "raw"}
+              onChange={setMdMode}
+              options={isMarkdown ? modes : modes.filter((option) => option.value !== "preview")}
+              size="sm"
+            />
+          )}
         </div>
 
-        {isMarkdown && currentBody?.readonlyReason && <p className="mb-3 text-xs text-dim">{currentBody.readonlyReason}</p>}
+        {isText && currentBody?.readonlyReason && <p className="mb-3 text-xs text-dim">{currentBody.readonlyReason}</p>}
         {saveError && (
           <p role="alert" className="mb-3 rounded-md bg-danger-soft px-3 py-2 text-xs text-danger">
             {saveError}
@@ -424,7 +435,7 @@ export function DetailPane({
         {currentBody &&
           (isMarkdown && mode === "preview" ? (
             <Markdown text={shownText} />
-          ) : isMarkdown && mode === "edit" ? (
+          ) : isText && mode === "edit" ? (
             <MarkdownEditor
               key={entity.id}
               text={shownText}
@@ -438,7 +449,7 @@ export function DetailPane({
             />
           ) : (
             <pre className="overflow-x-auto rounded-lg border border-line bg-raised p-3 text-[12.5px] leading-relaxed break-words whitespace-pre-wrap">
-              {isMarkdown ? shownText : currentBody.text}
+              {isText ? shownText : currentBody.text}
             </pre>
           ))}
       </div>

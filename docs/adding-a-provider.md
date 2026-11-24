@@ -1,38 +1,79 @@
 # Adding a provider
 
-A provider teaches agentropy about one tool family. The Claude provider (`crates/core/src/providers/claude/`) is the reference; this page describes the shape to copy.
+A provider teaches agentropy about one tool. There are two ways to write one, and the first is almost always the right one.
 
 Before writing code, add the tool's storage layout to [storage-layouts.md](storage-layouts.md), with a source for every path. Guessing paths is how adapters break.
 
-## 1. Create the module
+## 1. Describe the tool
 
-```text
-crates/core/src/providers/<tool>/
-├─ mod.rs        the Provider implementation
-├─ layout.rs     every path the provider uses, in one place
-└─ scan.rs       the read-only scan
+Most of what an AI coding tool keeps on disk has one of a few forms: a folder per skill, a file per subagent or command, a memory file, a list of MCP servers or of hooks inside a settings document. The **kit** (`crates/core/src/providers/kit/`) knows these forms. A provider says *where* its tool keeps them and gets the rest: the scan, the reading, the plans that create, change, copy and remove, the hand-over to other tools, what a plan may touch, and the fingerprint that notices changes.
+
+`providers/codex/mod.rs` is the example to copy. It is a list of places:
+
+```rust
+Kit {
+    provider: "codex",
+    name: "Codex",
+    places: vec![
+        place(Kind::Skill, Scope::User, at(agents.join("skills")), Shape::Skills).for_new(),
+        place(Kind::Skill, Scope::Project, At::InProject(".agents/skills"), Shape::Skills).for_new(),
+        place(Kind::Agent, Scope::User, at(home.join("agents")), Shape::Files { extension: "toml", depth: 1 }).for_new(),
+        place(Kind::Memory, Scope::Project, At::InProject("AGENTS.md"), Shape::File).for_new(),
+        place(Kind::McpServer, Scope::User, at(home.join("config.toml")), Shape::Servers(&mcp::CODEX)).for_new(),
+        place(Kind::Hook, Scope::User, at(home.join("hooks.json")), Shape::Hooks(&hooks::CODEX)).for_new(),
+        // ...
+    ],
+    roots: vec![home.clone()],
+    session_roots: vec![(home.join("sessions"), 3)],
+    hook_note: Some("..."),
+    rule_note: None,
+}
 ```
 
-Register it in `Registry::builtin()` in `crates/core/src/provider.rs` and declare the module in `providers/mod.rs`.
+| Part | What it says |
+|---|---|
+| `Place` | One kind of item, at one scope, in one place: a path on the machine (`At::Path`) or the same path inside every project (`At::InProject`). `for_new()` marks where new items of that kind and scope are written. `readers` names the surfaces that read it. |
+| `Shape` | How the place is read: `Skills` (a folder of skill folders), `Files` (one file an item, Markdown or TOML), `File` (one file that is one item), `Servers` and `Hooks` (entries of a JSON or TOML document), `Settings`. |
+| `mcp::Flavor`, `hooks::Flavor` | What the tool calls things inside a settings document: the key its servers are listed under, its word for a remote address, its hook events, whether a timeout counts seconds or milliseconds. Add a constant for a tool whose words are new. |
+| `roots` | The tool's own data folders. Plans may write there. |
+| `session_roots` | Where sessions are kept, for the fingerprint: a session that grows is not a change, one that appears is. |
 
-## 2. Implement the interface
+Then implement `Tool` (`kit/tool.rs`): `info`, `detect`, `kit`, how well sessions can be read, and `scan_own` for what is the tool's own: the projects it has worked in (`found.note_project`), its sessions (`pager::session_entity`), its plugins. A session reader turns a transcript into `pager::Entries` (`prompt`, `said`, `tool`, `result`, `thinking`, `done`, `used`); masking, shortening and paging are done for it. Wrap the tool in `Described` and register it in `Registry::builtin()`.
+
+Detection must look for something that is the tool's alone. Two tools can share a folder (`~/.gemini` was Gemini CLI's and is Antigravity's): the folder says nothing by itself, and a tool that is not installed is not scanned at all.
+
+## 2. Or implement the interface yourself
+
+The Claude provider (`providers/claude/`) does, because Claude Code changes much of its state through its own command. The interface:
 
 ```rust
 pub trait Provider: Send + Sync {
     fn info(&self) -> ProviderInfo;                 // id, name, surfaces
     fn detect(&self, host: &Host) -> Detection;     // what is installed, and where
-    fn capabilities(&self) -> Capabilities;         // per kind: read / create / edit / delete
+    fn capabilities(&self) -> Capabilities;         // per kind: read / create / edit / delete; hook events
     fn scan(&self, host: &Host, request: &ScanRequest) -> Scan;
+    fn scan_projects(&self, host: &Host, projects: &[String]) -> Scan;     // inside the project folders any tool knows
     fn read(&self, host: &Host, entity: &Entity, page: Page) -> Result<Body, ReadError>;
+    fn read_session(&self, host: &Host, entity: &Entity, from: SessionFrom) -> Result<SessionPage, ReadError>;
+    fn mcp_draft(..) -> Result<McpEditDraft, ReadError>;                    // what the edit forms start from
+    fn hook_draft(..) -> Result<HookInput, ReadError>;
     fn plan(&self, host: &Host, change: &Change, entities: &[Entity]) -> Result<ChangePlan, PlanError>;
+    fn export(&self, host: &Host, entity: &Entity, entities: &[Entity]) -> Result<Portable, PlanError>;
+    fn import(&self, host: &Host, item: &Portable, landing: Landing, entities: &[Entity]) -> Result<ChangePlan, PlanError>;
     fn owned_paths(&self, host: &Host, entities: &[Entity]) -> OwnedPaths;   // what belongs to the tool; nothing else is ever touched
     fn watch(&self, host: &Host) -> Vec<WatchPath>;
+    fn fingerprint(&self, host: &Host, entities: &[Entity]) -> String;
     fn running(&self, host: &Host) -> Vec<RunningInstance> { Vec::new() }
-    fn templates(&self) -> Vec<Template> { Vec::new() }
 }
 ```
 
-A tool family can have several **surfaces** (Claude: the CLI and the desktop app; Antigravity: app, CLI and IDE). List them in `info()` and name the ones that read each item in `Entity::consumers`.
+A tool can have several **surfaces** (Claude: the CLI and the desktop app). List them in `info()` and name the ones that read each item in `Entity::consumers`.
+
+### Handing items to other tools
+
+An item never goes from one tool's form straight into another's. `export` gives it as what it *is* (`transfer::Portable`: a skill folder, a subagent's name, description and instructions, a server's command and values, a hook's moment and command), and `import` writes that in the tool's own place and form. Three tools are three readers and three writers, not six converters. `transfer::plan` routes every change: to the tool an existing item belongs to, to the tool a new item names, and for a copy to another tool through `export` and `import`. The executor is then given what both tools own.
+
+A scan takes two steps. `scan` reads the tool's own data, names the projects it has worked in and looks into those; `scan_projects` is then given the folders the *other* tools named, and lists what the tool's own places hold in them, without reporting the folders as its own projects. A file that belongs to another tool but is read in passing is marked `"guest": true` in its `attrs`: where the other tool is installed, its entity takes the file over and keeps the guest as a reader.
 
 ## 3. Follow the rules
 

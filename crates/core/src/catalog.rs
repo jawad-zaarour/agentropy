@@ -184,6 +184,9 @@ pub enum Reach {
 /// A source has nothing in memory yet. Not a failure: the full search fetches it.
 pub(crate) const NOT_AT_HAND: &str = "not fetched yet";
 
+/// What a tool without plugins answers a search with. It is not an error to report.
+pub(crate) const NO_PLUGINS: &str = "This tool has no plugins to offer.";
+
 /// Search open web registries (`skills.sh`, `aitmpl.com`) and optionally live GitHub
 /// repositories (`include_github`) for `kind` matching `query`.
 ///
@@ -373,6 +376,7 @@ pub fn search_plugins(
         match provider.plugin_search(host, query.trim(), reach) {
             Ok(found) => items.extend(found),
             Err(reason) if reason == NOT_AT_HAND => complete = false,
+            Err(reason) if reason == NO_PLUGINS => {}
             Err(reason) => errors.push(reason),
         }
     }
@@ -1593,6 +1597,7 @@ fn parse_remote_hook_json(raw: &str) -> Result<(HookInput, Option<String>), Stri
                         handler_type,
                         action: action.to_string(),
                         timeout,
+                        provider: None,
                     },
                     desc,
                 ));

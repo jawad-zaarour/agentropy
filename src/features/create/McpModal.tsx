@@ -1,5 +1,6 @@
 import { KeyRound, Plus, Trash2 } from "lucide-react";
 import { type Dispatch, type SetStateAction, useEffect, useMemo, useState } from "react";
+import { useWorkbench } from "../../app/workbench";
 import { Button, IconButton } from "../../components/ui/Button";
 import { Eyebrow } from "../../components/ui/Card";
 import { Dialog } from "../../components/ui/Dialog";
@@ -9,9 +10,10 @@ import { type Entity, errorText, getMcpEditDraft, type McpTransport, type Secret
 import { plural } from "../../lib/format";
 import type { CreateTarget } from "../../lib/kinds";
 import { MASK } from "../../lib/mask";
+import { toolWord } from "../../lib/tools";
 import { joinArgs, type ParsedArgs, parseArgs } from "./args";
 import { extractProjects, serverNameProblem } from "./builders";
-import { DialogActions, type SubmitChange, useTarget } from "./parts";
+import { DialogActions, placesNotOffered, placesOf, type SubmitChange, ToolPicker, useTarget, useToolChoice, withPlace } from "./parts";
 import { ScopePicker } from "./ScopePicker";
 
 interface SecretRow {
@@ -33,7 +35,7 @@ interface McpModalProps {
 }
 
 const TRANSPORTS: SegmentOption<McpTransport>[] = [
-  { value: "stdio", label: "Local command", title: "stdio: Claude starts a program on this machine" },
+  { value: "stdio", label: "Local command", title: "stdio: the tool starts a program on this machine" },
   { value: "http", label: "HTTP", title: "Streamable HTTP: a remote server" },
   { value: "sse", label: "SSE", title: "Server-sent events: the older remote transport" },
 ];
@@ -159,6 +161,14 @@ export function McpModal({ entities, editingEntity, target: initial, onClose, on
     editingEntity ? { scope: editingEntity.scope, project: editingEntity.project } : initial,
     projects,
   );
+  const { tools } = useWorkbench();
+  const picked = useToolChoice("mcp-server");
+  // A server that exists stays with its tool.
+  const toolId = editingEntity ? editingEntity.provider : picked.toolId;
+  const isClaude = toolId === "claude";
+  const owner = editingEntity ? (tools.find((item) => item.id === editingEntity.provider) ?? null) : picked.tool;
+  const word = toolWord(owner);
+  const choice = withPlace(picked, "mcp-server", scope, setScope);
   const [loading, setLoading] = useState(isEdit);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [name, setName] = useState(editingEntity?.name ?? "");
@@ -233,6 +243,7 @@ export function McpModal({ entities, editingEntity, target: initial, onClose, on
         env: toSecretOps(envRows),
         headers: toSecretOps(headerRows),
         sourceEntityId: editingEntity?.id ?? null,
+        provider: toolId,
       },
     });
   }
@@ -240,7 +251,7 @@ export function McpModal({ entities, editingEntity, target: initial, onClose, on
   return (
     <Dialog
       title={isEdit ? `Edit MCP server ${editingEntity.name}` : "Add MCP server"}
-      description="An MCP server gives Claude extra tools, such as a database, a browser or an issue tracker."
+      description={`An MCP server gives ${isClaude ? "Claude" : word} extra tools, such as a database, a browser or an issue tracker.`}
       onClose={onClose}
       footer={
         loadError ? (
@@ -263,14 +274,16 @@ export function McpModal({ entities, editingEntity, target: initial, onClose, on
         </p>
       ) : (
         <div className="space-y-4">
+          {!isEdit && <ToolPicker choice={choice} />}
           <ScopePicker
             scope={scope}
             onScope={setScope}
             project={project}
             onProject={setProject}
             projects={projects}
-            allowProjectLocal
-            paths={{ user: "~/.claude.json", project: ".mcp.json", "project-local": "~/.claude.json (this project's entry)" }}
+            allowProjectLocal={isClaude}
+            paths={isClaude ? { user: "~/.claude.json", project: ".mcp.json", "project-local": "~/.claude.json (this project's entry)" } : placesOf(owner, "mcp-server")}
+            unavailable={isEdit ? undefined : placesNotOffered(owner, "mcp-server")}
             label={isEdit ? "Saved in" : "Save to"}
             locked={isEdit ? STAYS : undefined}
           />
@@ -290,7 +303,7 @@ export function McpModal({ entities, editingEntity, target: initial, onClose, on
           </Field>
 
           <div>
-            <p className="mb-1 text-xs font-medium text-dim">How Claude reaches it</p>
+            <p className="mb-1 text-xs font-medium text-dim">How {isClaude ? "Claude" : word} reaches it</p>
             <Segmented label="Transport" value={transport} onChange={setTransport} options={TRANSPORTS} size="sm" />
           </div>
 

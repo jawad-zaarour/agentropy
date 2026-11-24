@@ -20,8 +20,8 @@ interface CreateDialogsProps {
   entities: Entity[];
   onClose: () => void;
   onSubmit: SubmitChange;
-  /** Leave the dialog for the community catalog, keeping the target it was aimed at. */
-  onDiscover: (kind: CatalogKind, target?: CreateTarget) => void;
+  /** Leave the dialog for the community catalog, keeping the target it was aimed at and the tool it was for. */
+  onDiscover: (kind: CatalogKind, target?: CreateTarget, toolId?: string) => void;
 }
 
 /**
@@ -43,9 +43,9 @@ export default function CreateDialogs({ request, entities, onClose, onSubmit, on
   const common = { entities, target, onClose, onSubmit };
   switch (kind) {
     case "skill":
-      return <SkillModal {...common} onOpenCatalog={() => onDiscover("skill", target)} />;
+      return <SkillModal {...common} onOpenCatalog={(toolId) => onDiscover("skill", target, toolId)} />;
     case "agent":
-      return <AgentModal {...common} onOpenCatalog={() => onDiscover("agent", target)} />;
+      return <AgentModal {...common} onOpenCatalog={(toolId) => onDiscover("agent", target, toolId)} />;
     case "hook":
       return <HookModal {...common} editingEntity={null} onOpenCatalog={() => onDiscover("hook", target)} />;
     case "memory":

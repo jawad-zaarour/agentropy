@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+use super::Own;
 use super::layout::Layout;
 use super::scan::truncate;
 use crate::fsutil::{content_hash, normalize_lf, path_string};
@@ -58,7 +59,7 @@ fn resolve_settings_file(
     host: &Host,
     scope: Scope,
     project: Option<&str>,
-    entities: &[Entity],
+    entities: Own<'_>,
 ) -> Result<PathBuf, PlanError> {
     let layout = Layout::resolve(host);
     match scope {
@@ -272,7 +273,7 @@ pub(super) fn plan_create(
     host: &Host,
     input: &HookInput,
     files: &[HookFile],
-    entities: &[Entity],
+    entities: Own<'_>,
 ) -> Result<ChangePlan, PlanError> {
     let event = input.event.trim();
     if !HOOK_EVENTS.contains(&event) {
@@ -492,7 +493,7 @@ fn append_hook_to_file(
 
 pub(super) fn plan_copy(
     host: &Host,
-    entities: &[Entity],
+    entities: Own<'_>,
     source: &Entity,
     target_scope: Scope,
     target_project: Option<&str>,
@@ -807,6 +808,7 @@ pub fn get_hook_edit_draft(hook: &Entity) -> Result<HookInput, ReadError> {
             .get("timeout")
             .and_then(Value::as_u64)
             .and_then(|seconds| u32::try_from(seconds).ok()),
+        provider: None,
     })
 }
 
@@ -984,6 +986,7 @@ mod tests {
             handler_type: HookHandlerType::Command,
             action: action.to_string(),
             timeout,
+            provider: None,
         }
     }
 

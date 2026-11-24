@@ -9,8 +9,30 @@ import type { SkillExtraFile } from "./SkillExtraFile";
 /**
  * What the user asked for, in tool-neutral terms.
  */
-export type Change = { "change": "create-skill", scope: Scope, project: string | null, slug: string, content: string, extraFiles: Array<SkillExtraFile>, overwrite: boolean, } | { "change": "create-agent", scope: Scope, project: string | null, slug: string, content: string, overwrite: boolean, } | { "change": "create-rule", scope: Scope, project: string | null, target: RuleTarget, relativeName: string, content: string, overwrite: boolean, } | { "change": "create-hook", input: HookInput, 
+export type Change = { "change": "create-skill", scope: Scope, project: string | null, slug: string, content: string, extraFiles: Array<SkillExtraFile>, overwrite: boolean, 
+/**
+ * The tool to create it for. Left out: Claude, as before there were others.
+ */
+provider?: string, } | { "change": "create-agent", scope: Scope, project: string | null, slug: string, content: string, overwrite: boolean, 
+/**
+ * The tool to create it for. Left out: Claude, as before there were others.
+ */
+provider?: string, } | { "change": "create-rule", scope: Scope, project: string | null, target: RuleTarget, relativeName: string, content: string, overwrite: boolean, 
+/**
+ * The tool to create it for. Left out: Claude, as before there were others.
+ */
+provider?: string, } | { "change": "create-hook", input: HookInput, 
 /**
  * The files the hook's command runs, written with it.
  */
-files: Array<HookFile>, } | { "change": "update-hook", entityId: string, input: HookInput, } | { "change": "install-plugin", provider: string, pluginId: string, scope: Scope, project: string | null, } | { "change": "edit-markdown", entityId: string, newText: string, expectedHash: string, } | { "change": "upsert-mcp", input: McpServerInput, } | { "change": "copy-item", entityId: string, targetScope: Scope, targetProject: string | null, newName: string | null, overwrite: boolean, } | { "change": "promote-skill", sourceEntityId: string, duplicateEntityIds: Array<string>, overwriteGlobal: boolean, } | { "change": "delete", entityIds: Array<string>, } | { "change": "set-enabled", entityId: string, enabled: boolean, };
+files: Array<HookFile>, } | { "change": "update-hook", entityId: string, input: HookInput, } | { "change": "install-plugin", provider: string, pluginId: string, scope: Scope, project: string | null, } | { "change": "edit-markdown", entityId: string, newText: string, expectedHash: string, } | { "change": "upsert-mcp", input: McpServerInput, } | { "change": "copy-item", entityId: string, targetScope: Scope, targetProject: string | null, newName: string | null, overwrite: boolean, 
+/**
+ * The tool to copy it to. Left out: the tool the item belongs to.
+ * Another tool: the item is handed over in that tool's own form.
+ */
+targetProvider?: string, } | { "change": "promote-skill", sourceEntityId: string, duplicateEntityIds: Array<string>, overwriteGlobal: boolean, } | { "change": "delete", entityIds: Array<string>, 
+/**
+ * For a project, which several tools can keep records of: the tool
+ * whose records to remove. Left out: every tool's.
+ */
+provider?: string, } | { "change": "set-enabled", entityId: string, enabled: boolean, };

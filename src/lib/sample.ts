@@ -89,6 +89,161 @@ function megabytes(bytes: number): string {
   return `${(bytes / 1_048_576).toFixed(1)} MB`;
 }
 
+/** The other tools of the preview, by provider: the program that reads their files, and the folder they keep them in. */
+const OTHER_TOOLS: Record<string, { surface: string; name: string; folder: string }> = {
+  codex: { surface: "codex", name: "Codex", folder: ".codex" },
+  antigravity: { surface: "antigravity", name: "Antigravity", folder: ".gemini\\config" },
+};
+
+/**
+ * A few things of Codex and Antigravity, so the preview shows what
+ * a machine with several tools looks like: items of each, some that two of
+ * them read, and a project they all work in.
+ */
+function addOtherTools(items: Entity[], projectKey: (name: string) => string): void {
+  const app = projectKey("storefront");
+  const appFolder = "C:\\work\\storefront";
+  const of = (provider: string, kind: Kind, name: string, path: string, extra: Partial<Entity> = {}) =>
+    items.push(entity(kind, name, { provider, consumers: [OTHER_TOOLS[provider].surface], source: { path, pointer: null }, ...extra }));
+  const session = (provider: string, name: string, path: string, daysAgo: number, from: string) => {
+    const last = NOW - daysAgo * DAY;
+    of(provider, "session", name, path, {
+      scope: "project",
+      project: app,
+      sizeBytes: 480_000,
+      modifiedMs: last,
+      attrs: {
+        sessionId: `${provider}-sample-${daysAgo}`,
+        cwd: appFolder,
+        started: new Date(last - 2_400_000).toISOString(),
+        lastActivity: new Date(last).toISOString(),
+        userMessages: 4,
+        assistantMessages: 11,
+        startedFrom: from,
+      },
+    });
+  };
+
+  // Codex.
+  of("codex", "skill", "release-notes", `${HOME}\\.agents\\skills\\release-notes\\SKILL.md`, {
+    description: "Writes release notes from the merged pull requests. Use before a release.",
+    attrs: { folder: `${HOME}\\.agents\\skills\\release-notes`, files: 2 },
+  });
+  of("codex", "skill", "db-migrations", `${appFolder}\\.agents\\skills\\db-migrations\\SKILL.md`, {
+    scope: "project",
+    project: app,
+    description: "Writes and checks database migrations for this project.",
+    consumers: ["codex", "antigravity"],
+    attrs: { folder: `${appFolder}\\.agents\\skills\\db-migrations`, files: 3 },
+  });
+  of("codex", "agent", "planner", `${HOME}\\.codex\\agents\\planner.toml`, { description: "Plans the work before it starts." });
+  of("codex", "memory", "AGENTS.md", `${appFolder}\\AGENTS.md`, { scope: "project", project: app, consumers: ["codex", "antigravity", "claude-code"] });
+  of("codex", "mcp-server", "docs", `${HOME}\\.codex\\config.toml`, {
+    description: "npx -y docs-server",
+    sizeBytes: 0,
+    source: { path: `${HOME}\\.codex\\config.toml`, pointer: "/mcp_servers/docs" },
+    attrs: { transport: "stdio", command: "npx", args: ["-y", "docs-server"], envNames: ["DOCS_TOKEN"], headerNames: [] },
+  });
+  of("codex", "hook", "PreToolUse [shell]", `${HOME}\\.codex\\hooks.json`, {
+    description: "python3 guard.py",
+    sizeBytes: 0,
+    source: { path: `${HOME}\\.codex\\hooks.json`, pointer: "/hooks/PreToolUse/0/hooks/0" },
+    attrs: { event: "PreToolUse", matcher: "shell", type: "command", action: "python3 guard.py", timeout: 10 },
+  });
+  session("codex", "Add a test for the parser", `${HOME}\\.codex\\sessions\\2026\\11\\18\\rollout-sample-one.jsonl`, 1.2, "Codex Desktop");
+  session("codex", "Why is the build slow?", `${HOME}\\.codex\\sessions\\2026\\11\\15\\rollout-sample-two.jsonl`, 4.4, "codex_cli_rs");
+
+  // Antigravity.
+  of("antigravity", "skill", "changelog", `${HOME}\\.gemini\\skills\\changelog\\SKILL.md`, {
+    description: "Keeps CHANGELOG.md in step with what was merged.",
+    attrs: { folder: `${HOME}\\.gemini\\skills\\changelog`, files: 1 },
+  });
+  of("antigravity", "memory", "GEMINI.md", `${HOME}\\.gemini\\GEMINI.md`);
+  of("antigravity", "skill", "ui-review", `${HOME}\\.gemini\\config\\skills\\ui-review\\SKILL.md`, {
+    description: "Reviews a screen against the design system.",
+    attrs: { folder: `${HOME}\\.gemini\\config\\skills\\ui-review`, files: 4 },
+  });
+  of("antigravity", "memory", "rules/tests.md", `${appFolder}\\.agents\\rules\\tests.md`, { scope: "project", project: app, description: "Rule", attrs: { rule: true, trigger: "model_decision" } });
+  of("antigravity", "mcp-server", "browser", `${HOME}\\.gemini\\config\\mcp_config.json`, {
+    description: "npx -y browser-server",
+    sizeBytes: 0,
+    source: { path: `${HOME}\\.gemini\\config\\mcp_config.json`, pointer: "/mcpServers/browser" },
+    attrs: { transport: "stdio", command: "npx", args: ["-y", "browser-server"], envNames: [], headerNames: [] },
+  });
+  session("antigravity", "Run the linter", `${HOME}\\.gemini\\antigravity-ide\\brain\\sample-one\\.system_generated\\logs\\transcript.jsonl`, 0.4, "Antigravity IDE");
+
+  // Every project says what each tool keeps of it, as the core sets it down.
+  for (const project of items.filter((item) => item.kind === "project")) {
+    project.attrs.byTool = {
+      claude: { sessions: Number(project.attrs.sessions) || 0, transcriptBytes: Number(project.attrs.transcriptBytes) || 0, lastActivity: project.attrs.lastActivity ?? null },
+    };
+  }
+  // The project all of them work in counts their sessions too.
+  const project = items.find((item) => item.kind === "project" && item.project === app);
+  if (project) {
+    project.consumers = [...project.consumers, "codex", "antigravity"];
+    for (const provider of ["codex", "antigravity"]) {
+      const theirs = items.filter((item) => item.kind === "session" && item.provider === provider && item.project === app);
+      const bytes = theirs.reduce((sum, session) => sum + session.sizeBytes, 0);
+      (project.attrs.byTool as Record<string, unknown>)[provider] = {
+        sessions: theirs.length,
+        transcriptBytes: bytes,
+        lastActivity: theirs.map((session) => String(session.attrs.lastActivity)).sort().pop() ?? null,
+      };
+      project.attrs.sessions = (Number(project.attrs.sessions) || 0) + theirs.length;
+      project.attrs.transcriptBytes = (Number(project.attrs.transcriptBytes) || 0) + bytes;
+      project.sizeBytes += bytes;
+    }
+  }
+}
+
+/** Where each tool of the preview writes a new item: for every project, and inside one. */
+const SAMPLE_PLACES: Record<string, Partial<Record<Kind, [user: string | null, project: string | null]>>> = {
+  codex: {
+    skill: ["~/.agents/skills", ".agents/skills"],
+    agent: ["~/.codex/agents", ".codex/agents"],
+    memory: ["~/.codex/AGENTS.md", "AGENTS.md"],
+    hook: ["~/.codex/hooks.json", ".codex/hooks.json"],
+    "mcp-server": ["~/.codex/config.toml", null],
+  },
+  antigravity: {
+    skill: ["~/.gemini/config/skills", ".agents/skills"],
+    agent: ["~/.gemini/config/agents", ".agents/agents"],
+    memory: ["~/.gemini/GEMINI.md", "AGENTS.md"],
+    hook: ["~/.gemini/config/hooks.json", ".agents/hooks.json"],
+    "mcp-server": ["~/.gemini/config/mcp_config.json", ".agents/mcp_config.json"],
+  },
+};
+
+/** What a tool of the preview says it is, and what it can do. */
+function otherToolReport(provider: string, docsUrl: string, noCreate: Kind[], hookEvents: string[]): Inventory["providers"][number] {
+  const tool = OTHER_TOOLS[provider];
+  const yes = { support: "yes" as const };
+  const no = (reason: string) => ({ support: "no" as const, reason });
+  const kinds: Kind[] = ["project", "session", "memory", "skill", "command", "agent", "hook", "mcp-server", "plugin", "setting"];
+  const files: Kind[] = ["memory", "skill", "command", "agent", "hook", "mcp-server"];
+  return {
+    info: { id: provider, name: tool.name, surfaces: [{ id: tool.surface, name: tool.name }], docsUrl },
+    detection: { surfaces: [{ surface: tool.surface, installed: true, version: null, roots: [`${HOME}\\${tool.folder}`], notes: [] }] },
+    capabilities: {
+      kinds: kinds.map((kind) => {
+        const [userPlace, projectPlace] = SAMPLE_PLACES[provider]?.[kind] ?? [null, null];
+        return {
+          kind,
+          read: yes,
+          create: files.includes(kind) && !noCreate.includes(kind) ? yes : no(`${tool.name} has none of these.`),
+          edit: files.includes(kind) ? yes : no("Not editable for this item kind."),
+          delete: files.includes(kind) || kind === "session" || kind === "project" ? yes : no(`This is removed in ${tool.name} itself.`),
+          ...(userPlace ? { userPlace } : {}),
+          ...(projectPlace ? { projectPlace } : {}),
+        };
+      }),
+      hookEvents,
+      hookHandlers: ["command"],
+    },
+  };
+}
+
 function buildEntities(): Entity[] {
   serial = 0;
   const items: Entity[] = [];
@@ -276,6 +431,8 @@ function buildEntities(): Entity[] {
       }
     });
 
+  addOtherTools(items, projectKey);
+
   return [...items, ...created].map((item) => {
     const edit = edits.get(item.id);
     return edit ? { ...item, ...edit } : item;
@@ -460,8 +617,10 @@ export function sampleInventory(): Inventory {
             },
           ],
         },
-        capabilities: { kinds: [] },
+        capabilities: { kinds: [], hookEvents: [], hookHandlers: ["command", "http", "prompt", "agent"] },
       },
+      otherToolReport("codex", "https://developers.openai.com/codex", ["command"], ["PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SessionStart", "SessionEnd", "PreCompact"]),
+      otherToolReport("antigravity", "https://antigravity.google/docs", ["command"], ["PreToolUse", "PostToolUse", "PreInvocation", "PostInvocation", "SessionStart", "Stop"]),
     ],
     entities,
     edges: buildEdges(entities),
@@ -478,6 +637,9 @@ export function sampleInventory(): Inventory {
       { surface: "claude-code", label: "file-history", path: `${HOME}\\.claude\\file-history`, bytes: 41 * 1_048_576, files: 2361 },
       { surface: "claude-code", label: "skills", path: `${HOME}\\.claude\\skills`, bytes: 9 * 1_048_576, files: 481 },
       { surface: "claude-code", label: "(loose files)", path: `${HOME}\\.claude`, bytes: 2_100_000, files: 11 },
+      { surface: "codex", label: "sessions", path: `${HOME}\\.codex\\sessions`, bytes: 64 * 1_048_576, files: 212 },
+      { surface: "codex", label: "plugins", path: `${HOME}\\.codex\\plugins`, bytes: 22 * 1_048_576, files: 640 },
+      { surface: "antigravity", label: "antigravity-ide", path: `${HOME}\\.gemini\\antigravity-ide`, bytes: 148 * 1_048_576, files: 1820 },
     ],
     counts: kinds.map((kind) => ({ kind, count: entities.filter((item) => item.kind === kind).length })),
     scannedAtMs: NOW,
@@ -638,8 +800,16 @@ function samplePlanRemoveServer(server: Entity): PendingPlan {
   };
 }
 
-export function samplePlanDelete(id: string): PendingPlan {
+export function samplePlanDelete(id: string, provider: string | null = null): PendingPlan {
   const project = buildEntities().find((item) => item.id === id);
+  // Another tool's records of a project are its sessions there.
+  if (project?.kind === "project" && provider !== null && provider !== "claude") {
+    const theirs = buildEntities().filter((item) => item.kind === "session" && item.provider === provider && item.project === project.project && !isHidden(item));
+    if (theirs.length === 0) {
+      throw new Error(`${OTHER_TOOLS[provider]?.name ?? "This tool"} keeps no sessions of this project.`);
+    }
+    return samplePlanDeleteMany(theirs.map((session) => session.id));
+  }
   if (project?.kind === "session") {
     return samplePlanDeleteSession(project);
   }
@@ -1161,6 +1331,20 @@ export function samplePlanChange(change: Change): PendingPlan {
   planSerial += 1;
   const planId = `sample-plan-${planSerial}`;
   const draft = draftOf(change);
+  // For another tool, the new item is that tool's: listed under it, in its own folder.
+  const forTool =
+    change.change === "copy-item"
+      ? change.targetProvider
+      : change.change === "create-hook" || change.change === "upsert-mcp"
+        ? change.input.provider
+        : "provider" in change
+          ? change.provider
+          : null;
+  const other = forTool ? OTHER_TOOLS[forTool] : undefined;
+  if (draft && forTool && other) {
+    draft.path = draft.path.replace("\\.claude", `\\${other.folder}`);
+    draft.item = { ...draft.item, provider: forTool, consumers: [other.surface], source: { ...draft.item.source, path: draft.item.source.path.replace("\\.claude", `\\${other.folder}`) } };
+  }
   pendingChange = { planId, change, draft };
   pending = null;
 
@@ -1427,7 +1611,7 @@ function applySampleChange(): Receipt {
   }
   // Replacing: the item that was there gives way to the new one, and a copy of it is kept.
   const sameSlot = (item: Entity) =>
-    item.kind === draft.item.kind && item.name === draft.item.name && item.scope === draft.item.scope && item.project === draft.item.project;
+    item.provider === draft.item.provider && item.kind === draft.item.kind && item.name === draft.item.name && item.scope === draft.item.scope && item.project === draft.item.project;
   const edited = change.change === "upsert-mcp" ? change.input.sourceEntityId : null;
   const replaced = buildEntities().filter((item) => !isHidden(item) && (item.id === edited || sameSlot(item)));
   created = [...created.filter((item) => !replaced.includes(item)), draft.item];

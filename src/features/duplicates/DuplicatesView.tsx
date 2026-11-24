@@ -66,6 +66,8 @@ export function DuplicatesView({ groups, loading, onRefresh }: DuplicatesViewPro
   const [pairByGroup, setPairByGroup] = useState<Map<string, [string, string]>>(() => new Map());
   const [comparing, setComparing] = useState<string | null>(null);
 
+  // With the screens narrowed to another tool there are none to show: they are Claude Code's.
+  const otherTool = bench.tool !== null && bench.tool.id !== "claude" ? bench.tool : null;
   const exactGroups = groups.filter((group) => group.kind === "exact");
   const conflictGroups = groups.filter((group) => group.kind === "name-conflict");
   const totalWasted = exactGroups.reduce((sum, group) => sum + group.wastedBytes, 0);
@@ -168,9 +170,16 @@ export function DuplicatesView({ groups, loading, onRefresh }: DuplicatesViewPro
 
         {!loading && groups.length === 0 && (
           <Card label="Result">
-            <EmptyState icon={CircleCheck} title="No duplicated skills">
-              Every skill on this machine exists once. Nothing to tidy up.
-            </EmptyState>
+            {otherTool ? (
+              <EmptyState icon={CircleCheck} title={`Not looked for among ${otherTool.name}'s skills`}>
+                Duplicates are looked for among Claude Code's skills, which it keeps one folder per project. Choose Claude or All tools in the sidebar to see
+                them.
+              </EmptyState>
+            ) : (
+              <EmptyState icon={CircleCheck} title="No duplicated skills">
+                Every skill on this machine exists once. Nothing to tidy up.
+              </EmptyState>
+            )}
           </Card>
         )}
 

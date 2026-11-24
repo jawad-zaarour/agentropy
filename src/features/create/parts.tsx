@@ -2,12 +2,15 @@
 // at, the write/preview field for its text, and the notes around it.
 
 import { Compass, Eye, Pencil } from "lucide-react";
-import { type ReactNode, useId, useState } from "react";
+import { type ReactNode, useId, useMemo, useState } from "react";
+import { useWorkbench } from "../../app/workbench";
 import { Button } from "../../components/ui/Button";
 import { Checkbox, Textarea } from "../../components/ui/Field";
 import { Segmented, type SegmentOption } from "../../components/ui/Segmented";
-import type { Entity, Scope } from "../../lib/api";
+import { toolIcon } from "../../components/ui/ToolIcon";
+import type { Entity, Kind, Scope } from "../../lib/api";
 import type { CreateTarget } from "../../lib/kinds";
+import { placeFor, scopeProblem, type Tool, toolsThatTake, toolWord } from "../../lib/tools";
 import { Markdown } from "../editors/Markdown";
 import type { ProjectOption } from "./builders";
 
@@ -21,6 +24,92 @@ export function useTarget(initial: CreateTarget | undefined, projects: ProjectOp
   /** False while a project scope has no project chosen. */
   const valid = scope === "user" || project !== "";
   return { scope, setScope, project, setProject, target, valid };
+}
+
+/** The tool a new item is for, and the tools it could be for. */
+export interface ToolChoice {
+  /** The chosen tool. Null only before the first scan has said which tools there are. */
+  tool: Tool | null;
+  /** Its id, as a change names it. */
+  toolId: string;
+  /** True when the item is for Claude Code, which has fields the other tools do not. */
+  isClaude: boolean;
+  /** The tool as a sentence names it. */
+  word: string;
+  /** The installed tools that can take an item of this kind. */
+  able: Tool[];
+  setToolId: (toolId: string) => void;
+}
+
+/**
+ * Which tool a new item of a kind is for. It starts as the tool the lists
+ * are narrowed to, when that one can take the kind, and otherwise as the
+ * first that can.
+ */
+export function useToolChoice(kind: Kind): ToolChoice {
+  const { tools, tool: current } = useWorkbench();
+  const able = useMemo(() => toolsThatTake(tools, kind), [tools, kind]);
+  const [chosen, setToolId] = useState<string>(current?.id ?? "");
+  const tool = able.find((item) => item.id === chosen) ?? able[0] ?? null;
+  const toolId = tool?.id ?? "claude";
+  return { tool, toolId, isClaude: toolId === "claude", word: toolWord(tool), able, setToolId };
+}
+
+/** The places a tool does not have for a kind of item, each with the reason, as the scope picker takes them. */
+export function placesNotOffered(tool: Tool | null, kind: Kind): Partial<Record<"user" | "project" | "project-local", string>> {
+  const out: Partial<Record<"user" | "project" | "project-local", string>> = {};
+  for (const scope of ["user", "project", "project-local"] as const) {
+    const reason = scopeProblem(tool, kind, scope);
+    if (reason !== null) {
+      out[scope] = reason;
+    }
+  }
+  return out;
+}
+
+/**
+ * A tool choice that keeps the place valid: choosing a tool that does not
+ * have the place the draft is aimed at moves the draft to Global.
+ */
+export function withPlace(choice: ToolChoice, kind: Kind, scope: Scope, setScope: (scope: Scope) => void): ToolChoice {
+  return {
+    ...choice,
+    setToolId: (toolId) => {
+      choice.setToolId(toolId);
+      const next = choice.able.find((tool) => tool.id === toolId) ?? null;
+      if (scopeProblem(next, kind, scope) !== null) {
+        setScope(scopeProblem(next, kind, "user") === null ? "user" : "project");
+      }
+    },
+  };
+}
+
+/**
+ * The path each choice of place writes to, for a tool other than Claude Code:
+ * the tool says where it keeps a new item of this kind. Undefined when it
+ * says nothing, so the picker shows no path it cannot vouch for.
+ */
+export function placesOf(tool: Tool | null, kind: Kind, slug = ""): Partial<Record<"user" | "project", string>> | undefined {
+  const user = placeFor(tool, kind, "user", slug);
+  const project = placeFor(tool, kind, "project", slug);
+  if (user === undefined && project === undefined) {
+    return undefined;
+  }
+  return { ...(user === undefined ? {} : { user }), ...(project === undefined ? {} : { project }) };
+}
+
+/** The tools an item can be made for or copied to. Not shown when there is no choice to make. */
+export function ToolPicker({ choice, label = "For" }: { choice: Pick<ToolChoice, "able" | "toolId" | "setToolId">; label?: string }) {
+  if (choice.able.length < 2) {
+    return null;
+  }
+  const options: SegmentOption<string>[] = choice.able.map((tool) => ({ value: tool.id, label: tool.name, icon: toolIcon(tool.id) }));
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+      <span className="text-xs font-medium text-dim">{label}</span>
+      <Segmented label="Which tool it is for" value={choice.toolId} onChange={choice.setToolId} options={options} size="sm" />
+    </div>
+  );
 }
 
 type DraftTab = "write" | "preview";

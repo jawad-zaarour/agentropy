@@ -15,6 +15,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use super::Own;
 use super::layout::Layout;
 use super::running::live_sessions;
 use crate::fsutil::{dir_stats, path_string};
@@ -26,7 +27,7 @@ use crate::safety::{ChangePlan, FileOp, PlanError, TRASH_DAYS};
 pub(super) fn plan(
     host: &Host,
     project: &Entity,
-    entities: &[Entity],
+    entities: Own<'_>,
 ) -> Result<ChangePlan, PlanError> {
     let key = project.project.clone().unwrap_or_default();
     let path = project.source.path.clone();
@@ -216,7 +217,7 @@ pub(super) fn plan(
     })
 }
 
-fn display_of(entities: &[Entity], key: &str) -> String {
+fn display_of(entities: Own<'_>, key: &str) -> String {
     entities
         .iter()
         .find(|entity| entity.kind == Kind::Project && entity.project.as_deref() == Some(key))

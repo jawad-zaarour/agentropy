@@ -1,6 +1,6 @@
 # Storage layouts
 
-Where each supported AI coding tool keeps its configuration and data on disk. This is the reference that provider authors code against. Researched 2026-11-19.
+Where each supported AI coding tool keeps its configuration and data on disk. This is the reference that provider authors code against. Researched 2026-11-19; the sections on Codex, Gemini CLI and Antigravity were checked again on 2026-11-24, against the vendors' pages and against files the tools had written, while their providers were built.
 
 ## How to read this document
 
@@ -375,7 +375,9 @@ Never read values from, display, copy, index or back up:
 
 ## 3. Gemini CLI (legacy)
 
-**Status.** Google announced on 2026-05-19 that Gemini CLI is moving into Antigravity. On 2026-06-18 Gemini CLI stopped serving consumer accounts (free, AI Pro, Ultra). It remains available with paid API keys and enterprise licences [D]. It still ships and still shares the `~/.gemini` root with Antigravity. Treat this provider as read-mostly legacy support.
+**Status.** Google announced on 2026-05-19 that Gemini CLI is moving into Antigravity. On 2026-06-18 Gemini CLI stopped serving consumer accounts (free, AI Pro, Ultra). It remains available with paid API keys and enterprise licences [D]. It still ships and still shares the `~/.gemini` root with Antigravity.
+
+**In agentropy.** Gemini CLI is not listed as a tool. What Antigravity reads in the shared folder (`GEMINI.md`, `skills/`) is listed under Antigravity; what was Gemini CLI's alone (`settings.json`, `tmp/`, `projects.json`) is left alone. This section is kept as a record of the layout.
 
 Root: `~/.gemini/`.
 
@@ -508,7 +510,7 @@ Antigravity 1.x also used `~/.gemini/antigravity/`, the same name the App now us
 | CLI conversation index | `~/.gemini/antigravity-cli/conversation_summaries.db` | SQLite | CLI | [O] | See 4.4 |
 | App and IDE indexes | App `<app_data_dir>/agyhub_summaries_proto.pb`; IDE and 1.x `state.vscdb` key `antigravityUnifiedStateSync.trajectorySummaries` | protobuf / SQLite | per surface | [O][3P] | |
 | Last conversation per workspace | `~/.gemini/antigravity-cli/cache/last_conversations.json` | JSON `{"<abs workspace path>": "<conversationId>"}` | CLI | [D] | |
-| Prompt history | `~/.gemini/antigravity-cli/history.jsonl` | JSONL: `display`, `timestamp`, `workspace`, `type`, `conversationId` | CLI | [O] | Path not documented |
+| Prompt history | `~/.gemini/antigravity-cli/history.jsonl` | JSONL: `display`, `timestamp`, `workspace`, `type` (older lines also `conversationId`) | CLI | [O] | Path not documented |
 | Artifacts ("brain") | `<app_data_dir>/brain/<conversationId>/` | Markdown, JSON, images | per conversation | [O] | `task.md`, `implementation_plan.md`, `walkthrough.md`, each with `.md.metadata.json` and `.md.resolved[.N]` versions; `scratch/`, `.user_uploaded/` |
 | Transcripts | `<app_data_dir>/brain/<id>/.system_generated/logs/transcript.jsonl`, `transcript_full.jsonl`, `messages/<uuid>.json`, `steps/<n>/output.txt`, `tasks/task-<n>.log` | JSONL / JSON / text | per conversation | [O] | Half-confirmed by docs: hooks receive `transcriptPath` and `artifactDirectoryPath` [D] |
 | Conversation titles | `<app_data_dir>/annotations/<conversationId>.pbtxt` (field `title`) | text protobuf | per conversation | [O] | |
@@ -521,7 +523,7 @@ Antigravity 1.x also used `~/.gemini/antigravity/`, the same name the App now us
 ### 4.3 Shapes
 
 - **Rules frontmatter [D]:** `trigger` (`always_on`, `model_decision`, `glob`, `manual`), `description`, `globs`. Limits: 24,000 bytes per file; always-on and global rules share a budget of about 20k tokens. Rules are cumulative, with no override order.
-- **Hooks [D]:** `{<hookName>: {enabled?, <Event>: [{matcher, hooks: [{type: "command", command, timeout}]}]}}`. Events: `SessionStart`, `PreToolUse`, `PostToolUse`, `PreInvocation`, `PostInvocation`, `Stop`. Timeout in seconds, default 30. Input fields are camelCase (`conversationId`, `transcriptPath`, ...). These event names differ from both Gemini CLI's and Claude Code's.
+- **Hooks [D]:** `{<hookName>: {enabled?, <Event>: [...]}}`. Only `PreToolUse` and `PostToolUse` hold groups (`{matcher, hooks: [{type: "command", command, timeout}]}`); the other events list handlers directly (`[{type, command}]`). Events: `SessionStart`, `PreToolUse`, `PostToolUse`, `PreInvocation`, `PostInvocation`, `Stop`. Timeout in seconds, default 30. Input fields are camelCase (`conversationId`, `transcriptPath`, ...). These event names differ from both Gemini CLI's and Claude Code's.
 - **MCP entry [D]:** `command`, `args`, `env`, `cwd`, or `serverUrl` (alias `url`; `httpUrl` is not supported), `headers`, `authProviderType`, `oauth{clientId, clientSecret}`, `disabled`, `enabledTools`, `disabledTools`, `tools{eager, background}`, `timeoutSeconds`. Entries on disk sometimes carry an undocumented `$typeName` key [O]; preserve it.
 - **Plugin commands [D]:** `agy plugin list [--json]`, `install`, `enable`, `disable`, `uninstall`, `validate`, `import gemini` and `import claude` (from `~/.gemini/extensions/` and `~/.claude/plugins/`).
 - **No relocation environment variable is documented.** `AGY_CLI_DISABLE_AUTO_UPDATE` exists [D].
@@ -542,6 +544,10 @@ Antigravity 1.x also used `~/.gemini/antigravity/`, the same name the App now us
 **Summary index columns [O]:** `conversation_summaries(conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_user_input_time, app_data_dir, raw_summary, group_id, ...)`, an FTS5 table `conversations_fts(title, workspace, project, user_body, agent_body)`, and `conversation_parents`. The FTS table contains full conversation text; do not copy the database.
 
 **Transcript JSONL fields [O]:** `step_index`, `source` (`MODEL`, `USER_EXPLICIT`, `SYSTEM`), `type` (`USER_INPUT`, `PLANNER_RESPONSE`, `GENERIC`, `CHECKPOINT`, `SYSTEM_MESSAGE`, `ERROR_MESSAGE`), `status`, `created_at`, `content`, `thinking`, `tool_calls`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `model`, `error`, `media`, `truncated_fields`.
+
+**How a transcript reads [O], checked 2026-11-24:** what the user typed is wrapped (`<USER_REQUEST>…</USER_REQUEST>`, then `<ADDITIONAL_METADATA>`). A `PLANNER_RESPONSE` step holds the model's text, a `thinking` text and `tool_calls` (`name`, `args`, no id); every text among the arguments is written inside quotes of its own, as JSON would. What each tool gave back follows as a step of its own (`source: MODEL`, a type such as `GENERIC`, `VIEW_FILE`, `RUN_COMMAND`), in the order of the calls, starting with a `Created At:` line. Other step types seen: `EPHEMERAL_MESSAGE`, `CONVERSATION_HISTORY`, `KNOWLEDGE_ARTIFACTS` (what Antigravity tells the model). `transcript.jsonl` has long fields cut (`truncated_fields`); `transcript_full.jsonl` has them whole. A transcript does not name its workspace: `last_conversations.json` does for the last conversation of each, and the `Cwd` of a `run_command` call says which folder a command ran in.
+
+**What agentropy reads:** the transcripts, `last_conversations.json`, the workspaces in `history.jsonl` and `config/projects/*.json`. It opens none of the databases.
 
 **Recommended approach**
 
@@ -601,14 +607,14 @@ Root: `~/.codex` (`CODEX_HOME`). The vendor docs moved; the old developer domain
 | System and managed | Windows `%ProgramData%\OpenAI\Codex\requirements.toml`; macOS and Linux `/etc/codex/requirements.toml`, `/etc/codex/config.toml`; macOS MDM domain `com.openai.codex`; legacy `managed_config.toml` | TOML | system-managed | [D] | The Windows system `config.toml` location is undocumented |
 | Instructions | Global `~/.codex/AGENTS.override.md`, else `~/.codex/AGENTS.md`; then from the git root down to the cwd, per folder `AGENTS.override.md` > `AGENTS.md` > fallback names | Markdown | user / project | [D] | At most one file per folder, joined root first. 32 KiB cap. No imports documented |
 | Memories | `~/.codex/memories/`, `memories_1.sqlite` | files + SQLite | user | [D][O] | Off by default (`features.memories`) |
-| Skills | Repo `.agents/skills` (cwd, parents, repo root); user `~/.agents/skills`; admin `/etc/codex/skills`; bundled `~/.codex/skills/.system/` | SKILL.md + optional `agents/openai.yaml` | project / user / admin / system | [D][O] | `[[skills.config]]` enables or disables by `name` or `path` |
+| Skills | Repo `.agents/skills` (cwd, parents, repo root) and `<proj>/.codex/skills`; user `~/.agents/skills`, and `~/.codex/skills/<name>` (the earlier place, still read); admin `/etc/codex/skills`; bundled `~/.codex/skills/.system/` | SKILL.md + optional `agents/openai.yaml` | project / user / admin / system | [D][O] | `[[skills.config]]` enables or disables by `name` or `path` |
 | Custom prompts | `~/.codex/prompts/*.md` | Markdown | user | [D][3P] | Deprecated in favour of skills; reported removed in recent versions |
 | Exec-policy rules | `rules/*.rules` in each config layer, for example `~/.codex/rules/default.rules` | Starlark `prefix_rule(...)` | per layer | [D][O] | Approvals in the UI append rules here |
-| Subagents | `~/.codex/agents/*.toml`, `<proj>/.codex/agents/*.toml` | TOML (`name`, `description`, `developer_instructions`, `model`, ...) | user / project | [D] | The docs page could not be fetched directly; taken from a search summary |
+| Subagents | `~/.codex/agents/*.toml`, `<proj>/.codex/agents/*.toml` | TOML (`name`, `description`, `developer_instructions`, `model`, ...) | user / project | [D] | `name`, `description` and `developer_instructions` are required; every other key is a setting of Codex's own |
 | Hooks | `hooks.json` at system, `~/.codex/`, `<proj>/.codex/` (trusted) and plugin level; or inline `[hooks]` | JSON / TOML | all | [D] | See 5.2 |
 | MCP | `[mcp_servers.<id>]` in user and project `config.toml`; plugin `.mcp.json` | TOML / JSON | user / project / plugin | [D][O] | See 5.2 |
 | MCP OAuth | OS keyring, or a file; observed `~/.codex/secrets/` with a lock folder | encrypted | user | [O] | Deny list |
-| Plugins | `~/.codex/plugins/cache/<marketplace>/<plugin>/<version>/` with `.codex-plugin/plugin.json` | JSON | user | [D][O] | Enabled state: `[plugins."name@marketplace"] enabled` in `config.toml` |
+| Plugins | `~/.codex/plugins/cache/<marketplace>/<plugin>/<version>/` with `plugin.json` at its root (`.codex-plugin/plugin.json` in older ones) | JSON | user | [D][O] | Enabled state: `[plugins."name@marketplace"] enabled` in `config.toml` |
 | Sessions (rollouts) | `~/.codex/sessions/YYYY/MM/DD/rollout-<YYYY-MM-DDThh-mm-ss>-<uuid>.jsonl` | JSONL | per session | [D][O] | See 5.3. An `archived_sessions/` folder is community-reported [3P] |
 | State indexes | `state_5.sqlite`, `thread_history_1.sqlite`, `logs_2.sqlite`, `memories_1.sqlite`, `goals_1.sqlite`, `queue_1.sqlite` | SQLite (WAL) | user | [O] | Numeric suffixes are schema versions. Internal; prefer the app server |
 | Text indexes | `session_index.jsonl` (`id`, `thread_name`, `updated_at`), `history.jsonl` (`session_id`, `ts`, `text`) | JSONL | user | [O] | |
@@ -632,7 +638,10 @@ Root: `~/.codex` (`CODEX_HOME`). The vendor docs moved; the old developer domain
 
 ### 5.3 Sessions
 
+- **File names [O]:** `rollout-<time>-<threadId>[_<rolloutId>].jsonl`. Old sessions can be compressed (`.jsonl.zst`); `archived_sessions/` holds the ones put aside.
 - **Envelope [O]:** `{timestamp, type, payload}`, with optional `ordinal` and `metadata`.
+- **Two forms in one file format [O].** Older files hold what was sent to the model and what came back: `response_item` with payload type `message` (roles `user`, `assistant`, `developer`), `reasoning`, `function_call` / `function_call_output`, `custom_tool_call` / `custom_tool_call_output`, joined by `call_id`. A user message can be context Codex added itself; that text starts with a tag such as `<environment_context>`. Newer files also say what happened as items: `event_msg` with payload type `item_completed`, carrying `started_at_ms`, `completed_at_ms` and an `item` of type `UserMessage`, `AgentMessage`, `Reasoning`, `CommandExecution` (`command`, `aggregated_output`, `exit_code`), `McpToolCall` (`server`, `tool`, `arguments`, `result`), `FileChange`, `Extension` (web search), `ImageView`, `ContextCompaction`, `Plan`. One tool call of the model can be several items. Where a file has items, they are what the user saw.
+- **Turns [O]:** `event_msg` `task_started`, `task_complete` (`duration_ms`), `turn_aborted` (`reason`). Token use: `event_msg` `token_count` (`info.last_token_usage`) and `token_usage_record` (`usage`); `input_tokens` includes `cached_input_tokens`.
 - **Record types [O]:** `session_meta` (payload has `cwd`, `runtime_workspace_roots`, `originator`, `cli_version`, `source`, `model_provider`, ...), `turn_context`, `response_item`, `event_msg`, `token_usage_record`, `compacted`, `world_state`, `retained_context`.
 - **Session-to-project mapping rule:** the `cwd` in `session_meta` (also `threads.cwd` in the state database). No hashing.
 - **Enumerating projects:** distinct `cwd` values across rollouts or `threads`; the `projects` and `project_roots` tables; `[projects.*]` keys in `config.toml`; desktop `local-projects`.

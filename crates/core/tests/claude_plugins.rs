@@ -367,11 +367,11 @@ fn what_a_plugin_brings_is_read_from_its_files() {
 
     // An entry from another tool is not handed to this one.
     let mut foreign = item.clone();
-    foreign.provider = "codex".into();
+    foreign.provider = "another-tool".into();
     assert!(
         plugin_detail(&registry, &host, &foreign)
             .unwrap_err()
-            .contains("codex")
+            .contains("another-tool")
     );
 }
 
@@ -541,6 +541,7 @@ fn uninstalling_a_plugin_is_left_to_claude_code() {
 
     let change = Change::Delete {
         entity_ids: vec![demo.id.clone()],
+        provider: None,
     };
     let plan = ClaudeProvider
         .plan(&host, &change, &inventory.entities)
@@ -585,6 +586,7 @@ fn uninstalling_a_plugin_is_left_to_claude_code() {
         &host,
         &Change::Delete {
             entity_ids: vec![synced.id.clone()],
+            provider: None,
         },
         &inventory.entities,
     );
@@ -639,6 +641,7 @@ fn a_project_plugin_is_uninstalled_from_its_project() {
             &host,
             &Change::Delete {
                 entity_ids: vec![for_project.id.clone()],
+                provider: None,
             },
             &inventory.entities,
         )
@@ -658,6 +661,7 @@ fn a_project_plugin_is_uninstalled_from_its_project() {
         &host,
         &Change::Delete {
             entity_ids: vec![orphan.id.clone()],
+            provider: None,
         },
         &inventory.entities,
     );

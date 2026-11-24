@@ -14,6 +14,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::Own;
 use super::agents::check_agent_path;
 use super::layout::Layout;
 use super::purge::megabytes;
@@ -39,7 +40,7 @@ fn in_config(host: &Host, layout: &Layout, path: &Path) -> bool {
 }
 
 /// How many sessions are recorded as having used this item.
-pub(super) fn used_by(entities: &[Entity], item: &Entity, list: &str) -> usize {
+pub(super) fn used_by(entities: Own<'_>, item: &Entity, list: &str) -> usize {
     entities
         .iter()
         .filter(|entity| entity.kind == Kind::Session)
@@ -67,7 +68,7 @@ fn project_file_warning(what: &str, path: &Path) -> String {
 pub(super) fn plan_skill(
     host: &Host,
     skill: &Entity,
-    entities: &[Entity],
+    entities: Own<'_>,
 ) -> Result<ChangePlan, PlanError> {
     let layout = Layout::resolve(host);
     match skill.scope {
@@ -279,7 +280,7 @@ pub(super) fn plan_memory(host: &Host, memory: &Entity) -> Result<ChangePlan, Pl
 pub(super) fn plan_agent(
     host: &Host,
     agent: &Entity,
-    entities: &[Entity],
+    entities: Own<'_>,
 ) -> Result<ChangePlan, PlanError> {
     let layout = Layout::resolve(host);
     match agent.scope {
@@ -342,6 +343,84 @@ pub(super) fn plan_agent(
                 megabytes(bytes)
             ),
             "Claude Code stops offering this subagent. Nothing else is changed.".to_string(),
+        ],
+        ops: vec![FileOp::Trash {
+            path: path_string(&file),
+        }],
+        warnings,
+        tool_preview: None,
+        reversible: true,
+        confirm_word: None,
+    })
+}
+
+/// True when `path` is a Markdown file somewhere under a `commands` folder:
+/// a command can sit in folders of its own (`commands/git/commit.md`).
+fn check_command_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        && path
+            .ancestors()
+            .skip(1)
+            .any(|folder| folder.file_name().is_some_and(|name| name == "commands"))
+}
+
+/// A command is one file of your own, like a subagent: it goes to the trash.
+pub(super) fn plan_command(host: &Host, command: &Entity) -> Result<ChangePlan, PlanError> {
+    let layout = Layout::resolve(host);
+    match command.scope {
+        Scope::Plugin => {
+            let plugin = command
+                .attrs
+                .get("plugin")
+                .and_then(|value| value.as_str())
+                .unwrap_or("a plugin");
+            return Err(PlanError::Unsupported(format!(
+                "This command comes with the plugin {plugin}, so it cannot be removed on its own."
+            )));
+        }
+        Scope::Managed | Scope::Builtin => {
+            return Err(PlanError::Unsupported(
+                "This command is provided by your organisation or by Claude Code itself and cannot be removed here."
+                    .to_string(),
+            ));
+        }
+        Scope::User | Scope::Project | Scope::ProjectLocal => {}
+    }
+
+    let file = PathBuf::from(&command.source.path);
+    if !file.is_file() {
+        return Err(PlanError::NothingToDo(
+            "This command is already gone. Rescan to refresh the list.".to_string(),
+        ));
+    }
+    if is_link(&file) {
+        return Err(PlanError::Unsupported(
+            "This command is a link to a file somewhere else; delete the link yourself."
+                .to_string(),
+        ));
+    }
+    if !check_command_path(&file) {
+        return Err(PlanError::Unsupported(
+            "This command is not inside a commands folder, so agentropy leaves it alone."
+                .to_string(),
+        ));
+    }
+
+    let mut warnings = Vec::new();
+    if !in_config(host, &layout, &file) {
+        warnings.push(project_file_warning("command", &file));
+    }
+    let bytes = dir_stats(&file).bytes;
+    Ok(ChangePlan {
+        summary: format!("Delete command {}", command.name),
+        steps: vec![
+            format!(
+                "Move {} ({}) to agentropy's trash for {TRASH_DAYS} days.",
+                command.name,
+                megabytes(bytes)
+            ),
+            "Claude Code stops offering this command. Nothing else is changed.".to_string(),
         ],
         ops: vec![FileOp::Trash {
             path: path_string(&file),

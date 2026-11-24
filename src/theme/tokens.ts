@@ -27,6 +27,8 @@ export interface ThemeTokens {
   primary: string;
   /** Text on `primary`. */
   onPrimary: string;
+  /** The accent where it stands on `primary`: the cursor of the logo. */
+  accentOnPrimary: string;
   /** Links, the focus ring, project scope. */
   accent: string;
   accentSoft: string;
@@ -65,6 +67,7 @@ export const THEMES: Record<ThemeName, ThemeTokens> = {
     lineStrong: "#858582",
     primary: "#0A0A0A",
     onPrimary: "#FFFFFF",
+    accentOnPrimary: "#84ADFF",
     accent: "#1D4ED8",
     accentSoft: "#E6EDFE",
     success: "#166534",
@@ -92,6 +95,7 @@ export const THEMES: Record<ThemeName, ThemeTokens> = {
     lineStrong: "#77777D",
     primary: "#EDEDED",
     onPrimary: "#0A0A0B",
+    accentOnPrimary: "#1D4ED8",
     accent: "#84ADFF",
     accentSoft: "#162544",
     success: "#4ADE80",
@@ -124,6 +128,7 @@ const CSS_VARIABLES: Record<keyof ThemeTokens, string> = {
   lineStrong: "--line-strong",
   primary: "--primary",
   onPrimary: "--on-primary",
+  accentOnPrimary: "--accent-on-primary",
   accent: "--accent",
   accentSoft: "--accent-soft",
   success: "--success",

@@ -75,7 +75,7 @@ export function attentionItems(inventory: Inventory, duplicates: DuplicateSkillG
       id: "missing-folders",
       level: "warn",
       title: `${plural(gone.length, "project folder")} no longer exist${gone.length === 1 ? "s" : ""}`,
-      detail: `Claude Code still keeps ${formatBytes(bytes)} of records for ${gone.length === 1 ? gone[0].name : "them"}.`,
+      detail: `${formatBytes(bytes)} of sessions and records of ${gone.length === 1 ? gone[0].name : "them"} are still kept.`,
       action: { label: "Open projects", view: listOf("project", gone[0].id) },
       cleanup: { label: gone.length === 1 ? "Delete its records…" : `Delete the records of all ${gone.length}…`, entityIds: gone.map((entity) => entity.id) },
     });

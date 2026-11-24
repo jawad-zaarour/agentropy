@@ -64,7 +64,7 @@ function stepFacts(step: Step, exchange: Exchange): string[] {
   }
   if (step.kind === "tool") {
     if (step.from !== null && step.called !== null && step.called > step.from) {
-      facts.push(`Claude wrote the call for ${formatDuration(step.called - step.from)}.`);
+      facts.push(`Writing the call took ${formatDuration(step.called - step.from)}.`);
     }
     if (step.called !== null && step.to !== null) {
       facts.push(`The tool ran for ${formatDuration(step.to - step.called)}. That includes any wait for your approval.`);
@@ -324,7 +324,7 @@ function StepRow({
               <LeftOut count={step.entry.omitted} />
             </>
           )}
-          {step.kind === "thinking" && <p className="text-dim">What Claude thought is not shown.</p>}
+          {step.kind === "thinking" && <p className="text-dim">What was thought is not shown.</p>}
           {step.entry.tokens && <p className="mt-2 text-dim">The response this step ends used {tokensText(step.entry.tokens)}.</p>}
         </div>
       )}
@@ -369,7 +369,7 @@ function ExchangePanel({ exchange, tipHandlers }: { exchange: Exchange; tipHandl
         {exchange.tools > 0 && ` · ${plural(exchange.tools, "tool call")}`}
         {exchange.failed > 0 && ` · ${formatCount(exchange.failed)} failed`}
         {exchange.tokens && ` · ${tokensText(exchange.tokens)}`}
-        {reported !== null && `. Claude Code counts ${formatDuration(reported)}: without the wait before it started.`}
+        {reported !== null && `. The tool itself counts ${formatDuration(reported)}: without the wait before it started.`}
         {!exchange.finished && exchange.steps.length > 0 && ". No end is recorded: the time runs to the last step."}
       </p>
       {exchange.steps.length === 0 ? (
@@ -442,8 +442,7 @@ export function SessionTimeline({ exchanges, totals, complete, anchorOf, cutFirs
   return (
     <div>
       <p className="mb-2 text-xs text-dim">
-        <span className="font-medium text-fg">{complete ? "The whole session" : "What is loaded"}:</span> {plural(totals.prompts, "prompt")}, Claude worked{" "}
-        {formatDuration(totals.workedMs)}
+        <span className="font-medium text-fg">{complete ? "The whole session" : "What is loaded"}:</span> {plural(totals.prompts, "prompt")}, {formatDuration(totals.workedMs)} of work
         {span && `, ${span}`}.
       </p>
       <ul aria-label="What the colours mean" className="mb-1 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-dim">
@@ -487,7 +486,7 @@ export function SessionTimeline({ exchanges, totals, complete, anchorOf, cutFirs
                       ? firstLine(exchange.opener.entry.text)
                       : cut
                         ? "The beginning of this answer is not loaded yet"
-                        : "Claude went on without a new prompt"}
+                        : "The work went on without a new prompt"}
                   </span>
                   <span className="shrink-0 text-xs whitespace-nowrap">{exchange.steps.length > 0 ? formatDuration(exchange.durationMs) : ""}</span>
                 </span>

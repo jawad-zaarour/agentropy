@@ -17,6 +17,7 @@ mod frontmatter;
 mod fsutil;
 pub mod hook_files;
 pub mod host;
+mod ids;
 pub mod inventory;
 pub mod mask;
 pub mod model;
@@ -25,6 +26,7 @@ pub mod provider;
 pub mod providers;
 pub mod safety;
 pub mod search;
+pub mod transfer;
 
 pub use host::{CommandOutput, Host, HostError, Os, ProcessState, ReadError};
 pub use inventory::{Inventory, KindCount, ProviderReport, scan_all};

@@ -44,6 +44,15 @@ export function countsStars(item: CatalogItem): boolean {
 
 export type CatalogSort = "match" | "installs";
 
+/**
+ * The entries of one kind. While the answer for a tab is on its way, the list
+ * still holds what the tab before it showed: those are not entries of this
+ * tab, and are not listed under it.
+ */
+export function ofKind(items: CatalogItem[], kind: CatalogKind): CatalogItem[] {
+  return items.every((item) => item.kind === kind) ? items : items.filter((item) => item.kind === kind);
+}
+
 /** `match` keeps the order the core ranked them in; `installs` puts the most installed first. */
 export function sortItems(items: CatalogItem[], sort: CatalogSort): CatalogItem[] {
   if (sort === "match") {

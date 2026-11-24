@@ -2,4 +2,8 @@
 import type { HookHandlerType } from "./HookHandlerType";
 import type { Scope } from "./Scope";
 
-export type HookInput = { scope: Scope, project: string | null, event: string, matcher: string, handlerType: HookHandlerType, action: string, timeout: number | null, };
+export type HookInput = { 
+/**
+ * The tool the hook is for. Left out: Claude, or the tool of the hook being changed.
+ */
+provider?: string, scope: Scope, project: string | null, event: string, matcher: string, handlerType: HookHandlerType, action: string, timeout: number | null, };

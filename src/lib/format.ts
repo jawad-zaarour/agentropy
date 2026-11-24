@@ -195,6 +195,8 @@ export const STATUS_LABEL: Record<Status, string> = {
 export const SURFACE_LABEL: Record<string, string> = {
   "claude-code": "Claude Code",
   "claude-desktop": "Claude desktop",
+  codex: "Codex",
+  antigravity: "Antigravity",
 };
 
 export function surfaceLabel(surface: string): string {

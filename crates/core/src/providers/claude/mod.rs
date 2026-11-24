@@ -6,6 +6,7 @@ mod changes;
 mod discard;
 mod duplicates;
 mod forget;
+mod handover;
 mod hooks;
 mod layout;
 mod markdown;
@@ -27,12 +28,13 @@ use crate::fsutil::{content_hash, path_string};
 use crate::host::{Host, ReadError};
 use crate::mask::mask_json;
 use crate::model::{
-    Body, Capabilities, CatalogDetail, CatalogItem, Detection, Entity, Kind, KindCapability, Page,
-    ProviderInfo, RunningInstance, Scan, ScanRequest, Support, SurfaceDetection, SurfaceInfo,
-    WatchPath,
+    Body, Capabilities, CatalogDetail, CatalogItem, Detection, Entity, HookHandlerType, HookInput,
+    Kind, KindCapability, McpEditDraft, Page, ProviderInfo, RunningInstance, Scan, ScanRequest,
+    SessionFrom, SessionPage, Support, SurfaceDetection, SurfaceInfo, WatchPath,
 };
-use crate::provider::Provider;
+use crate::provider::{Landing, Provider};
 use crate::safety::{Change, ChangePlan, OwnedPaths, PlanError};
+use crate::transfer::Portable;
 
 pub use duplicates::{analyze_duplicate_skills, diff_skills};
 pub use hooks::{HOOK_EVENTS, get_hook_edit_draft};
@@ -43,11 +45,37 @@ pub use transcript::{read_session, read_session_before};
 
 pub struct ClaudeProvider;
 
+/// What a plan of Claude Code's is worked out from: Claude Code's own items,
+/// and the projects, which every tool shares. The list a planner is handed
+/// holds every tool's items, and the planners here take a session, a skill or
+/// a server for one of Claude Code's: a session Codex keeps of a project is
+/// not in Claude Code's store, and is not Claude Code's to keep a copy of or
+/// to remove. The others are left out as the list is read; nothing is copied.
+#[derive(Clone, Copy)]
+pub(super) struct Own<'a>(&'a [Entity]);
+
+impl<'a> Own<'a> {
+    pub(super) fn of(entities: &'a [Entity]) -> Own<'a> {
+        Own(entities)
+    }
+
+    /// The whole list, for shared code that tells the tools apart itself.
+    pub(super) fn all(self) -> &'a [Entity] {
+        self.0
+    }
+
+    pub(super) fn iter(self) -> impl Iterator<Item = &'a Entity> {
+        self.0
+            .iter()
+            .filter(|entity| entity.provider == PROVIDER || entity.kind == Kind::Project)
+    }
+}
+
 /// The plan that removes one item, by its kind.
 fn plan_delete_one(
     host: &Host,
     entity: &Entity,
-    entities: &[Entity],
+    entities: Own<'_>,
 ) -> Result<ChangePlan, PlanError> {
     match entity.kind {
         Kind::Project => purge::plan(host, entity, entities),
@@ -55,10 +83,11 @@ fn plan_delete_one(
         Kind::Skill => discard::plan_skill(host, entity, entities),
         Kind::Memory => discard::plan_memory(host, entity),
         Kind::Agent => discard::plan_agent(host, entity, entities),
+        Kind::Command => discard::plan_command(host, entity),
         Kind::Hook => hooks::plan_delete(entity),
         Kind::McpServer => mcp::plan_remove(host, entity, entities),
         Kind::Plugin => plugins::plan_uninstall(host, entity),
-        Kind::Command | Kind::Setting => Err(PlanError::Unsupported(
+        Kind::Setting => Err(PlanError::Unsupported(
             "This kind of item cannot be deleted in this version yet.".to_string(),
         )),
     }
@@ -138,6 +167,8 @@ impl Provider for ClaudeProvider {
             .iter()
             .map(|kind| KindCapability {
                 kind: *kind,
+                user_place: None,
+                project_place: None,
                 read: match kind {
                     Kind::Session => Support::Experimental {
                         note: "Read a page at a time, with tool calls shortened and thinking left out. The transcript format is internal to Claude Code and can change in any release.".to_string(),
@@ -148,6 +179,9 @@ impl Provider for ClaudeProvider {
                     Kind::Skill | Kind::Memory | Kind::Agent | Kind::Hook | Kind::McpServer => {
                         Support::Yes
                     }
+                    Kind::Command => Support::Experimental {
+                        note: "By copying one, from Claude Code or from another tool. Claude Code itself now writes new ones as skills.".to_string(),
+                    },
                     _ => unsupported(),
                 },
                 edit: match kind {
@@ -159,7 +193,7 @@ impl Provider for ClaudeProvider {
                 delete: match kind {
                     Kind::Project => Support::Yes,
                     Kind::Session => Support::Yes,
-                    Kind::Skill | Kind::Memory | Kind::Agent | Kind::Hook => {
+                    Kind::Skill | Kind::Memory | Kind::Agent | Kind::Command | Kind::Hook => {
                         Support::Experimental {
                             note: "Your own items. Not what a plugin provides, what is synced from your account, or AGENTS.md.".to_string(),
                         }
@@ -167,15 +201,34 @@ impl Provider for ClaudeProvider {
                     Kind::McpServer => Support::Experimental {
                         note: "Servers set up in Claude Code. Not what a plugin provides or what belongs to the desktop app.".to_string(),
                     },
+                    Kind::Plugin => Support::Experimental {
+                        note: "Uninstalled by Claude Code's own command. Not what your organisation installed.".to_string(),
+                    },
                     _ => unsupported(),
                 },
             })
             .collect();
-        Capabilities { kinds }
+        Capabilities {
+            kinds,
+            hook_events: hooks::HOOK_EVENTS
+                .iter()
+                .map(|event| (*event).to_string())
+                .collect(),
+            hook_handlers: vec![
+                HookHandlerType::Command,
+                HookHandlerType::Http,
+                HookHandlerType::Prompt,
+                HookHandlerType::Agent,
+            ],
+        }
     }
 
     fn scan(&self, host: &Host, request: &ScanRequest) -> Scan {
         scan::Scanner::new(host).run(request)
+    }
+
+    fn scan_projects(&self, host: &Host, projects: &[String]) -> Scan {
+        scan::Scanner::projects_of_others(host, projects)
     }
 
     fn read(&self, host: &Host, entity: &Entity, page: Page) -> Result<Body, ReadError> {
@@ -241,12 +294,62 @@ impl Provider for ClaudeProvider {
         }
     }
 
+    fn read_session(
+        &self,
+        host: &Host,
+        entity: &Entity,
+        from: SessionFrom,
+    ) -> Result<SessionPage, ReadError> {
+        match from {
+            SessionFrom::Start(offset) => transcript::read_session(host, entity, offset),
+            SessionFrom::End(before) => transcript::read_session_before(host, entity, before),
+        }
+    }
+
+    fn mcp_draft(
+        &self,
+        host: &Host,
+        entity: &Entity,
+        _entities: &[Entity],
+    ) -> Result<McpEditDraft, ReadError> {
+        mcp::get_mcp_edit_draft(host, entity)
+    }
+
+    fn hook_draft(
+        &self,
+        _host: &Host,
+        entity: &Entity,
+        _entities: &[Entity],
+    ) -> Result<HookInput, ReadError> {
+        hooks::get_hook_edit_draft(entity)
+    }
+
+    fn export(
+        &self,
+        host: &Host,
+        entity: &Entity,
+        _entities: &[Entity],
+    ) -> Result<Portable, PlanError> {
+        handover::export(host, entity)
+    }
+
+    fn import(
+        &self,
+        host: &Host,
+        item: &Portable,
+        landing: Landing<'_>,
+        entities: &[Entity],
+    ) -> Result<ChangePlan, PlanError> {
+        handover::import(host, item, landing, Own::of(entities))
+    }
+
     fn plan(
         &self,
         host: &Host,
         change: &Change,
         entities: &[Entity],
     ) -> Result<ChangePlan, PlanError> {
+        let entities = Own::of(entities);
         let find_entity = |id: &str| {
             entities.iter().find(|e| e.id == id).ok_or_else(|| {
                 PlanError::NothingToDo(
@@ -263,6 +366,7 @@ impl Provider for ClaudeProvider {
                 content,
                 extra_files,
                 overwrite,
+                ..
             } => skills::plan_create(
                 host,
                 entities,
@@ -281,6 +385,7 @@ impl Provider for ClaudeProvider {
                 slug,
                 content,
                 overwrite,
+                ..
             } => agents::plan_create(
                 host,
                 entities,
@@ -297,6 +402,7 @@ impl Provider for ClaudeProvider {
                 relative_name,
                 content,
                 overwrite,
+                ..
             } => rules::plan_create(
                 host,
                 entities,
@@ -338,6 +444,7 @@ impl Provider for ClaudeProvider {
                 target_project,
                 new_name,
                 overwrite,
+                ..
             } => {
                 let entity = find_entity(entity_id)?;
                 match entity.kind {
@@ -384,8 +491,20 @@ impl Provider for ClaudeProvider {
                         *target_scope,
                         target_project.as_deref(),
                     ),
+                    // A command is one file: it is copied the way one from another tool is taken.
+                    Kind::Command => handover::import(
+                        host,
+                        &handover::export(host, entity)?,
+                        Landing {
+                            scope: *target_scope,
+                            project: target_project.as_deref(),
+                            new_name: new_name.as_deref(),
+                            overwrite: *overwrite,
+                        },
+                        entities,
+                    ),
                     _ => Err(PlanError::Unsupported(
-                        "Copying is supported for skills, MCP servers, agents, hooks, and rules/memory."
+                        "Copying is supported for skills, MCP servers, agents, commands, hooks, and rules/memory."
                             .to_string(),
                     )),
                 }
@@ -401,7 +520,7 @@ impl Provider for ClaudeProvider {
                 duplicate_entity_ids,
                 *overwrite_global,
             ),
-            Change::Delete { entity_ids } => match entity_ids.as_slice() {
+            Change::Delete { entity_ids, .. } => match entity_ids.as_slice() {
                 [] => Err(PlanError::NothingToDo("Nothing is selected.".to_string())),
                 [entity_id] => plan_delete_one(host, find_entity(entity_id)?, entities),
                 many => bulk::plan_delete_many(host, many, entities),

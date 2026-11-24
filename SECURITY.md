@@ -45,6 +45,16 @@ agentropy reads files that can hold sensitive material: conversation transcripts
 
 These properties are covered by tests in `crates/core` (see `tests/claude_fixture.rs`, `tests/claude_delete.rs`, `tests/claude_v2.rs`, `src/mask.rs`, `src/host.rs`).
 
+### Several tools
+
+- A plan is confined to what belongs to the tool it is for. A copy from one tool to another is confined to what belongs to those two: the executor is given both sets and nothing more.
+- For Codex and Antigravity, agentropy changes their documented configuration files itself (`config.toml`, `hooks.json`, `mcp_config.json`): one entry is set or taken out, the file as it was is kept in the trash first, and the write is refused when the file changed since it was read. A file that is not valid JSON or TOML is never rewritten.
+- A session of Codex or Antigravity is removed by moving its files to the trash, from where they can be put back. One written to in the last two minutes is taken to be open and is refused. The tool's own list of sessions is not changed.
+- A project's records are removed for the tool that is named, and for no other. For Claude Code that is its own `claude purge`; what another tool keeps of the same project is not handed to it.
+- A server copied to another tool carries its real values (a key among its arguments, its environment, its headers) from one file to the other inside the core. The plan shown in the window has them masked, in JSON and in TOML alike.
+- A hook copied to another tool runs the same command there. agentropy says so in the plan and changes nothing about the command; Codex additionally asks you to trust a hook that is new before it runs it.
+- Conversations of the other tools go through the same masking and shortening as Claude Code's before they reach the window.
+
 ## What it does not protect against
 
 - Other software on your machine. agentropy reads the same files any program running as you can read.

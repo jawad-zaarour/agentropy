@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Change, Entity, Kind, Scope } from "../lib/api";
-import { findCreated } from "./created";
+import type { Tool } from "../lib/tools";
+import { findCreated, toolNamedBy } from "./created";
 
 const APP = "c:/work/app";
 
@@ -96,6 +97,68 @@ describe("findCreated", () => {
     expect(findCreated(change, [source], [source, copy])).toBe(copy);
     expect(findCreated({ ...change, newName: "ship" }, [source], [source, renamed])).toBe(renamed);
     expect(findCreated({ ...change, entityId: "skill:gone" }, [source], [source, copy])).toBeNull();
+  });
+
+  describe("with several tools", () => {
+    const tool = (id: string, surfaces: string[]): Tool => ({
+      id,
+      name: id,
+      surfaces,
+      report: { info: { id, name: id, surfaces: [], docsUrl: "" }, detection: { surfaces: [] }, capabilities: { kinds: [], hookEvents: [], hookHandlers: [] } },
+    });
+    const tools = [tool("claude", ["claude-code"]), tool("codex", ["codex"]), tool("antigravity", ["antigravity"])];
+    const of = (provider: string, consumers: string[], entity: Entity): Entity => ({ ...entity, id: `${provider}:${entity.id}`, provider, consumers });
+
+    it("finds the skill of the tool it was made for, not a namesake of another tool in the same place", () => {
+      const claudes = of("claude", ["claude-code"], item("skill", "notes", "user", null));
+      const codexes = of("codex", ["codex"], item("skill", "notes", "user", null));
+      const change: Change = { change: "create-skill", scope: "user", project: null, slug: "notes", content: "", extraFiles: [], overwrite: false, provider: "codex" };
+      expect(findCreated(change, [claudes], [claudes, codexes], tools)).toBe(codexes);
+      expect(findCreated({ ...change, provider: "claude" }, [codexes], [claudes, codexes], tools)).toBe(claudes);
+      // A change that names no tool is Claude Code's.
+      expect(findCreated({ ...change, provider: undefined }, [], [codexes, claudes], tools)).toBe(claudes);
+      // The scan did not show it for that tool: nothing is picked in its place.
+      expect(findCreated({ ...change, provider: "antigravity" }, [], [claudes, codexes], tools)).toBeNull();
+    });
+
+    it("finds an item in a place two tools read, whichever of them listed it", () => {
+      // Made for Antigravity in a project's `.agents/skills`, which Codex lists first.
+      const shared = of("codex", ["codex", "antigravity"], item("skill", "notes", "project", APP));
+      const change: Change = { change: "create-skill", scope: "project", project: APP, slug: "notes", content: "", extraFiles: [], overwrite: false, provider: "antigravity" };
+      expect(findCreated(change, [], [shared], tools)).toBe(shared);
+    });
+
+    it("finds a memory file by the name its tool has for it", () => {
+      const file = (provider: string, name: string, scope: Scope, project: string | null) =>
+        of(provider, [provider === "claude" ? "claude-code" : provider], item("memory", name, scope, project, { source: { path: `C:\\x\\${name}`, pointer: null } }));
+      const agents = file("codex", "AGENTS.md", "user", null);
+      const gemini = file("antigravity", "GEMINI.md", "user", null);
+      const claudeMd = file("claude", "CLAUDE.md", "user", null);
+      const all = [claudeMd, agents, gemini];
+      const change: Change = { change: "create-rule", scope: "user", project: null, target: "claude-md", relativeName: "", content: "", overwrite: false };
+      expect(findCreated({ ...change, provider: "codex" }, [], all, tools)).toBe(agents);
+      expect(findCreated({ ...change, provider: "antigravity" }, [], all, tools)).toBe(gemini);
+      expect(findCreated(change, [], all, tools)).toBe(claudeMd);
+      // Copied to another tool, a memory file is found under that tool's name for it.
+      const copy: Change = { change: "copy-item", entityId: claudeMd.id, targetScope: "user", targetProject: null, newName: null, overwrite: true, targetProvider: "codex" };
+      expect(findCreated(copy, all, all, tools)).toBe(agents);
+    });
+
+    it("finds a copied hook by its command, under the name the moment has in the other tool", () => {
+      const hook = (provider: string, event: string, id: string) =>
+        of(provider, [provider === "claude" ? "claude-code" : provider], item("hook", event, "user", null, { id, attrs: { event, matcher: "", action: "./check.sh" } }));
+      const source = hook("claude", "Stop", "h1");
+      const copied = hook("antigravity", "PostInvocation", "h2");
+      const change: Change = { change: "copy-item", entityId: source.id, targetScope: "user", targetProject: null, newName: null, overwrite: false, targetProvider: "antigravity" };
+      expect(findCreated(change, [source], [source, copied], tools)).toBe(copied);
+    });
+  });
+
+  it("knows the tool a change names", () => {
+    expect(toolNamedBy({ change: "create-skill", scope: "user", project: null, slug: "a", content: "", extraFiles: [], overwrite: false, provider: "codex" })).toBe("codex");
+    expect(toolNamedBy({ change: "create-skill", scope: "user", project: null, slug: "a", content: "", extraFiles: [], overwrite: false })).toBeNull();
+    expect(toolNamedBy({ change: "copy-item", entityId: "x", targetScope: "user", targetProject: null, newName: null, overwrite: false, targetProvider: "antigravity" })).toBe("antigravity");
+    expect(toolNamedBy({ change: "delete", entityIds: ["x"] })).toBeNull();
   });
 
   it("returns nothing for changes that create nothing", () => {

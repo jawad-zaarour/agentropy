@@ -154,6 +154,7 @@ fn main() {
             content: skill_md,
             extra_files,
             overwrite: true,
+            provider: None,
         },
         Change::CreateAgent {
             scope: Scope::User,
@@ -161,6 +162,7 @@ fn main() {
             slug: top_agent.slug.clone(),
             content: agent_md,
             overwrite: true,
+            provider: None,
         },
         Change::CreateHook {
             input: hook_preset,

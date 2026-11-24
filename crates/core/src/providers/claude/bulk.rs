@@ -19,6 +19,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use super::Own;
+use super::layout::PROVIDER;
 use super::plan_delete_one;
 use crate::fsutil::dir_stats;
 use crate::host::Host;
@@ -92,6 +94,18 @@ fn stands_alone(entity: &Entity, plan: &ChangePlan) -> Option<String> {
     None
 }
 
+/// What Claude Code keeps of an item, in bytes. A project is one item for
+/// every tool that works in it, and its size is the sum of theirs: here only
+/// Claude Code's part counts, the part this plan removes.
+fn own_bytes(entity: &Entity) -> u64 {
+    match entity.attrs.get("byTool") {
+        Some(shares) if entity.kind == Kind::Project => {
+            shares[PROVIDER]["transcriptBytes"].as_u64().unwrap_or(0)
+        }
+        _ => entity.size_bytes,
+    }
+}
+
 /// The file or folder an operation moves or copies into the trash.
 fn kept_path(op: &FileOp) -> Option<&str> {
     match op {
@@ -110,7 +124,7 @@ fn within(inner: &str, outer: &str) -> bool {
 pub(super) fn plan_delete_many(
     host: &Host,
     ids: &[String],
-    entities: &[Entity],
+    entities: Own<'_>,
 ) -> Result<ChangePlan, PlanError> {
     let mut unique: Vec<&String> = Vec::new();
     for id in ids {
@@ -157,7 +171,7 @@ pub(super) fn plan_delete_many(
             continue;
         }
         if !plan.ops.iter().any(|op| kept_path(op).is_some()) {
-            loose_bytes += entity.size_bytes;
+            loose_bytes += own_bytes(entity);
         }
         for op in plan.ops {
             // Two items can overlap: a session's files lie in the folder that

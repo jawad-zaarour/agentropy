@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::Own;
 use super::layout::Layout;
 use crate::fsutil::{content_hash, name_of, path_string};
 use crate::host::Host;
@@ -70,7 +71,7 @@ pub(super) fn resolve_claude_root(
     host: &Host,
     scope: Scope,
     project: Option<&str>,
-    entities: &[Entity],
+    entities: Own<'_>,
 ) -> Result<(PathBuf, Option<PathBuf>), PlanError> {
     let layout = Layout::resolve(host);
     match scope {

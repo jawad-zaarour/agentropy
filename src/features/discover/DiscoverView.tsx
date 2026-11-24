@@ -36,7 +36,9 @@ import {
 import { formatBytes, formatCompact, formatCount, plural } from "../../lib/format";
 import { CATALOG_KINDS, type CreateTarget } from "../../lib/kinds";
 import { revealLabel } from "../../lib/platform";
+import { readBy, scopeProblem, type Tool, toolsForCatalog, toolWord } from "../../lib/tools";
 import { extractProjects, livesAt, toSlug } from "../create/builders";
+import { placesNotOffered, placesOf, ToolPicker } from "../create/parts";
 import { ScopePicker } from "../create/ScopePicker";
 import { Markdown } from "../editors/Markdown";
 import {
@@ -62,6 +64,8 @@ interface DiscoverViewProps {
   entities: Entity[];
   /** Where installs go by default: set when the catalog was opened from a project. */
   target: CreateTarget | null;
+  /** The tool installs are for by default: the one the screens are narrowed to, or the one a dialog was open for. */
+  toolId: string | null;
 }
 
 const KIND_TABS: SegmentOption<CatalogKind>[] = CATALOG_KINDS.map((kind) => ({ value: kind, label: CATALOG_LABEL[kind].many }));
@@ -168,15 +172,21 @@ interface InstallProgress {
 
 interface DetailProps {
   item: CatalogItem;
+  /** What the tool that is installed for reads, and the projects. */
   entities: Entity[];
   installed: Map<string, Entity[]>;
   target: CreateTarget | null;
+  /** The tool the entry is installed for. Null when no installed tool takes this kind of entry. */
+  tool: Tool | null;
+  /** The tools it could be installed for, and how to choose another. */
+  able: Tool[];
+  onTool: (toolId: string) => void;
   /** Called with a hook's command once the entry is read, so the list can mark it as installed. */
   onHookCommand: (itemId: string, command: string) => void;
 }
 
 /** One catalog entry in full: what it is, what is in it, and where to install it. */
-function CatalogDetailPanel({ item, entities, installed, target, onHookCommand }: DetailProps) {
+function CatalogDetailPanel({ item, entities, installed, target, tool, able, onTool, onHookCommand }: DetailProps) {
   const bench = useWorkbench();
   const projects = useMemo(() => extractProjects(entities), [entities]);
   const { detail, loading, error } = useCatalogDetail(item);
@@ -228,10 +238,15 @@ function CatalogDetailPanel({ item, entities, installed, target, onHookCommand }
     }
   }, [item.id, hookCommand, onHookCommand]);
   const totalBytes = files.reduce((sum, file) => sum + (file.sizeBytes ?? 0), 0);
+  const toolId = tool?.id ?? "claude";
+  const forClaude = toolId === "claude";
+  const localKind = LOCAL_KIND[item.kind];
 
   const ready =
     !loading &&
     progress === null &&
+    tool !== null &&
+    scopeProblem(tool, localKind, effectiveScope) === null &&
     (effectiveScope === "user" || project !== "") &&
     (isHook ? hook !== null : slug.length > 0 && markdown !== null);
 
@@ -281,7 +296,7 @@ function CatalogDetailPanel({ item, entities, installed, target, onHookCommand }
       const trimmed = effectiveMatcher.trim();
       bench.submitChange("Install hook", trimmed ? `${hook.event} [${trimmed}]` : hook.event, {
         change: "create-hook",
-        input: { ...hook, scope: effectiveScope, project: destination.project, matcher: trimmed },
+        input: { ...hook, scope: effectiveScope, project: destination.project, matcher: trimmed, provider: toolId },
         files: scripts,
       });
       return;
@@ -297,6 +312,7 @@ function CatalogDetailPanel({ item, entities, installed, target, onHookCommand }
         slug,
         content: markdown,
         overwrite,
+        provider: toolId,
       });
       return;
     }
@@ -319,6 +335,7 @@ function CatalogDetailPanel({ item, entities, installed, target, onHookCommand }
       content: markdown,
       extraFiles,
       overwrite,
+      provider: toolId,
     });
   }
 
@@ -518,6 +535,12 @@ function CatalogDetailPanel({ item, entities, installed, target, onHookCommand }
           </p>
         )}
 
+        <ToolPicker choice={{ able, toolId, setToolId: onTool }} label="Install for" />
+        {tool === null && (
+          <p role="alert" className="rounded-md bg-warn-soft px-3 py-2 text-xs text-warn">
+            None of the tools on this machine takes a {one} from the catalog.
+          </p>
+        )}
         <ScopePicker
           compact
           label="Install to"
@@ -526,14 +549,21 @@ function CatalogDetailPanel({ item, entities, installed, target, onHookCommand }
           project={project}
           onProject={setProject}
           projects={projects}
-          allowProjectLocal={isHook}
-          unavailable={projectOnly ? { user: PROJECT_ONLY } : undefined}
-          paths={{
-            user: destinationPath(item.kind, "user", slug),
-            project: destinationPath(item.kind, "project", slug),
-            "project-local": destinationPath(item.kind, "project-local", slug),
-          }}
+          allowProjectLocal={isHook && forClaude}
+          unavailable={{ ...placesNotOffered(tool, localKind), ...(projectOnly ? { user: PROJECT_ONLY } : {}) }}
+          paths={
+            forClaude
+              ? {
+                  user: destinationPath(item.kind, "user", slug),
+                  project: destinationPath(item.kind, "project", slug),
+                  "project-local": destinationPath(item.kind, "project-local", slug),
+                }
+              : placesOf(tool, localKind, slug)
+          }
         />
+        {!forClaude && item.kind === "agent" && (
+          <p className="text-xs text-dim">{toolWord(tool)} gets its name, its description and its instructions, written in its own form.</p>
+        )}
         {projectOnly && <p className="text-xs text-dim">{PROJECT_ONLY}</p>}
 
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -597,7 +627,19 @@ function CatalogDetailPanel({ item, entities, installed, target, onHookCommand }
  * (and GitHub on request), read an entry in full, and install it into Global
  * or a project.
  */
-export default function DiscoverView({ kind, onKind, entities, target }: DiscoverViewProps) {
+export default function DiscoverView({ kind, onKind, entities: everything, target, toolId: wanted }: DiscoverViewProps) {
+  const { tools, tool: narrowed } = useWorkbench();
+  // The tools an entry of this kind can be installed for, and the one it is installed for now.
+  const able = useMemo(() => toolsForCatalog(tools, kind), [tools, kind]);
+  const [picked, setPicked] = useState<string | null>(null);
+  const tool = able.find((item) => item.id === (picked ?? wanted)) ?? able[0] ?? null;
+  // "Installed" means installed for that tool: what it reads. The projects stay, as places to install to.
+  const entities = useMemo(
+    () => (tool ? everything.filter((entity) => entity.kind === "project" || readBy(entity, tool)) : everything),
+    [everything, tool],
+  );
+  // The tool the screens are narrowed to takes nothing of this kind from the catalog: say whose these are.
+  const notFor = narrowed !== null && !able.some((item) => item.id === narrowed.id) ? narrowed : null;
   const [query, setQuery] = useState("");
   const [includeGithub, setIncludeGithub] = useState(false);
   const [sort, setSort] = useState<CatalogSort>("match");
@@ -710,6 +752,13 @@ export default function DiscoverView({ kind, onKind, entities, target }: Discove
           </div>
         </div>
 
+        {notFor && (
+          <p role="note" className="shrink-0 border-b border-line bg-raised px-4 py-2 text-xs text-dim">
+            {kind === "plugin"
+              ? `These are the plugins Claude Code offers. ${notFor.name} installs its own, in ${notFor.name} itself.`
+              : `The catalog's ${labels.many.toLowerCase()} are written for Claude Code: its moments and its tool names. They are installed for Claude Code. To use one in ${notFor.name}, install it, then use Copy to… on it: what fits is carried over.`}
+          </p>
+        )}
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2">
           <p className="text-xs font-medium" aria-live="polite">
             {heading}
@@ -777,7 +826,17 @@ export default function DiscoverView({ kind, onKind, entities, target }: Discove
         selected.kind === "plugin" ? (
           <PluginPanel key={selected.id} item={selected} entities={entities} target={target} />
         ) : (
-          <CatalogDetailPanel key={selected.id} item={selected} entities={entities} installed={installed} target={target} onHookCommand={onHookCommand} />
+          <CatalogDetailPanel
+            key={selected.id}
+            item={selected}
+            entities={entities}
+            installed={installed}
+            target={target}
+            tool={tool}
+            able={able}
+            onTool={setPicked}
+            onHookCommand={onHookCommand}
+          />
         )
       ) : (
         <Card label="Catalog entry" className="min-h-0 flex-[6]">

@@ -2,7 +2,7 @@
 // entry, and the text of one of its files. Each hook ignores answers that
 // arrive after the question changed.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type CatalogCompanionFile,
   type CatalogDetail,
@@ -14,6 +14,7 @@ import {
   popularCatalog,
   searchCatalog,
 } from "../../lib/api";
+import { ofKind } from "./catalog";
 
 /** How long typing has to pause before what is in memory is searched: short, so results follow the typing. */
 const QUICK_DELAY_MS = 90;
@@ -130,7 +131,10 @@ export function useCatalogResults(kind: CatalogKind, query: string, includeGithu
   }, [kind, trimmed, includeGithub, mode, attempt]);
 
   const retry = useCallback(() => setAttempt((value) => value + 1), []);
-  return { ...state, mode, retry };
+  // What was listed stays while a new answer is on its way, so that the list follows typing without
+  // blinking. Not from one tab to the next: a hook is never listed, or installed, as a subagent.
+  const items = useMemo(() => ofKind(state.items, kind), [state.items, kind]);
+  return { ...state, items, mode, retry };
 }
 
 export interface DetailState {

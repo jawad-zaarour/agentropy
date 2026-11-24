@@ -46,13 +46,13 @@ export interface KindMeta {
 export const KIND_META: Record<Kind, KindMeta> = {
   project: {
     icon: FolderGit2,
-    help: "A project is a folder where you have used Claude Code. It has its own sessions and can add its own memory, skills and MCP servers.",
+    help: "A project is a folder where you have used one of your AI tools. It has its own sessions and can add its own memory, skills and MCP servers.",
     create: null,
     catalog: null,
     copyable: false,
     remove: {
       action: "Delete records…",
-      explain: "Removes what Claude Code keeps about this project. Your project folder is not touched.",
+      explain: "Removes what the tools keep about this project: their sessions and records of it. Your project folder is not touched.",
     },
   },
   session: {
@@ -68,7 +68,7 @@ export const KIND_META: Record<Kind, KindMeta> = {
   },
   memory: {
     icon: Brain,
-    help: "Memory files are instructions Claude Code reads when a session starts: CLAUDE.md, rules, and the notes it keeps by itself.",
+    help: "Memory files are instructions a tool reads when a session starts: CLAUDE.md, AGENTS.md, GEMINI.md, rules, and the notes a tool keeps by itself.",
     create: "New rule",
     catalog: null,
     copyable: true,
@@ -79,7 +79,7 @@ export const KIND_META: Record<Kind, KindMeta> = {
   },
   skill: {
     icon: Sparkles,
-    help: "A skill is a folder of instructions that Claude loads when a task calls for it.",
+    help: "A skill is a folder of instructions that a tool loads when a task calls for it. Every tool reads the same form.",
     create: "New skill",
     catalog: "skill",
     copyable: true,
@@ -93,12 +93,15 @@ export const KIND_META: Record<Kind, KindMeta> = {
     help: "A command is a saved prompt you run by typing /name.",
     create: null,
     catalog: null,
-    copyable: false,
-    remove: null,
+    copyable: true,
+    remove: {
+      action: "Delete command…",
+      explain: "Moves this command's file to the trash. You can restore it for 30 days.",
+    },
   },
   agent: {
     icon: Bot,
-    help: "A subagent is a helper with its own instructions and tools that Claude can hand work to.",
+    help: "A subagent is a helper with its own instructions that a tool can hand work to.",
     create: "New subagent",
     catalog: "agent",
     copyable: true,
@@ -120,13 +123,13 @@ export const KIND_META: Record<Kind, KindMeta> = {
   },
   "mcp-server": {
     icon: Server,
-    help: "An MCP server gives Claude extra tools, such as a database, a browser or an issue tracker.",
+    help: "An MCP server gives a tool extra abilities, such as a database, a browser or an issue tracker.",
     create: "Add MCP server",
     catalog: null,
     copyable: true,
     remove: {
       action: "Remove server…",
-      explain: "Asks Claude Code to remove this server. Its definition is kept in the trash for 30 days.",
+      explain: "Removes this server from the tool's settings. What was there is kept in the trash for 30 days.",
     },
   },
   plugin: {

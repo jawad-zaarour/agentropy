@@ -27,6 +27,8 @@ pub fn analyze_duplicate_skills(host: &Host, entities: &[Entity]) -> Vec<Duplica
         .iter()
         .filter(|e| {
             e.kind == Kind::Skill
+                // A skill copied to another tool is there on purpose.
+                && e.provider == super::PROVIDER
                 && matches!(e.scope, Scope::User | Scope::Project | Scope::ProjectLocal)
                 && e.attrs.get("syncedFromAccount").and_then(|v| v.as_bool()) != Some(true)
         })

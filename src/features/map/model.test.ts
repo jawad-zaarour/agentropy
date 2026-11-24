@@ -92,7 +92,7 @@ function machine() {
       {
         info: { id: "claude", name: "Claude", surfaces: [{ id: "claude-code", name: "Claude Code" }], docsUrl: "" },
         detection: { surfaces: [{ surface: "claude-code", installed: true, version: null, roots: [], notes: [] }] },
-        capabilities: { kinds: [] },
+        capabilities: { kinds: [], hookEvents: [], hookHandlers: [] },
       },
     ],
     entities,

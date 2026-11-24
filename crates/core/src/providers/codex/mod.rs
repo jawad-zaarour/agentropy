@@ -1,0 +1,391 @@
+//! The Codex provider: OpenAI's Codex, whose terminal, editor and desktop
+//! forms all keep their data in one folder (`~/.codex`).
+//!
+//! Almost all of it is a description of where Codex keeps things; the kit
+//! does the rest. See `docs/storage-layouts.md` for the sources.
+
+mod sessions;
+
+use std::path::PathBuf;
+
+use serde_json::{Value, json};
+
+use super::kit::scan::Finder;
+use super::kit::tool::{Described, Tool};
+use super::kit::{At, Kit, Place, Shape, docs, hooks, mcp, pager};
+use crate::fsutil::{
+    children, dir_stats, file_size, files_with_extension, name_of, path_string, side_by_side,
+};
+use crate::host::{Host, ReadError};
+use crate::ids::truncate;
+use crate::model::{
+    Detection, Entity, Kind, Level, ProviderInfo, ScanRequest, Scope, SessionFrom, SessionPage,
+    Status, Support, SurfaceDetection, SurfaceInfo,
+};
+use crate::provider::Provider;
+
+pub const PROVIDER: &str = "codex";
+/// The one surface: every form of Codex reads the same folder.
+pub const SURFACE: &str = "codex";
+
+const READERS: &[&str] = &[SURFACE];
+
+/// The Codex provider.
+pub fn provider() -> Box<dyn Provider> {
+    Box::new(Described(Codex))
+}
+
+struct Codex;
+
+/// Where Codex keeps its data on this machine.
+struct Layout {
+    /// `~/.codex`, or where `CODEX_HOME` points.
+    home: PathBuf,
+    /// `~/.agents`: skills that every tool following the convention reads.
+    agents: PathBuf,
+    relocated: bool,
+}
+
+impl Layout {
+    fn resolve(host: &Host) -> Layout {
+        let relocated = host.env("CODEX_HOME").map(PathBuf::from);
+        Layout {
+            home: relocated
+                .clone()
+                .unwrap_or_else(|| host.home.join(".codex")),
+            agents: host.home.join(".agents"),
+            relocated: relocated.is_some(),
+        }
+    }
+}
+
+impl Tool for Codex {
+    fn info(&self) -> ProviderInfo {
+        ProviderInfo {
+            id: PROVIDER.to_string(),
+            name: "Codex".to_string(),
+            surfaces: vec![SurfaceInfo {
+                id: SURFACE.to_string(),
+                name: "Codex".to_string(),
+            }],
+            docs_url: "https://developers.openai.com/codex".to_string(),
+        }
+    }
+
+    fn detect(&self, host: &Host) -> Detection {
+        let layout = Layout::resolve(host);
+        let installed = layout.home.is_dir();
+        Detection {
+            surfaces: vec![SurfaceDetection {
+                surface: SURFACE.to_string(),
+                installed,
+                version: None,
+                roots: if installed {
+                    vec![path_string(&layout.home)]
+                } else {
+                    Vec::new()
+                },
+                notes: if layout.relocated {
+                    vec!["Location set by the CODEX_HOME environment variable.".to_string()]
+                } else {
+                    Vec::new()
+                },
+            }],
+        }
+    }
+
+    fn kit(&self, host: &Host) -> Kit {
+        let layout = Layout::resolve(host);
+        let home = &layout.home;
+        let at = |path: PathBuf| At::Path(path);
+        let place = |kind, scope, at, shape| Place::new(kind, scope, at, shape, READERS);
+        let toml = |depth| Shape::Files {
+            extension: "toml",
+            depth,
+        };
+        Kit {
+            provider: PROVIDER,
+            name: "Codex",
+            places: vec![
+                // Skills. `~/.agents/skills` is where Codex looks first; its own
+                // folder is the older place, which it still reads.
+                place(
+                    Kind::Skill,
+                    Scope::User,
+                    at(layout.agents.join("skills")),
+                    Shape::Skills,
+                )
+                .for_new(),
+                place(
+                    Kind::Skill,
+                    Scope::User,
+                    at(home.join("skills")),
+                    Shape::Skills,
+                ),
+                place(
+                    Kind::Skill,
+                    Scope::Builtin,
+                    at(home.join("skills").join(".system")),
+                    Shape::Skills,
+                ),
+                place(
+                    Kind::Skill,
+                    Scope::Project,
+                    At::InProject(".agents/skills"),
+                    Shape::Skills,
+                )
+                .for_new(),
+                place(
+                    Kind::Skill,
+                    Scope::Project,
+                    At::InProject(".codex/skills"),
+                    Shape::Skills,
+                ),
+                // Subagents, one TOML file each.
+                place(Kind::Agent, Scope::User, at(home.join("agents")), toml(1)).for_new(),
+                place(
+                    Kind::Agent,
+                    Scope::Project,
+                    At::InProject(".codex/agents"),
+                    toml(1),
+                )
+                .for_new(),
+                // Memory.
+                place(
+                    Kind::Memory,
+                    Scope::User,
+                    at(home.join("AGENTS.md")),
+                    Shape::File,
+                )
+                .for_new(),
+                place(
+                    Kind::Memory,
+                    Scope::User,
+                    at(home.join("AGENTS.override.md")),
+                    Shape::File,
+                ),
+                place(
+                    Kind::Memory,
+                    Scope::Project,
+                    At::InProject("AGENTS.md"),
+                    Shape::File,
+                )
+                .for_new(),
+                place(
+                    Kind::Memory,
+                    Scope::Project,
+                    At::InProject("AGENTS.override.md"),
+                    Shape::File,
+                ),
+                // Custom prompts: the older kind of command. Skills replace them.
+                place(
+                    Kind::Command,
+                    Scope::User,
+                    at(home.join("prompts")),
+                    Shape::Files {
+                        extension: "md",
+                        depth: 1,
+                    },
+                ),
+                // Servers and hooks.
+                place(
+                    Kind::McpServer,
+                    Scope::User,
+                    at(home.join("config.toml")),
+                    Shape::Servers(&mcp::CODEX),
+                )
+                .for_new(),
+                place(
+                    Kind::McpServer,
+                    Scope::Project,
+                    At::InProject(".codex/config.toml"),
+                    Shape::Servers(&mcp::CODEX),
+                ),
+                place(
+                    Kind::Hook,
+                    Scope::User,
+                    at(home.join("hooks.json")),
+                    Shape::Hooks(&hooks::CODEX),
+                )
+                .for_new(),
+                place(
+                    Kind::Hook,
+                    Scope::Project,
+                    At::InProject(".codex/hooks.json"),
+                    Shape::Hooks(&hooks::CODEX),
+                )
+                .for_new(),
+                place(
+                    Kind::Setting,
+                    Scope::User,
+                    at(home.join("config.toml")),
+                    Shape::Settings,
+                ),
+                place(
+                    Kind::Setting,
+                    Scope::Project,
+                    At::InProject(".codex/config.toml"),
+                    Shape::Settings,
+                ),
+            ],
+            roots: vec![home.clone()],
+            session_roots: vec![
+                (home.join("sessions"), 3),
+                (home.join("archived_sessions"), 0),
+            ],
+            // A session is its one file.
+            session_files: Some(|session| vec![PathBuf::from(&session.source.path)]),
+            hook_note: Some(
+                "Codex asks you to trust a hook that is new or was changed before it runs it. Open /hooks in Codex to do that.",
+            ),
+            rule_note: None,
+        }
+    }
+
+    fn sessions(&self) -> Support {
+        Support::Experimental {
+            note: "Read with tool calls shortened and thinking left out. The format of Codex's session files is its own and can change in any release.".to_string(),
+        }
+    }
+
+    fn scan_own(&self, found: &mut Finder<'_>, request: &ScanRequest) {
+        let layout = Layout::resolve(found.host);
+        let config = docs::load(found.host, &layout.home.join("config.toml"))
+            .ok()
+            .flatten();
+        // The folders Codex was told it may work in.
+        for path in config
+            .as_ref()
+            .and_then(|config| config.get("projects"))
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(path, _)| path)
+        {
+            found.note_project(path, "Codex settings");
+        }
+        if !request.skip_sessions {
+            list_sessions(found, &layout);
+        }
+        list_plugins(found, &layout, config.as_ref());
+        found.disk(SURFACE, &layout.home, |_| true);
+    }
+
+    fn read_session(
+        &self,
+        host: &Host,
+        entity: &Entity,
+        from: SessionFrom,
+    ) -> Result<SessionPage, ReadError> {
+        pager::read_session(host, entity, from, sessions::read)
+    }
+}
+
+/// Every session file: `sessions/<year>/<month>/<day>/rollout-*.jsonl`, and
+/// those put aside in `archived_sessions`.
+fn list_sessions(found: &mut Finder<'_>, layout: &Layout) {
+    let mut files = files_with_extension(&layout.home.join("sessions"), "jsonl", 3);
+    let archived = files_with_extension(&layout.home.join("archived_sessions"), "jsonl", 0);
+    let first_archived = files.len();
+    files.extend(archived);
+
+    let infos = side_by_side(&files, |file| pager::remembered(file, sessions::info));
+    for (index, (file, info)) in files.iter().zip(infos).enumerate() {
+        let Ok(mut info) = info else {
+            found.diagnostic(
+                Level::Warn,
+                "This session file could not be read.",
+                Some(file),
+            );
+            continue;
+        };
+        if info.id.is_empty() {
+            info.id = name_of(file);
+        }
+        let size = file_size(file);
+        let project = info
+            .cwd
+            .clone()
+            .and_then(|cwd| found.note_session(&cwd, "Codex sessions", size, info.last.as_deref()));
+        let mut entity = pager::session_entity(found.host, PROVIDER, READERS, file, &info, project);
+        if index >= first_archived {
+            entity.attrs["archived"] = json!(true);
+        }
+        found.out.entities.push(entity);
+    }
+
+    // Codex compresses old sessions. They are counted, not read.
+    let packed = files_with_extension(&layout.home.join("sessions"), "zst", 3).len()
+        + files_with_extension(&layout.home.join("archived_sessions"), "zst", 0).len();
+    if packed > 0 {
+        found.diagnostic(
+            Level::Info,
+            format!("{packed} older Codex session(s) are compressed and are not listed."),
+            Some(&layout.home.join("sessions")),
+        );
+    }
+}
+
+/// The plugins Codex has installed: `plugins/cache/<marketplace>/<plugin>/<version>/`.
+/// They are listed. Installing and removing them is Codex's own business.
+fn list_plugins(found: &mut Finder<'_>, layout: &Layout, config: Option<&Value>) {
+    let cache = layout.home.join("plugins").join("cache");
+    let place = Place::new(
+        Kind::Plugin,
+        Scope::User,
+        At::Path(cache.clone()),
+        Shape::Settings,
+        READERS,
+    );
+    for marketplace in children(&cache).into_iter().filter(|path| path.is_dir()) {
+        for plugin in children(&marketplace)
+            .into_iter()
+            .filter(|path| path.is_dir())
+        {
+            // The newest version is the one in use.
+            let Some(version) = children(&plugin).into_iter().rfind(|path| path.is_dir()) else {
+                continue;
+            };
+            let Some(manifest_file) = [
+                version.join("plugin.json"),
+                version.join(".codex-plugin").join("plugin.json"),
+            ]
+            .into_iter()
+            .find(|file| file.is_file()) else {
+                continue;
+            };
+            let manifest = found
+                .host
+                .read_json(&manifest_file)
+                .ok()
+                .flatten()
+                .unwrap_or(Value::Null);
+            let field = |key: &str| {
+                manifest
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            };
+            let name = field("name").unwrap_or_else(|| name_of(&plugin));
+            let id = format!("{}@{}", name_of(&plugin), name_of(&marketplace));
+            let off = config
+                .and_then(|config| config.get("plugins")?.get(&id)?.get("enabled")?.as_bool())
+                == Some(false);
+            let mut entity = found.entity(&place, None, name, &manifest_file, None);
+            entity.description = field("description").map(|text| truncate(&text, 400));
+            entity.status = if off {
+                Status::Disabled
+            } else {
+                Status::Active
+            };
+            entity.size_bytes = dir_stats(&version).bytes;
+            entity.attrs = json!({
+                "pluginId": id,
+                "marketplace": name_of(&marketplace),
+                "version": field("version").unwrap_or_else(|| name_of(&version)),
+                "installPath": path_string(&version),
+            });
+            found.out.entities.push(entity);
+        }
+    }
+}

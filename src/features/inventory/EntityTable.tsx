@@ -2,13 +2,16 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Ellipsis, Layers, Search, SearchX, Trash2, X } from "lucide-react";
 import { type KeyboardEvent, type RefObject, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useStoredFlag, useWiderThan } from "../../app/hooks";
+import { useWorkbench } from "../../app/workbench";
 import { Badge, KindTile, ScopeBadge, StatusBadge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { EmptyState, Kbd } from "../../components/ui/Card";
 import { type MenuItem, useMenu } from "../../components/ui/ContextMenu";
 import { Segmented, type SegmentOption } from "../../components/ui/Segmented";
+import { ToolIcon } from "../../components/ui/ToolIcon";
 import type { Entity, Kind, Scope } from "../../lib/api";
-import { formatBytes, formatCount, formatRelative, formatTime, KIND_LABEL, plural, SCOPE_LABEL } from "../../lib/format";
+import { formatBytes, formatCount, formatRelative, formatTime, KIND_LABEL, plural, SCOPE_LABEL, surfaceLabel } from "../../lib/format";
+import { toolsOf } from "../../lib/tools";
 import { USAGE_KINDS, type Usage } from "../../lib/usage";
 import { hasEveryWord } from "../../lib/words";
 import { type Group, type Grouper, groupLines, type Line } from "./grouping";
@@ -94,7 +97,27 @@ const TOOL_SELECT =
 
 /** Every word typed has to be somewhere in the row, in any order: `app review` finds the skill code-review of the project app. */
 function matches(entity: Entity, needle: string, projectName: string): boolean {
-  return hasEveryWord([entity.name, entity.description ?? "", entity.source.path, projectName, SCOPE_LABEL[entity.scope], entity.status].join("\n"), needle);
+  return hasEveryWord(
+    [entity.name, entity.description ?? "", entity.source.path, projectName, SCOPE_LABEL[entity.scope], entity.status, entity.consumers.map(surfaceLabel).join(" ")].join("\n"),
+    needle,
+  );
+}
+
+/** The marks of the tools that read an item, with their names for a pointer and for a screen reader. */
+function ToolMarks({ entity }: { entity: Entity }) {
+  const { tools } = useWorkbench();
+  const readers = toolsOf(entity, tools);
+  if (readers.length === 0) {
+    return null;
+  }
+  const names = readers.map((reader) => reader.name).join(", ");
+  return (
+    <span role="img" aria-label={`Read by ${names}`} title={`Read by ${names}`} className="flex shrink-0 items-center gap-0.5 text-dim">
+      {readers.map((reader) => (
+        <ToolIcon key={reader.id} tool={reader.id} size={12} />
+      ))}
+    </span>
+  );
 }
 
 /** The quieter second line of a row: what tells this item apart from its neighbours. */
@@ -168,6 +191,9 @@ export function EntityTable({
   draftIds = NO_IDS,
   empty,
 }: EntityTableProps) {
+  const { tools, tool } = useWorkbench();
+  // With one tool chosen every row is that tool's: the marks would say nothing.
+  const showTools = tools.length > 1 && tool === null;
   const label = KIND_LABEL[kind];
   const [tableRef, wide] = useWiderThan<HTMLDivElement>(WIDE_TABLE);
 
@@ -740,6 +766,7 @@ export function EntityTable({
                       <div className="min-w-0 flex-1 leading-tight">
                         <p className="flex min-w-0 items-center gap-1.5">
                           <span className={`truncate ${selected ? "font-semibold" : "font-medium"}`}>{entity.name}</span>
+                          {showTools && <ToolMarks entity={entity} />}
                           {draftIds.has(entity.id) && <Badge tone="warn">Unsaved</Badge>}
                           {neverUsedIds.has(entity.id) && (
                             <span title="Another item of the same name is used instead of this one">

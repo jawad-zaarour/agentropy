@@ -267,13 +267,16 @@ export function Overview({ inventory, duplicates, usage, overrides }: OverviewPr
           entities={inventory.entities}
           nowMs={inventory.scannedAtMs}
           onSelectDay={(day) => bench.navigate(listShowing("session", `day-${day.key}`))}
+          withClaude={bench.tool === null || bench.tool.id === "claude"}
           className="lg:col-span-12"
         />
 
         <Card title="Most used" icon={Activity} description="By sessions, from transcript records" className="lg:col-span-4">
           {used.length === 0 ? (
             <EmptyState icon={Activity} title="No recorded use yet">
-              Recent Claude Code sessions record which skills, MCP servers and subagents they used.
+              {bench.tool === null || bench.tool.id === "claude"
+                ? "Recent sessions of Claude Code record which skills, MCP servers and subagents they used."
+                : `Only Claude Code's sessions record which skills, MCP servers and subagents they used. ${bench.tool.name}'s do not.`}
             </EmptyState>
           ) : (
             <>
@@ -324,7 +327,7 @@ export function Overview({ inventory, duplicates, usage, overrides }: OverviewPr
         >
           {recent.length === 0 ? (
             <EmptyState icon={FolderGit2} title="No projects yet">
-              Run Claude Code in a folder, then rescan.
+              Run one of your AI tools in a folder, then rescan.
             </EmptyState>
           ) : (
             <ul className="divide-y divide-line/60">

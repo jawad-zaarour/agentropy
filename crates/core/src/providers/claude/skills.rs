@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::Own;
 use super::layout::Layout;
 use super::markdown::{is_symlink, resolve_claude_root, validate_slug};
 use crate::fsutil::{dir_content_hash, dir_stats, is_portable_name, path_string};
@@ -59,7 +60,7 @@ fn validate_companion_rel_path(raw: &str) -> Result<PathBuf, PlanError> {
 
 pub(super) fn plan_create(
     host: &Host,
-    entities: &[Entity],
+    entities: Own<'_>,
     req: SkillCreateRequest<'_>,
 ) -> Result<ChangePlan, PlanError> {
     let slug = validate_slug(req.slug, "Skill")?;
@@ -186,7 +187,7 @@ pub(super) fn resolve_skill_dir(skill: &Entity) -> Result<PathBuf, PlanError> {
 
 pub(super) fn plan_copy(
     host: &Host,
-    entities: &[Entity],
+    entities: Own<'_>,
     source: &Entity,
     target_scope: Scope,
     target_project: Option<&str>,
@@ -253,7 +254,7 @@ pub(super) fn plan_copy(
 
 pub(super) fn plan_promote(
     host: &Host,
-    entities: &[Entity],
+    entities: Own<'_>,
     source_id: &str,
     duplicate_ids: &[String],
     overwrite_global: bool,

@@ -75,7 +75,7 @@ export function InventoryView({
         return { text: note.text, action: other ? { label: `Open the ${KIND_ONE[other.kind]}`, onSelect: () => bench.showInList(other) } : undefined };
       })
     : [];
-  const blocked = selected && meta.remove ? removalBlocked(selected) : null;
+  const blocked = selected && meta.remove ? removalBlocked(selected, bench.tools) : null;
   // A conversation needs room: a session's detail gets half the window, and all of it when asked.
   const [wideAsked, setWideAsked] = useState(false);
   const roomy = kind === "session";

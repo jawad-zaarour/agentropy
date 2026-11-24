@@ -19,11 +19,19 @@ import type { Inventory, Kind } from "../lib/api";
 import { formatCount, KIND_LABEL } from "../lib/format";
 import { KIND_META } from "../lib/kinds";
 import { modKey } from "../lib/platform";
+import type { Tool } from "../lib/tools";
 import type { ThemeMode } from "../theme/tokens";
 import { HOME, listOf, type View } from "./routes";
+import { LOGO } from "./logo";
+import { ToolSwitch } from "./ToolSwitch";
 
 interface SidebarProps {
+  /** What the screens show: every tool's things, or those of the chosen one. */
   inventory: Inventory | null;
+  /** The installed tools, and the one the screens are narrowed to. */
+  tools: Tool[];
+  tool: Tool | null;
+  onTool: (toolId: string | null) => void;
   trashCount: number;
   duplicateCount: number;
   view: View;
@@ -50,7 +58,7 @@ function countOf(inventory: Inventory | null, kind: Kind): number {
   return inventory?.counts.find((entry) => entry.kind === kind)?.count ?? 0;
 }
 
-/** The app's mark: a prompt and a cursor. */
+/** The app's mark: the letter a, its ring closed by three particles, beside a stem drawn as a cursor. */
 export function Logo({ size = 32 }: { size?: number }) {
   return (
     <span
@@ -58,10 +66,13 @@ export function Logo({ size = 32 }: { size?: number }) {
       className="grid shrink-0 place-items-center rounded-[9px] bg-primary text-on-primary shadow-primary"
       style={{ width: size, height: size }}
     >
-      <svg viewBox="0 0 32 32" width={size} height={size} fill="none">
-        <path d="M9 11l6 5-6 5" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
-        {/* The cursor: the accent, lightened or darkened to stand out on the tile in either theme. */}
-        <rect x="17.5" y="19.2" width="6.5" height="2.8" rx="1.4" fill="color-mix(in srgb, var(--accent) 55%, var(--on-primary))" />
+      <svg viewBox={`0 0 ${LOGO.size} ${LOGO.size}`} width={size} height={size} fill="none" strokeWidth={LOGO.weight} strokeLinecap="round">
+        <path d={LOGO.bowl} stroke="currentColor" />
+        {LOGO.particles.map(([x, y, radius]) => (
+          <circle key={radius} cx={x} cy={y} r={radius} fill="currentColor" />
+        ))}
+        {/* The cursor: the accent that stands out on the tile, which is dark in the light theme and light in the dark one. */}
+        <path d={LOGO.stem} className="stroke-accent-on-primary" />
       </svg>
     </span>
   );
@@ -120,6 +131,9 @@ function Heading({ children, collapsed }: { children: string; collapsed: boolean
 /** Section navigation: the screens on top, then the kinds of item by what you do with them. */
 export function Sidebar({
   inventory,
+  tools,
+  tool,
+  onTool,
   trashCount,
   duplicateCount,
   view,
@@ -184,6 +198,12 @@ export function Sidebar({
           </button>
         )}
       </div>
+
+      {tools.length > 1 && (
+        <div className={`shrink-0 pt-1.5 pb-1 ${collapsed ? "px-0" : "px-3"}`}>
+          <ToolSwitch tools={tools} value={tool?.id ?? null} onChange={onTool} collapsed={collapsed} />
+        </div>
+      )}
 
       <nav aria-label="Sections" className={`min-h-0 flex-1 overflow-y-auto pb-3 ${collapsed ? "px-0" : "px-3"}`}>
         <ul className="space-y-0.5 pt-2">

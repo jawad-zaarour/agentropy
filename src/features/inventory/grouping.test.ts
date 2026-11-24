@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { Entity } from "../../lib/api";
 import { sampleInventory } from "../../lib/sample";
+import { installedTools, scopeInventory } from "../../lib/tools";
 import { groupLines, type Line, makeGrouper } from "./grouping";
 
-const inventory = sampleInventory();
+const everything = sampleInventory();
+// The lists as they are with Claude chosen: one tool's things, grouped.
+const inventory = scopeInventory(everything, installedTools(everything)[0]);
 const grouper = makeGrouper(inventory);
 const ofKind = (kind: Entity["kind"]) => inventory.entities.filter((entity) => entity.kind === kind);
 

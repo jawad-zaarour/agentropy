@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+use super::Own;
 use super::discard::used_by;
 use super::layout::{DESKTOP, Layout};
 use crate::fsutil::{content_hash, name_of, path_string};
@@ -40,7 +41,7 @@ use crate::safety::{
 pub(super) fn plan_remove(
     host: &Host,
     server: &Entity,
-    entities: &[Entity],
+    entities: Own<'_>,
 ) -> Result<ChangePlan, PlanError> {
     let layout = Layout::resolve(host);
     let name = server.name.as_str();
@@ -214,7 +215,7 @@ fn validate_server_name(raw: &str) -> Result<String, PlanError> {
     Ok(trimmed.to_string())
 }
 
-fn read_server_fragment(host: &Host, entity: &Entity) -> Result<Value, ReadError> {
+pub(super) fn read_server_fragment(host: &Host, entity: &Entity) -> Result<Value, ReadError> {
     let doc = host
         .read_json(Path::new(&entity.source.path))?
         .ok_or(ReadError::NotFound)?;
@@ -314,7 +315,7 @@ fn resolve_target_scope(
     scope: Scope,
     project: Option<&str>,
     server_name: &str,
-    entities: &[Entity],
+    entities: Own<'_>,
 ) -> Result<TargetScope, PlanError> {
     let find_project_dir = || -> Result<PathBuf, PlanError> {
         let key = project.ok_or_else(|| {
@@ -645,7 +646,7 @@ fn plan_with_server_json(
 pub(super) fn plan_upsert(
     host: &Host,
     input: &McpServerInput,
-    entities: &[Entity],
+    entities: Own<'_>,
 ) -> Result<ChangePlan, PlanError> {
     let layout = Layout::resolve(host);
     let name = validate_server_name(&input.name)?;
@@ -726,7 +727,7 @@ pub(super) fn plan_upsert(
 
 pub(super) fn plan_copy(
     host: &Host,
-    entities: &[Entity],
+    entities: Own<'_>,
     source: &Entity,
     target_scope: Scope,
     target_project: Option<&str>,

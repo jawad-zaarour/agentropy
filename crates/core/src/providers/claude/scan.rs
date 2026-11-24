@@ -6,8 +6,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
@@ -18,9 +16,9 @@ use super::sessions::read_transcript;
 use crate::frontmatter;
 use crate::fsutil::{
     DirStats, children, dir_content_hash_for_scan, dir_stats, file_size, files_with_extension,
-    fnv1a, modified_ms, name_of, path_string, stem_of,
+    modified_ms, name_of, path_string, side_by_side, stem_of,
 };
-use crate::host::{Host, Os};
+use crate::host::Host;
 use crate::mask::{mask_args, sanitize_url};
 use crate::model::{
     Diagnostic, DiskEntry, Edge, Entity, Kind, Level, Relation, RunningInstance, Scan, ScanRequest,
@@ -31,28 +29,7 @@ use crate::paths::{claude_encode, display_path, file_name, project_key};
 /// How much of a Markdown file is read to find its front matter.
 const FRONT_MATTER_BYTES: u64 = 64 * 1024;
 
-pub(super) fn entity_id(kind: Kind, path: &str, pointer: Option<&str>, os: Os) -> String {
-    let key = format!("{}|{}", project_key(path, os), pointer.unwrap_or(""));
-    format!("{}:{}", kind.as_str(), fnv1a(&key))
-}
-
-pub(super) fn project_id(key: &str) -> String {
-    format!("project:{}", fnv1a(key))
-}
-
-/// RFC 6901: escape one reference token of a JSON pointer.
-pub(super) fn pointer_token(token: &str) -> String {
-    token.replace('~', "~0").replace('/', "~1")
-}
-
-pub(super) fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        text.to_string()
-    } else {
-        let cut: String = text.chars().take(max_chars).collect();
-        format!("{cut}…")
-    }
-}
+pub(super) use crate::ids::{entity_id, pointer_token, project_id, truncate};
 
 /// What is known about one project, gathered from several places.
 struct ProjectAcc {
@@ -178,8 +155,16 @@ fn resolve_use(
 
 impl<'a> Scanner<'a> {
     pub(super) fn new(host: &'a Host) -> Scanner<'a> {
+        let mut scanner = Scanner::without_sessions(host);
+        scanner.live = live_sessions(host, &scanner.layout);
+        scanner
+    }
+
+    /// A scanner that does not ask which sessions are open: enough to look
+    /// into project folders.
+    fn without_sessions(host: &'a Host) -> Scanner<'a> {
         let layout = Layout::resolve(host);
-        let live = live_sessions(host, &layout);
+        let live = Vec::new();
         // The desktop app's Code tab shares settings, memory, skills, hooks,
         // plugins and MCP servers with the CLI.
         let mut consumers = vec![CLI.to_string()];
@@ -231,6 +216,23 @@ impl<'a> Scanner<'a> {
         });
         self.out.disk = disk;
         self.out
+    }
+
+    /// What Claude Code's places hold inside project folders that other tools
+    /// named and Claude Code did not. Those folders are the other tools' to
+    /// report, and Claude Code keeps no records of them: only what is in them
+    /// is listed.
+    pub(super) fn projects_of_others(host: &'a Host, folders: &[String]) -> Scan {
+        let mut scanner = Scanner::without_sessions(host);
+        if !scanner.layout.config_dir.is_dir() {
+            return scanner.out;
+        }
+        for folder in folders {
+            scanner.note_project(folder, "other tools");
+        }
+        scanner.project_items();
+        scanner.link_projects();
+        scanner.out
     }
 
     // ---- helpers -----------------------------------------------------------
@@ -446,19 +448,26 @@ impl<'a> Scanner<'a> {
             });
         }
 
-        // Every item that belongs to a project hangs off it in the graph.
-        let mut edges = Vec::new();
-        for entity in &self.out.entities {
-            if let Some(key) = &entity.project {
-                edges.push(Edge {
+        // Before the projects themselves are added: a project does not hang off itself.
+        self.link_projects();
+        self.out.entities.extend(entities);
+    }
+
+    /// Every item that belongs to a project hangs off it in the graph.
+    fn link_projects(&mut self) {
+        let edges: Vec<Edge> = self
+            .out
+            .entities
+            .iter()
+            .filter_map(|entity| {
+                entity.project.as_ref().map(|key| Edge {
                     from: project_id(key),
                     to: entity.id.clone(),
                     rel: Relation::Contains,
-                });
-            }
-        }
+                })
+            })
+            .collect();
         self.out.edges.extend(edges);
-        self.out.entities.extend(entities);
     }
 
     // ---- sessions and auto memory -------------------------------------------
@@ -1333,11 +1342,17 @@ impl<'a> Scanner<'a> {
 
             self.memory_file(&dir.join("CLAUDE.md"), shared, None);
             self.memory_file(&dir.join("CLAUDE.local.md"), local, None);
+            let before = self.out.entities.len();
             self.memory_file(
                 &dir.join("AGENTS.md"),
                 shared,
                 Some("Read by Claude Code only when the project has no CLAUDE.md"),
             );
+            // The file is another tool's own. Where that tool is installed it
+            // lists the file, and Claude Code is one of its readers.
+            for entity in &mut self.out.entities[before..] {
+                Self::set_attr(entity, "guest", json!(true));
+            }
             let mcp_file = dir.join(".mcp.json");
             if let Some(document) = self.json_file(&mcp_file) {
                 self.mcp_servers(
@@ -1489,40 +1504,6 @@ fn disk_children(disk: &mut Vec<DiskEntry>, surface: &str, root: &Path) {
             files: loose.files,
         });
     }
-}
-
-/// Run `work` on every item, on a few threads, and give the results in the
-/// order of the items.
-fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |count| count.get())
-        .min(8)
-        .min(items.len());
-    if threads <= 1 {
-        return items.iter().map(work).collect();
-    }
-    let next = AtomicUsize::new(0);
-    let done: Mutex<Vec<Option<R>>> = Mutex::new(items.iter().map(|_| None).collect());
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(index) else {
-                        break;
-                    };
-                    let result = work(item);
-                    done.lock().unwrap_or_else(|p| p.into_inner())[index] = Some(result);
-                }
-            });
-        }
-    });
-    done.into_inner()
-        .unwrap_or_else(|p| p.into_inner())
-        .into_iter()
-        .zip(items)
-        .map(|(result, item)| result.unwrap_or_else(|| work(item)))
-        .collect()
 }
 
 #[derive(serde::Deserialize)]

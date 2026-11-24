@@ -73,6 +73,10 @@ pub struct McpServerInput {
     pub headers: Vec<SecretFieldOp>,
     /// Set when editing an existing MCP server.
     pub source_entity_id: Option<String>,
+    /// The tool to add the server to. Left out: Claude, or the tool of the server being edited.
+    #[serde(default)]
+    #[ts(optional)]
+    pub provider: Option<String>,
 }
 
 /// What the user asked for, in tool-neutral terms.
@@ -92,6 +96,10 @@ pub enum Change {
         #[serde(default)]
         extra_files: Vec<SkillExtraFile>,
         overwrite: bool,
+        /// The tool to create it for. Left out: Claude, as before there were others.
+        #[serde(default)]
+        #[ts(optional)]
+        provider: Option<String>,
     },
     CreateAgent {
         scope: Scope,
@@ -99,6 +107,10 @@ pub enum Change {
         slug: String,
         content: String,
         overwrite: bool,
+        /// The tool to create it for. Left out: Claude, as before there were others.
+        #[serde(default)]
+        #[ts(optional)]
+        provider: Option<String>,
     },
     CreateRule {
         scope: Scope,
@@ -107,6 +119,10 @@ pub enum Change {
         relative_name: String,
         content: String,
         overwrite: bool,
+        /// The tool to create it for. Left out: Claude, as before there were others.
+        #[serde(default)]
+        #[ts(optional)]
+        provider: Option<String>,
     },
     CreateHook {
         input: HookInput,
@@ -142,6 +158,11 @@ pub enum Change {
         target_project: Option<String>,
         new_name: Option<String>,
         overwrite: bool,
+        /// The tool to copy it to. Left out: the tool the item belongs to.
+        /// Another tool: the item is handed over in that tool's own form.
+        #[serde(default)]
+        #[ts(optional)]
+        target_provider: Option<String>,
     },
     PromoteSkill {
         source_entity_id: String,
@@ -151,6 +172,11 @@ pub enum Change {
     /// Delete one item, or several in one plan with one trash entry.
     Delete {
         entity_ids: Vec<String>,
+        /// For a project, which several tools can keep records of: the tool
+        /// whose records to remove. Left out: every tool's.
+        #[serde(default)]
+        #[ts(optional)]
+        provider: Option<String>,
     },
     /// Switch an item on or off without removing it, with the tool's own setting.
     SetEnabled {
@@ -184,6 +210,17 @@ pub struct OwnedPaths {
     pub files: Vec<String>,
     /// JSON files a value may be kept from. They are read, never moved.
     pub documents: Vec<String>,
+}
+
+impl OwnedPaths {
+    /// What belongs to this tool or to another: for a plan that takes from
+    /// one and writes to the other.
+    pub fn with(mut self, other: OwnedPaths) -> OwnedPaths {
+        self.roots.extend(other.roots);
+        self.files.extend(other.files);
+        self.documents.extend(other.documents);
+        self
+    }
 }
 
 /// One operation in a plan.
@@ -290,14 +327,35 @@ impl ChangePlan {
                 // Any JSON file a plan rewrites is sent whole, and a settings
                 // file holds tokens in its `env` block as often as an MCP
                 // file does. All of them are masked, whatever they are called.
+                //
+                // A file that cannot be read as what its name says, or cannot
+                // be written out again once masked, is not shown at all: text
+                // that could not be masked is never passed on as it is.
                 FileOp::Write { path, after, .. }
-                    if path.to_ascii_lowercase().ends_with(".json")
-                        && let Ok(mut parsed) =
-                            serde_json::from_str::<serde_json::Value>(after) =>
+                    if path.to_ascii_lowercase().ends_with(".json") =>
                 {
-                    mask_json(&mut parsed);
-                    if let Ok(masked_text) = serde_json::to_string_pretty(&parsed) {
-                        *after = masked_text;
+                    *after = serde_json::from_str::<serde_json::Value>(after)
+                        .ok()
+                        .and_then(|mut parsed| {
+                            mask_json(&mut parsed);
+                            serde_json::to_string_pretty(&parsed).ok()
+                        })
+                        .unwrap_or_else(|| MASK.to_string());
+                }
+                // The same for a settings file written in TOML. With nothing
+                // to hide it is shown as it is written, comments included;
+                // masked, it loses them.
+                FileOp::Write { path, after, .. }
+                    if path.to_ascii_lowercase().ends_with(".toml") =>
+                {
+                    let masked = match toml::from_str::<serde_json::Value>(after) {
+                        Ok(mut parsed) => mask_json(&mut parsed).then(|| {
+                            toml::to_string_pretty(&parsed).unwrap_or_else(|_| MASK.to_string())
+                        }),
+                        Err(_) => Some(MASK.to_string()),
+                    };
+                    if let Some(masked) = masked {
+                        *after = masked;
                     }
                 }
                 _ => {}

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CatalogItem, Entity } from "../../lib/api";
-import { destinationPath, indexInstalled, installedAt, sortItems, sourceName } from "./catalog";
+import { destinationPath, indexInstalled, installedAt, ofKind, sortItems, sourceName } from "./catalog";
 
 function item(id: string, installs: number | null, source: CatalogItem["source"] = "web-registry"): CatalogItem {
   return {
@@ -47,6 +47,17 @@ describe("sourceName", () => {
     expect(sourceName(item("skillssh:a/b:c", 1))).toBe("skills.sh");
     expect(sourceName(item("aitmpl:skills:x", 1))).toBe("aitmpl.com");
     expect(sourceName(item("gh:a/b:SKILL.md", 1, "github"))).toBe("GitHub");
+  });
+});
+
+describe("ofKind", () => {
+  it("lists only entries of the tab that is open: what the tab before it listed is not shown under another name", () => {
+    const hooks = [{ ...item("h1", 1), kind: "hook" as const }, { ...item("h2", 1), kind: "hook" as const }];
+    // The answer for the new tab has not arrived: the list is empty, not the hooks under "Subagents".
+    expect(ofKind(hooks, "agent")).toEqual([]);
+    // Nothing is copied when every entry fits.
+    expect(ofKind(hooks, "hook")).toBe(hooks);
+    expect(ofKind([...hooks, item("s1", 1)], "skill").map((entry) => entry.id)).toEqual(["s1"]);
   });
 });
 

@@ -94,7 +94,7 @@ function ExchangeCard({ exchange, needle, onlyMine, cut }: { exchange: Exchange;
     <div className="space-y-2.5">
       {opener ?? (
         <p className="px-3 text-xs text-dim italic">
-          {cut ? "The beginning of this answer is not loaded yet." : "Claude went on without a new prompt."}
+          {cut ? "The beginning of this answer is not loaded yet." : "The work went on without a new prompt."}
           {exchange.steps.length > 0 && exchange.durationMs !== null && ` What is shown took ${formatDuration(exchange.durationMs)}.`}
         </p>
       )}

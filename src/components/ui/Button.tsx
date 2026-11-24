@@ -1,4 +1,5 @@
 import { LoaderCircle, type LucideIcon } from "lucide-react";
+import type { IconType } from "./ToolIcon";
 import type { ButtonHTMLAttributes, ReactNode } from "react";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
@@ -68,7 +69,7 @@ export function Button({
 }
 
 export interface IconButtonProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, "type" | "children"> {
-  icon: LucideIcon;
+  icon: IconType;
   /** Read by assistive technology and shown as a tooltip. An icon alone says nothing. */
   label: string;
   variant?: ButtonVariant;

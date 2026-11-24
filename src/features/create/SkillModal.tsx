@@ -3,25 +3,29 @@ import { Dialog } from "../../components/ui/Dialog";
 import { Checkbox, Field, Input } from "../../components/ui/Field";
 import type { Entity } from "../../lib/api";
 import type { CreateTarget } from "../../lib/kinds";
+import { findInTool } from "../../lib/tools";
 import { buildSkillMarkdown, extractProjects, findExisting, nameProblem, slugNote, toSlug } from "./builders";
-import { CatalogHint, DialogActions, MarkdownDraft, MoreOptions, ReplaceNotice, type SubmitChange, useTarget } from "./parts";
+import { CatalogHint, DialogActions, MarkdownDraft, MoreOptions, placesOf, ReplaceNotice, type SubmitChange, ToolPicker, useTarget, useToolChoice } from "./parts";
 import { ScopePicker } from "./ScopePicker";
 
 interface SkillModalProps {
   entities: Entity[];
   /** Where the skill goes by default: the place the dialog was opened from. */
   target?: CreateTarget;
-  onOpenCatalog: () => void;
+  /** Open the catalog, to install for the tool that is chosen here. */
+  onOpenCatalog: (toolId: string) => void;
   onClose: () => void;
   onSubmit: SubmitChange;
 }
 
 const STARTER = "# Goal\nDescribe the workflow clearly.\n\n## Steps\n1. Inspect relevant files first.\n2. Apply changes and verify tests pass.";
 
-/** Write a new skill: a folder with a SKILL.md that Claude loads when a task calls for it. */
+/** Write a new skill: a folder with a SKILL.md that a tool loads when a task calls for it. Every tool reads the same form. */
 export function SkillModal({ entities, target: initial, onOpenCatalog, onClose, onSubmit }: SkillModalProps) {
   const projects = useMemo(() => extractProjects(entities), [entities]);
   const { scope, setScope, project, setProject, target, valid } = useTarget(initial, projects);
+  const choice = useToolChoice("skill");
+  const { tool, toolId, isClaude, word } = choice;
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [manualOnly, setManualOnly] = useState(false);
@@ -36,14 +40,16 @@ export function SkillModal({ entities, target: initial, onOpenCatalog, onClose, 
       buildSkillMarkdown({
         name: name || "new-skill",
         description,
-        disableModelInvocation: manualOnly,
-        allowedTools,
-        paths: pathsText.split(","),
+        // What only Claude Code understands is left out for the other tools.
+        disableModelInvocation: isClaude && manualOnly,
+        allowedTools: isClaude ? allowedTools : "",
+        paths: isClaude ? pathsText.split(",") : [],
         body,
       }),
-    [name, description, manualOnly, allowedTools, pathsText, body],
+    [name, description, manualOnly, allowedTools, pathsText, body, isClaude],
   );
-  const existing = findExisting(entities, "skill", slug, target);
+  // Only what the tool reads can be in the way: another tool's skill of this name is not touched.
+  const existing = tool ? findInTool(entities, tool, "skill", slug, target) : findExisting(entities, "skill", slug, target);
   // The agreement to replace is for one item. Change the name or the place, and it has to be given again.
   const replace = existing !== null && replaceId === existing.id;
   const canSubmit = slug.length > 0 && valid && (existing === null || replace);
@@ -60,13 +66,14 @@ export function SkillModal({ entities, target: initial, onOpenCatalog, onClose, 
       content: markdown,
       extraFiles: [],
       overwrite: existing !== null,
+      provider: toolId,
     });
   }
 
   return (
     <Dialog
       title="New skill"
-      description="A skill is a folder of instructions that Claude loads when a task calls for it."
+      description={`A skill is a folder of instructions that ${isClaude ? "Claude" : word} loads when a task calls for it.`}
       onClose={onClose}
       footer={
         <DialogActions onCancel={onClose} onSubmit={submit} disabled={!canSubmit}>
@@ -75,14 +82,15 @@ export function SkillModal({ entities, target: initial, onOpenCatalog, onClose, 
       }
     >
       <div className="space-y-4">
-        <CatalogHint what="skill" onOpen={onOpenCatalog} />
+        <CatalogHint what="skill" onOpen={() => onOpenCatalog(toolId)} />
+        <ToolPicker choice={choice} />
         <ScopePicker
           scope={scope}
           onScope={setScope}
           project={project}
           onProject={setProject}
           projects={projects}
-          paths={{ user: `~/.claude/skills/${slug || "<name>"}/`, project: `.claude/skills/${slug || "<name>"}/` }}
+          paths={isClaude ? { user: `~/.claude/skills/${slug || "<name>"}/`, project: `.claude/skills/${slug || "<name>"}/` } : placesOf(tool, "skill", slug)}
         />
 
         <Field label="Name" required error={nameProblem(name)} hint={slugNote(name, "Folder name") ?? "Lower-case words joined by hyphens work best."}>
@@ -91,7 +99,7 @@ export function SkillModal({ entities, target: initial, onOpenCatalog, onClose, 
           )}
         </Field>
 
-        <Field label="Description" hint="Claude reads this to decide when to use the skill, so say what it does and when.">
+        <Field label="Description" hint={`${isClaude ? "Claude" : word} reads this to decide when to use the skill, so say what it does and when.`}>
           {(id, describedBy) => (
             <Input
               id={id}
@@ -108,6 +116,7 @@ export function SkillModal({ entities, target: initial, onOpenCatalog, onClose, 
 
         <MarkdownDraft label="Instructions (SKILL.md)" value={body} onChange={setBody} preview={markdown} />
 
+        {isClaude && (
         <MoreOptions>
           <Field label="Allowed tools" hint="Comma separated. Leave empty to allow the session's tools.">
             {(id, describedBy) => (
@@ -123,6 +132,7 @@ export function SkillModal({ entities, target: initial, onOpenCatalog, onClose, 
             Only run when I type <code>/{slug || "name"}</code>. Claude never picks it up by itself.
           </Checkbox>
         </MoreOptions>
+        )}
       </div>
     </Dialog>
   );

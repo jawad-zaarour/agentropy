@@ -1,5 +1,6 @@
 import { KeyRound } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { useWorkbench } from "../../app/workbench";
 import { Button } from "../../components/ui/Button";
 import { Dialog } from "../../components/ui/Dialog";
 import { Field, Input, Select, Textarea } from "../../components/ui/Field";
@@ -7,9 +8,10 @@ import { Segmented, type SegmentOption } from "../../components/ui/Segmented";
 import { type Entity, errorText, getHookEditDraft, type HookHandlerType, type HookInput } from "../../lib/api";
 import type { CreateTarget } from "../../lib/kinds";
 import { MASK } from "../../lib/mask";
+import { toolWord } from "../../lib/tools";
 import { extractProjects } from "./builders";
-import { COMMON_EVENTS, HOOK_EVENTS, hookEvent } from "./hookEvents";
-import { CatalogHint, DialogActions, MoreOptions, type SubmitChange, useTarget } from "./parts";
+import { COMMON_EVENTS, eventsOf, HOOK_EVENTS, hookEvent } from "./hookEvents";
+import { CatalogHint, DialogActions, MoreOptions, placesNotOffered, placesOf, type SubmitChange, ToolPicker, useTarget, useToolChoice, withPlace } from "./parts";
 import { ScopePicker } from "./ScopePicker";
 
 interface HookModalProps {
@@ -60,13 +62,34 @@ export function HookModal({ entities, editingEntity, target: initial, onOpenCata
     editingEntity ? { scope: editingEntity.scope, project: editingEntity.project } : initial,
     projects,
   );
+  const { tools } = useWorkbench();
+  const picked = useToolChoice("hook");
+  // A hook that exists stays with its tool.
+  const owner = editingEntity ? (tools.find((item) => item.id === editingEntity.provider) ?? null) : picked.tool;
+  const toolId = editingEntity ? editingEntity.provider : picked.toolId;
+  const isClaude = toolId === "claude";
+  const word = toolWord(owner);
+  const choice = withPlace(picked, "hook", scope, setScope);
+  /** The moments this tool has, and the kinds of hook it runs. */
+  const events = useMemo(
+    () => (isClaude ? HOOK_EVENTS : eventsOf(toolId, word, owner?.report.capabilities.hookEvents ?? [])),
+    [isClaude, toolId, word, owner],
+  );
+  const kinds = owner?.report.capabilities.hookHandlers ?? [];
+  const handlers = kinds.length === 0 ? HANDLERS : HANDLERS.filter((item) => kinds.includes(item.value));
   const [loading, setLoading] = useState(isEdit);
   const [loadError, setLoadError] = useState<string | null>(null);
   /** The hook as it is on disk, in edit mode: what the form started from. */
   const [draft, setDraft] = useState<HookInput | null>(null);
-  const [event, setEvent] = useState("PreToolUse");
-  const [matcher, setMatcher] = useState("Bash");
-  const [handlerType, setHandlerType] = useState<HookHandlerType>("command");
+  const [typedEvent, setEvent] = useState("PreToolUse");
+  const [typedMatcher, setMatcher] = useState<string | null>(null);
+  const [typedHandler, setHandlerType] = useState<HookHandlerType>("command");
+  // A new hook for another tool starts at that tool's first moment about a tool, and as a kind of hook it runs.
+  const event =
+    isEdit || events.some((item) => item.event === typedEvent) ? typedEvent : (events.find((item) => item.matches === "tool")?.event ?? events[0]?.event ?? typedEvent);
+  // Until something is typed: Claude Code's shell for a new hook of its own, and every tool for the others.
+  const matcher = typedMatcher ?? (isClaude ? "Bash" : "");
+  const handlerType = handlers.some((item) => item.value === typedHandler) ? typedHandler : (handlers[0]?.value ?? typedHandler);
   const [action, setAction] = useState("");
   const [timeoutText, setTimeoutText] = useState("15");
 
@@ -103,7 +126,7 @@ export function HookModal({ entities, editingEntity, target: initial, onOpenCata
     };
   }, [editingEntity, setScope, setProject]);
 
-  const eventInfo = hookEvent(event);
+  const eventInfo = events.find((item) => item.event === event) ?? hookEvent(event);
   const handler = HANDLERS.find((item) => item.value === handlerType) ?? HANDLERS[0];
   const timeout = useMemo(() => {
     const parsed = Number.parseInt(timeoutText.trim(), 10);
@@ -155,7 +178,7 @@ export function HookModal({ entities, editingEntity, target: initial, onOpenCata
     setEvent(next);
     if (draft !== null && draft.event === next) {
       setMatcher(draft.matcher);
-    } else if (hookEvent(next).matches !== eventInfo.matches) {
+    } else if ((events.find((item) => item.event === next) ?? hookEvent(next)).matches !== eventInfo.matches) {
       setMatcher("");
     }
   }
@@ -164,7 +187,7 @@ export function HookModal({ entities, editingEntity, target: initial, onOpenCata
     if (!canSubmit) {
       return;
     }
-    const input: HookInput = { scope, project: target.project, event, matcher: trimmedMatcher, handlerType, action: trimmedAction, timeout };
+    const input: HookInput = { scope, project: target.project, event, matcher: trimmedMatcher, handlerType, action: trimmedAction, timeout, provider: toolId };
     const label = hookLabel(event, trimmedMatcher);
     if (editingEntity) {
       onSubmit("Update hook", label, { change: "update-hook", entityId: editingEntity.id, input });
@@ -173,7 +196,7 @@ export function HookModal({ entities, editingEntity, target: initial, onOpenCata
     }
   }
 
-  const known = HOOK_EVENTS.some((item) => item.event === event);
+  const known = events.some((item) => item.event === event);
   const option = (item: { event: string }) => (
     <option key={item.event} value={item.event}>
       {item.event}
@@ -183,7 +206,7 @@ export function HookModal({ entities, editingEntity, target: initial, onOpenCata
   return (
     <Dialog
       title={isEdit ? `Edit hook ${editingEntity.name}` : "New hook"}
-      description="A hook runs a command of yours at a set moment, for example before a tool is used."
+      description={`A hook runs a command of yours at a set moment of a ${word} session, for example before a tool is used.`}
       onClose={onClose}
       footer={
         loadError ? (
@@ -206,15 +229,17 @@ export function HookModal({ entities, editingEntity, target: initial, onOpenCata
         </p>
       ) : (
         <div className="space-y-4">
-          {!isEdit && <CatalogHint what="hook" onOpen={onOpenCatalog} />}
+          {!isEdit && isClaude && <CatalogHint what="hook" onOpen={onOpenCatalog} />}
+          {!isEdit && <ToolPicker choice={choice} />}
           <ScopePicker
             scope={scope}
             onScope={setScope}
             project={project}
             onProject={setProject}
             projects={projects}
-            allowProjectLocal
-            paths={SETTINGS_PATHS}
+            allowProjectLocal={isClaude}
+            paths={isClaude ? SETTINGS_PATHS : placesOf(owner, "hook")}
+            unavailable={isEdit ? undefined : placesNotOffered(owner, "hook")}
             label={isEdit ? "Saved in" : "Save to"}
             locked={isEdit ? STAYS : undefined}
           />
@@ -225,8 +250,14 @@ export function HookModal({ entities, editingEntity, target: initial, onOpenCata
                 <Select id={id} aria-describedby={describedBy} value={event} onChange={(change) => chooseEvent(change.target.value)}>
                   {/* An event this version does not know is kept as it is, and offered so it can stay chosen. */}
                   {!known && option({ event })}
-                  <optgroup label="Most used">{HOOK_EVENTS.slice(0, COMMON_EVENTS).map(option)}</optgroup>
-                  <optgroup label="Every other event">{HOOK_EVENTS.slice(COMMON_EVENTS).map(option)}</optgroup>
+                  {isClaude ? (
+                    <>
+                      <optgroup label="Most used">{HOOK_EVENTS.slice(0, COMMON_EVENTS).map(option)}</optgroup>
+                      <optgroup label="Every other event">{HOOK_EVENTS.slice(COMMON_EVENTS).map(option)}</optgroup>
+                    </>
+                  ) : (
+                    events.map(option)
+                  )}
                 </Select>
               )}
             </Field>
@@ -253,7 +284,7 @@ export function HookModal({ entities, editingEntity, target: initial, onOpenCata
                   />
                 )}
               </Field>
-              {forTools && (
+              {forTools && isClaude && (
                 <div className="mt-1.5 flex flex-wrap gap-1">
                   {MATCHER_PRESETS.map((preset) => (
                     <button
@@ -273,10 +304,12 @@ export function HookModal({ entities, editingEntity, target: initial, onOpenCata
             </div>
           </div>
 
-          <div>
-            <p className="mb-1 text-xs font-medium text-dim">What it does</p>
-            <Segmented label="What the hook does" value={handlerType} onChange={setHandlerType} options={HANDLERS} size="sm" />
-          </div>
+          {handlers.length > 1 && (
+            <div>
+              <p className="mb-1 text-xs font-medium text-dim">What it does</p>
+              <Segmented label="What the hook does" value={handlerType} onChange={setHandlerType} options={handlers} size="sm" />
+            </div>
+          )}
 
           <Field label={handler.field} required error={badUrl ? "A webhook address starts with http:// or https://." : null}>
             {(id, describedBy) => (
@@ -301,11 +334,12 @@ export function HookModal({ entities, editingEntity, target: initial, onOpenCata
           )}
 
           <MoreOptions summary="Timeout and the settings entry">
-            <Field label="Timeout in seconds" hint="Leave empty for Claude Code's default." className="max-w-48">
+            <Field label="Timeout in seconds" hint={`Leave empty for ${word}'s default.`} className="max-w-48">
               {(id, describedBy) => (
                 <Input id={id} aria-describedby={describedBy} value={timeoutText} onChange={(change) => setTimeoutText(change.target.value)} inputMode="numeric" />
               )}
             </Field>
+            {isClaude && (
             <div>
               <p className="mb-1 text-xs font-medium text-dim">{isEdit ? "The hook as it will stand in the settings file" : "What is merged into the settings file"}</p>
               <pre className="max-h-40 overflow-auto rounded-md border border-line bg-raised p-2.5 text-xs">{jsonPreview}</pre>
@@ -313,6 +347,7 @@ export function HookModal({ entities, editingEntity, target: initial, onOpenCata
                 {isEdit ? "Fields of this hook that the form does not show are kept, and so is every other key in the file." : "Every other key in the file stays as it is."}
               </p>
             </div>
+            )}
           </MoreOptions>
 
           {isEdit && unchanged && <p className="text-xs text-dim">Nothing is changed yet.</p>}

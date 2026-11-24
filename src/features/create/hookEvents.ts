@@ -63,6 +63,20 @@ export const HOOK_EVENTS: HookEvent[] = [
 ];
 
 /**
+ * The events of a tool other than Claude Code, from the names the core gives.
+ * Little is claimed about them: when one fires is in the tool's own reference.
+ * An event about a tool takes the tool's name as its matcher. Antigravity's
+ * other events take no matcher at all.
+ */
+export function eventsOf(toolId: string, toolName: string, names: string[]): HookEvent[] {
+  return names.map((event) => ({
+    event,
+    summary: `A moment of a ${toolName} session. Its reference says what the hook is given.`,
+    matches: /Tool/.test(event) ? "tool" : toolId === "antigravity" ? "nothing" : "other",
+  }));
+}
+
+/**
  * What is known about an event. One that is not in the list (a newer Claude
  * Code, a hand-edited settings file) is taken as it is: its matcher is kept
  * and nothing is claimed about it.

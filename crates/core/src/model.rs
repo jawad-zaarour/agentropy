@@ -214,6 +214,16 @@ pub struct KindCapability {
     pub create: Support,
     pub edit: Support,
     pub delete: Support,
+    /// Where a new item of this kind is written for every project, as a
+    /// path to show: `~/.codex/agents`. Left out when the interface has its
+    /// own words for it, or when there is no such place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub user_place: Option<String>,
+    /// The same inside a project, from the project's folder: `.codex/agents`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_place: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, TS, Clone, Debug)]
@@ -221,6 +231,13 @@ pub struct KindCapability {
 #[ts(export)]
 pub struct Capabilities {
     pub kinds: Vec<KindCapability>,
+    /// The moments a hook of this tool can run at, by the tool's own names.
+    /// Empty when hooks cannot be added for it here.
+    #[serde(default)]
+    pub hook_events: Vec<String>,
+    /// What a hook of this tool can be: a command, and for some tools more.
+    #[serde(default)]
+    pub hook_handlers: Vec<HookHandlerType>,
 }
 
 /// A separately installed front end of a tool family, e.g. the Claude Code CLI
@@ -278,6 +295,17 @@ pub struct Body {
     pub editable: bool,
     /// Explanation shown when editing is disabled.
     pub readonly_reason: Option<String>,
+}
+
+/// Which end of a conversation a page is read from. The numbers are places
+/// a page gave before (`offset`, `next_offset`): each tool counts them its
+/// own way, in bytes or in entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionFrom {
+    /// Forward, from this place on.
+    Start(u64),
+    /// The page that ends at this place, or at the end of the conversation.
+    End(Option<u64>),
 }
 
 /// A window into long content such as a transcript.
@@ -523,6 +551,10 @@ pub enum HookHandlerType {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct HookInput {
+    /// The tool the hook is for. Left out: Claude, or the tool of the hook being changed.
+    #[serde(default)]
+    #[ts(optional)]
+    pub provider: Option<String>,
     pub scope: Scope,
     pub project: Option<String>,
     pub event: String,

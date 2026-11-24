@@ -2,4 +2,14 @@
 import type { Kind } from "./Kind";
 import type { Support } from "./Support";
 
-export type KindCapability = { kind: Kind, read: Support, create: Support, edit: Support, delete: Support, };
+export type KindCapability = { kind: Kind, read: Support, create: Support, edit: Support, delete: Support, 
+/**
+ * Where a new item of this kind is written for every project, as a
+ * path to show: `~/.codex/agents`. Left out when the interface has its
+ * own words for it, or when there is no such place.
+ */
+userPlace?: string, 
+/**
+ * The same inside a project, from the project's folder: `.codex/agents`.
+ */
+projectPlace?: string, };

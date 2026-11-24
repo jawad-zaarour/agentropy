@@ -10,4 +10,8 @@ export type McpServerInput = { name: string, scope: Scope, project: string | nul
 /**
  * Set when editing an existing MCP server.
  */
-sourceEntityId: string | null, };
+sourceEntityId: string | null, 
+/**
+ * The tool to add the server to. Left out: Claude, or the tool of the server being edited.
+ */
+provider?: string, };

@@ -1,6 +1,6 @@
 # agentropy
 
-**A desktop control panel for the AI coding assistants on your machine.** See everything Claude Code keeps on disk, understand how it fits together, and add, edit, copy, tidy and remove it safely.
+**A desktop control panel for the AI coding assistants on your machine.** See everything Claude Code, Codex and Antigravity keep on disk, understand how it fits together, copy it from one tool to another, and add, edit, tidy and remove it safely.
 
 ![The agentropy overview: what is on this machine, what needs attention, and where the disk space goes](docs/screenshots/overview-light.png)
 
@@ -20,7 +20,7 @@ Claude Code spreads its configuration over many places: `~/.claude`, `~/.claude.
 
 agentropy reads all of it, shows it in one window, and lets you change it with a preview of every change and a 30-day trash.
 
-> **Status.** agentropy supports **Claude Code** and the **Claude desktop app**. There are no published installers yet: for now you [build it from source](#install), which takes two commands.
+> **Status.** agentropy supports **Claude Code** and the **Claude desktop app**, **Codex** and **Antigravity**. It shows the ones that are installed and says nothing of the others. There are no published installers yet: for now you [build it from source](#install), which takes two commands.
 
 ## What you can do with it
 
@@ -29,6 +29,7 @@ agentropy reads all of it, shows it in one window, and lets you change it with a
 | **See everything** | Projects, sessions, skills, subagents, commands, hooks, MCP servers, memory and rules (`CLAUDE.md`, `.claude/rules`), plugins and settings files, each with its scope: Global, Project, Local or Plugin. |
 | **Understand it** | An overview of what needs attention, what is used most, when you worked on what, and where the disk space goes. A map from this machine to its projects, to their sessions, to what each session used. Which copy wins when a name exists twice. The conversation of any session, and where the time of each answer went. |
 | **Manage it** | Create, edit, copy and remove skills, subagents, hooks, MCP servers and rules, for every project (Global) or for one. Start from a list, from a project, or from a place on the map. |
+| **Work across tools** | One switch narrows every screen to one tool, or shows them all. Copy a skill, a subagent, a command, a hook, a memory file or an MCP server from one tool to another: the tool it goes to gets it in its own place and its own form. |
 | **Discover more** | Browse and search community skills, subagents and hooks, and the plugins Claude Code offers. Read them in full, see where each is installed already, and install them where you want them. |
 | **Tidy up** | Find skills duplicated across projects and fold them into one Global copy. Remove old sessions, several at a time, and the records of projects that no longer exist. Switch a plugin off without uninstalling it. |
 | **Stay safe** | Read-only at every start. Every change shows its plan first. Everything removed or replaced is kept in a trash for 30 days, and a change can be undone from its report. Secrets are masked and credential files are never opened. |
@@ -89,7 +90,7 @@ What is on this machine in one glance: how many of each kind of item there are a
 
 ![Projects as cards, with the detail of one project](docs/screenshots/projects-light.png)
 
-Every folder where you have used Claude Code, as a card: its sessions, its size, when it was last used, and what it holds of its own. Select one to open its skills, hooks or sessions, to add something to it, or to delete Claude Code's records of it. Double-click a card (or press Enter on the selected one) to go straight to its sessions.
+Every folder where you have used one of the tools, as a card: its sessions, its size, when it was last used, and what it holds of its own. Select one to open its skills, hooks or sessions, to add something to it, or to delete the records a tool keeps of it. With the screens narrowed to one tool that is this tool's records and no other's; with every tool shown, the records of each tool that keeps some, each named in the plan. Double-click a card (or press Enter on the selected one) to go straight to its sessions.
 
 agentropy reads the real path from inside each transcript, because Claude Code's transcript folder names cannot be decoded back into paths (`C:\a\b-c` and `C:\a\b\c` share one folder).
 
@@ -129,11 +130,32 @@ The map is also a place to work. The **+** on Global, on a project or on one of 
 
 What a session used is read from marks Claude Code leaves in its transcripts. They are not documented, older sessions do not have them, and they do not cover commands, hooks or memory files. So "no recorded use" does not mean "never used".
 
+### Several tools
+
+agentropy looks for three tools and shows the ones it finds: **Claude** (Claude Code and the desktop app), **Codex** and **Antigravity**. Gemini CLI is not one of them: Google moved it into Antigravity, which reads the same `~/.gemini` folder, so what was Gemini CLI's alone (`settings.json`, `tmp`) is not listed. With more than one installed, a switch at the top of the sidebar chooses whose things the screens show: every tool's, or one tool's. With every tool shown, each row carries the marks of the tools that read it, and typing a tool's name in a filter finds what it reads.
+
+Tools share more than it seems. A skill in a project's `.agents/skills` is read by Codex and by Antigravity; `AGENTS.md` in a project by Codex, Antigravity and, when there is no `CLAUDE.md`, Claude Code. Such an item is listed once, with every tool that reads it, and a project is one project however many tools have worked in it.
+
+**Copy to…** on any item offers the other tools as well as the other places. What is copied is what the item *is*; how it is written is the business of the tool it goes to:
+
+| | What happens |
+|---|---|
+| Skill | The whole folder is copied. Every tool reads skills in the same form. |
+| Subagent | Its name, description and instructions are carried over and written in the other tool's form: Markdown with front matter, or TOML for Codex. Settings only one tool understands (a model's name, a list of that tool's tools) stay behind, and the plan names them. |
+| Command | The prompt is carried over, with the place for your own words in the other tool's notation (`$ARGUMENTS` or `{{args}}`). Codex has no commands of this kind: the plan says so. |
+| Memory file | The text goes into the other tool's own file: `CLAUDE.md`, `AGENTS.md` or `GEMINI.md`. |
+| MCP server | The command or the address, with its environment and headers, in the other tool's words (`url`, `httpUrl`, `serverUrl`). Secret values are copied without being shown. |
+| Hook | The command, the matcher and the timeout, at the moment that means the same in the other tool (before a tool is used, when a session starts, …). A moment only one tool has is not copied, and the plan says why. The command is copied as it is: check it, since each tool hands a hook its own input. |
+
+New items can be made for any installed tool: the dialogs ask which, and show only what that tool has.
+
+For the other tools agentropy edits the documented configuration files directly, one entry at a time, and leaves the rest of the file as it is: a TOML file keeps its comments and order. Sessions of Codex and Antigravity can be read, with the same timeline, and removed: one session, or all a tool keeps of a project. Their files go to the trash and can be put back. Those tools keep their own list of sessions, which agentropy does not change, so the tool may still name a removed session until it looks again; a session written to in the last two minutes is taken to be open and is left alone. Their plugins and extensions are listed; installing and removing them is done in the tool.
+
 ### Discover
 
 ![The community catalog: popular skills, a preview, and the install controls](docs/screenshots/discover-light.png)
 
-A catalog of community skills, subagents and hooks, and of plugins. It opens on the most installed entries; type to search the open registries ([skills.sh](https://skills.sh) and [aitmpl.com](https://www.aitmpl.com)), tick a box to search GitHub repositories as well, or paste `owner/repo` to list what one repository offers.
+A catalog of community skills, subagents and hooks, and of plugins. A skill or a subagent is installed for the tool you choose: the one the screens are narrowed to, unless you pick another beside the install button, and the path it will be written to is shown before anything is. The catalog's hooks and plugins are Claude Code's; to use such a hook in another tool, install it and copy it there. It opens on the most installed entries; type to search the open registries ([skills.sh](https://skills.sh) and [aitmpl.com](https://www.aitmpl.com)), tick a box to search GitHub repositories as well, or paste `owner/repo` to list what one repository offers.
 
 The search follows your typing. Results come from the first letters, words can be in any order, a name can be written together or apart (`springboot`, `spring boot`), and a slip of the finger is forgiven (`pyhton`, `kubernets`). What is already in memory answers at once; the sources on the network are added when you pause.
 
@@ -162,9 +184,9 @@ Everything agentropy removed or replaced, for 30 days. Restore puts an item back
 - **A 30-day trash.** What is removed or replaced is kept, with a restore that never overwrites: at most it moves what is in the way into the trash, when you ask for that. The trash lives in agentropy's own data folder: `%LOCALAPPDATA%\agentropy` on Windows, `~/Library/Application Support/agentropy` on macOS, `~/.local/share/agentropy` on Linux.
 - **Secrets stay in the core.** JSON is shown with secret values masked, in the content pane, in dialogs and in plans. Credential files (`.credentials.json`, OAuth caches, key files) are never opened. Editing or copying an MCP server keeps its existing secrets on disk without showing them, including a key among its arguments and credentials in its address.
 - **It notices what changed behind its back.** Every few seconds the app checks whether the files it lists were changed by something else, and scans again. A plan made from a list that is out of date is refused rather than applied to the wrong thing.
-- **It refuses when a change is unsafe.** An open or just-written session, anything a plugin provides, managed or built-in items, symlinks and `AGENTS.md` are refused, with the reason.
-- **Only Claude Code's own paths.** Changes are confined to `~/.claude`, `<project>/.claude`, `<project>/CLAUDE.md`, `<project>/CLAUDE.local.md` and `<project>/.mcp.json`. `~/.claude.json` is changed only through the `claude` command. Your source code is never touched.
-- **The tool does its own removals.** A project's records are removed by `claude purge` and an MCP server by `claude mcp remove`, after agentropy has kept a copy.
+- **It refuses when a change is unsafe.** An open or just-written session, anything a plugin provides, managed or built-in items and symlinks are refused, with the reason.
+- **Only the tools' own paths.** Changes are confined to what belongs to the tool they are for: `~/.claude`, `~/.codex`, `~/.gemini`, `~/.agents/skills`, and inside a project only the tools' own folders and files (`.claude`, `.codex`, `.agents`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `GEMINI.md`, `.mcp.json`). A copy from one tool to another may touch what belongs to those two, and nothing else. Your source code is never touched.
+- **Claude Code does its own removals.** A project's records are removed by `claude purge` and an MCP server by `claude mcp remove`, after agentropy has kept a copy, and `~/.claude.json` is changed only through the `claude` command. The other tools document their configuration files, so agentropy changes one entry of the file and keeps the file as it was in the trash; a session of theirs is moved to the trash whole.
 
 ### What goes over the network
 
@@ -198,7 +220,10 @@ Every control can be reached and used with the keyboard, the focus is always vis
 - It does not show Claude desktop chat history. That is kept with your account, not in local files.
 - It does not search inside conversations yet. A session's text can be read, one session at a time.
 - It does not switch single skills or MCP servers off. Claude Code has settings for both, but its documentation does not pin down their exact form, and a switch that says "off" while Claude Code still loads the item would be worse than none. Plugins can be switched.
-- It does not manage Cursor, Codex, Gemini CLI or other tools yet. The core is built for that (one provider per tool); see [the roadmap](#roadmap).
+- It does not install or remove the plugins and extensions of Codex or Antigravity. It lists them.
+- It does not list Gemini CLI, which Google moved into Antigravity. What Antigravity reads in `~/.gemini` is listed under Antigravity.
+- It does not tell you which project a session of Antigravity belongs to when the tool's own files do not say. Such a session is listed without a project.
+- It does not manage Cursor or other tools yet. A tool is added by describing where it keeps things; see [docs/adding-a-provider.md](docs/adding-a-provider.md).
 - It does not replace `claude` itself. It reads and edits the files Claude Code uses; Claude Code picks changes up the next time a session starts.
 
 ## Questions
@@ -236,7 +261,7 @@ Each tool family is one **provider**: a self-contained module that detects the t
 
 - [docs/design.md](docs/design.md): the look, the components and the accessibility rules of the interface.
 - [docs/adding-a-provider.md](docs/adding-a-provider.md): how to teach agentropy about another tool.
-- [docs/storage-layouts.md](docs/storage-layouts.md): where Claude Code, Claude desktop, Gemini CLI, Antigravity and Codex keep their data, with sources.
+- [docs/storage-layouts.md](docs/storage-layouts.md): where Claude Code, Claude desktop, Antigravity and Codex keep their data, and what Gemini CLI left behind, with sources.
 - [docs/study.md](docs/study.md): the product, competitive and technical study behind the project.
 
 ## Development
@@ -256,10 +281,10 @@ The TypeScript types in `src/lib/bindings` are generated from the Rust model by 
 
 | | |
 |---|---|
-| **Done** | Scan of Claude Code and Claude desktop; lists, map and overview; create, edit, copy and remove with plans, a trash and undo; several items at once; duplicate skills; which copy wins; a session reader; activity over time; the community catalog; light and dark themes. |
+| **Done** | Scan of Claude Code and Claude desktop, Codex and Antigravity; a switch between tools, and copying between them; lists, map and overview; create, edit, copy and remove with plans, a trash and undo; several items at once; duplicate skills; which copy wins; a session reader; activity over time; the community catalog; light and dark themes. |
 | **Next** | Search inside session transcripts; what each item costs in context; switches for skills and MCP servers; signed installers. |
-| **Later** | Providers for Gemini CLI, Antigravity and Codex, and copying skills and MCP servers between tools. |
+| **Later** | More tools; removing the sessions of the tools that keep an index of them; duplicates across tools. |
 
 ## Licence
 
-[Apache-2.0](LICENSE). agentropy is an independent project and is not affiliated with Anthropic, Google or OpenAI.
+[Apache-2.0](LICENSE). agentropy is an independent project and is not affiliated with Anthropic, Google or OpenAI. The marks of Claude, Codex and Antigravity are trademarks of their owners, used only to name the tools.

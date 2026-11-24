@@ -39,14 +39,63 @@ Two themes, and a third choice that follows the operating system. The choice is 
 | `line` | `#E6E6E4` | `#27272A` | Hairlines and card edges (decoration) |
 | `lineStrong` | `#858582` | `#77777D` | The edge of an input or checkbox |
 | `primary` / `onPrimary` | `#0A0A0A` / `#FFFFFF` | `#EDEDED` / `#0A0A0B` | The primary button, the selected entry |
+| `accentOnPrimary` | `#84ADFF` | `#1D4ED8` | The accent where it stands on `primary`: the stem of the logo |
 | `accent` / `accentSoft` | `#1D4ED8` / `#E6EDFE` | `#84ADFF` / `#162544` | Links, focus, selection, project scope |
 | `success` / `successSoft` | `#166534` / `#E1F4E7` | `#4ADE80` / `#0F2A1B` | Installed, found, active |
 | `warn` / `warnSoft` | `#8A4B00` / `#FAEFD9` | `#FBBF24` / `#33260A` | Needs a look; editing is on |
 | `danger` / `dangerSoft` | `#B42318` / `#FCE7E5` | `#FF8A80` / `#3A1614` | Errors and removal, always with a label |
 | `violet` / `violetSoft` | `#6D28D9` / `#EFE8FE` | `#C4B5FD` / `#2A1F4D` | Plugin scope |
 | `teal` / `tealSoft` | `#0F6B64` / `#DBF3F0` | `#5EEAD4` / `#0E2F2B` | Local scope |
+| `series1` / `series2` / `series3` | `#2A78D6` / `#EB6834` / `#1BAF7A` | `#3987E5` / `#D95926` / `#199E70` | The marks of a chart, in this order: thinking, a tool running and writing in a session's timeline. Never text |
 
 Scope has the same colour everywhere (badges, icon tiles, the map): Global is neutral, Project is blue, Local is teal, Plugin is violet. The scope is always written out as well.
+
+## Logo
+
+<img src="logo/icon.svg" alt="The agentropy logo on its dark tile" width="88"> <img src="logo/icon-reversed.svg" alt="The agentropy logo on its light tile" width="88">
+
+The mark is the letter **a** of agentropy. Three loose particles close its ring and become one solid line: disorder going down, which is what the app is for. The stem is drawn as the cursor of a prompt, because an agent is something you give an instruction to.
+
+**How it is drawn.** On a square of 96, with one line weight of 9 and round ends:
+
+- the ring is a circle of radius 15.5 around (48.5, 50.5), open for 80 degrees on the upper left;
+- three particles lie on the diagonal through that opening. The nearest sits on the ring itself; each next one is about three quarters the size and a little further away than the one before;
+- the stem is as tall as the ring and stands on its right side;
+- the tile has a corner radius of a quarter of its side.
+
+**Colours.** Three in the app, and one more for the icon in the taskbar.
+
+| Where | Tile | Letter and particles | Stem |
+|---|---|---|---|
+| Light theme, favicon | `#0A0A0A` | `#FFFFFF` | `#84ADFF` |
+| Dark theme | `#EDEDED` | `#0A0A0A` | `#1D4ED8` |
+| One colour, on any ground | none | `#0A0A0A` or `#FFFFFF` | the same |
+| Window and taskbar icon | none | `#2563EB` | the same |
+
+In the app the tile is `primary`, the letter `onPrimary` and the stem `accentOnPrimary`, so the logo follows the theme.
+
+The window and taskbar icon has no tile. A taskbar draws an icon at 16 to 48 pixels: on a tile the letter was a few pixels wide and hard to read, so the mark alone fills the square. A taskbar can be light or dark and the icon cannot follow it, so the mark is one blue that shows on both; black would be lost on a dark taskbar and white on a light one.
+
+**Files.**
+
+| File | What it is for |
+|---|---|
+| `docs/logo/icon.svg`, `icon-reversed.svg` | The mark on its dark tile and on its light tile |
+| `docs/logo/mark-dark.svg`, `mark-light.svg` | The mark alone, in one colour |
+| `docs/logo/app-icon.svg` | The source of the window and installer icons: the mark alone, filling the square |
+| `public/favicon.svg` | The icon of the browser preview |
+| `src/app/logo.ts` | The same numbers, for the logo in the sidebar |
+| `src-tauri/icons/` | The icons made from `app-icon.svg` |
+
+`src/app/logo.test.ts` checks that all of them hold the same drawing. To make the icons again after a change, run `npx tauri icon docs/logo/app-icon.svg`. It also writes `64x64.png` and folders for Android and iOS, which this project does not use: delete those. Then run `cargo clean -p agentropy` (with `--release` for a release build) before building: without it the window keeps the icon it was built with before.
+
+**Using it.**
+
+- **With the name:** the tile, a gap of a quarter of the tile, then `agentropy` in Geist Mono at weight 650, at a size of about 0.42 of the tile's side. "AI control panel" may stand under it in the secondary text colour.
+- **Clear space:** keep a quarter of the tile's side free of text and other marks on every side.
+- **Smallest size:** 16 pixels. Below that the particles cannot be seen.
+- **On a dark ground** use the light tile or the light mark; on a light ground the dark ones. The tile never stands on a ground of its own colour.
+- **Do not** stretch or turn it, recolour it, add a shadow or a glow, move the particles, or draw it again by hand: use the files.
 
 ## Layout
 
@@ -67,6 +116,14 @@ Scope has the same colour everywhere (badges, icon tiles, the map): Global is ne
 - **Top bar.** The name of the screen, a rescan button, the editing lock, and **New**, which offers every kind that can be created.
 - **Two panes.** From 1024px the list or canvas sits beside the detail; below that they stack.
 - **The address.** The screen, the project a list is narrowed to and the selected item are kept in the address (`#/list/skill?item=…`), so Back works and a screen can be linked to.
+
+## Several tools
+
+- **One switch, at the top of the sidebar.** It chooses whose things every screen shows: all tools, or one. It is there only when more than one tool is installed, lists only the installed ones, and keeps its choice between visits. The chosen tool is named beside the screen's title.
+- **Each tool's own mark, in one colour.** A tool is shown by the mark people know it by (`src/lib/toolIcons.ts`, kept as files in `docs/logo/tools`): Claude's spark, Codex's cloud with a prompt, Antigravity's arch. Each is one filled shape in the colour of the text, so it follows the theme and the chosen state of a control, and the tools are told apart by shape, not by colour. A mark is decoration: the tool's name is in its label and its tooltip. The marks are trademarks of Anthropic, OpenAI and Google, used only to name the tools.
+- **Rows say who reads them** when every tool is shown: the marks of the tools that read an item follow its name. With one tool chosen they are left out, since they would all say the same.
+- **Dialogs ask which tool** only when there is a choice, with the tool the screens are narrowed to as the first answer, and then show only what that tool has: its hook events, its places, its fields.
+- **Words follow the tool.** A sentence names the tool it is about ("Codex reads this to decide…"), and where it holds for every tool it names none.
 
 ## Components
 

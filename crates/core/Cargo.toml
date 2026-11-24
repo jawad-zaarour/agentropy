@@ -12,3 +12,7 @@ thiserror.workspace = true
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 ts-rs = "12"
 ureq = "3"
+# Codex keeps its configuration in TOML. `toml` reads it; `toml_edit` changes one
+# table of it and leaves the comments and the order of everything else alone.
+toml = "1"
+toml_edit = "0.25"

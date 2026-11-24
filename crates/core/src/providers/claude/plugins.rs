@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use super::Own;
 use super::layout::Layout;
 use super::scan::truncate;
 use crate::catalog::{NOT_AT_HAND, Reach, first_of_catalog, index_of, top_hits};
@@ -514,7 +515,7 @@ fn cli_scope(scope: Scope) -> Result<&'static str, PlanError> {
 fn project_folder(
     host: &Host,
     project: Option<&str>,
-    entities: &[Entity],
+    entities: Own<'_>,
 ) -> Result<PathBuf, PlanError> {
     let key = project.ok_or_else(|| {
         PlanError::Blocked("Choose the project to install the plugin for.".to_string())
@@ -535,7 +536,7 @@ fn project_folder(
 
 fn installed_at<'a>(
     host: &Host,
-    entities: &'a [Entity],
+    entities: Own<'a>,
     id: &str,
     scope: &str,
     folder: Option<&PathBuf>,
@@ -558,7 +559,7 @@ pub(super) fn plan_install(
     plugin_id: &str,
     scope: Scope,
     project: Option<&str>,
-    entities: &[Entity],
+    entities: Own<'_>,
 ) -> Result<ChangePlan, PlanError> {
     let (name, marketplace) = split_id(plugin_id).ok_or_else(|| {
         PlanError::Blocked(format!(

@@ -70,6 +70,10 @@ describe.each(THEME_NAMES)("%s theme", (name) => {
     expect(contrastRatio(theme.onPrimary, theme.primary)).toBeGreaterThanOrEqual(AAA_TEXT);
   });
 
+  it("the cursor of the logo stands out on its tile", () => {
+    expect(contrastRatio(theme.accentOnPrimary, theme.primary)).toBeGreaterThanOrEqual(AA_TEXT);
+  });
+
   it("chart colours stand out from the surfaces a chart is drawn on", () => {
     // The three were checked together for colour-blind readers with the data-viz palette validator.
     // Here: each is a mark that can be seen. Names and numbers are always written beside the bars.

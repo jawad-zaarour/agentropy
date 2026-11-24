@@ -241,6 +241,29 @@ export function useWiderThan<T extends HTMLElement>(width: number): [RefObject<T
 
 const STORED_PREFIX = "agentropy.";
 
+/** A short text kept in local storage, such as the tool the lists are narrowed to. */
+export function useStoredText(key: string, initial: string): [string, (value: string) => void] {
+  const [value, setValue] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(STORED_PREFIX + key) ?? initial;
+    } catch {
+      return initial;
+    }
+  });
+  const store = useCallback(
+    (next: string) => {
+      setValue(next);
+      try {
+        window.localStorage.setItem(STORED_PREFIX + key, next);
+      } catch {
+        // Not persisted; nothing else to do.
+      }
+    },
+    [key],
+  );
+  return [value, store];
+}
+
 /** A small preference kept in local storage, such as a collapsed sidebar. */
 export function useStoredFlag(key: string, initial: boolean): [boolean, (value: boolean) => void] {
   const [value, setValue] = useState<boolean>(() => {

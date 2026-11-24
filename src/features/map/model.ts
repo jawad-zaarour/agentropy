@@ -130,11 +130,11 @@ const USE_LISTS: { list: UseList; label: string; kind: Kind }[] = [
 
 const HELP = {
   machine:
-    "Everything agentropy found on this machine for Claude Code and the Claude desktop app. Open a branch to see what it holds.",
-  global: "Items in your user folder (~/.claude). Claude Code loads them in every project.",
+    "Everything agentropy found on this machine for your AI tools. Open a branch to see what it holds.",
+  global: "Items in your user folder. A tool loads its own in every project.",
   plugins: "Installed plugins. What a plugin provides is loaded in every project, next to your own Global items.",
   projects:
-    "Folders where you have used Claude Code. Each has its own sessions, and can add its own memory, skills and MCP servers on top of the Global ones.",
+    "Folders where you have used one of your AI tools. Each has its own sessions, and can add its own memory, skills and MCP servers on top of the Global ones.",
   other: "Items agentropy found but could not tie to a project or a plugin.",
   uses: "What this session used, read from its transcript. Not on this machine means there is no file for it here, for example a claude.ai connector or a built-in subagent.",
   usedIn: "Sessions whose transcripts show this item being used.",
