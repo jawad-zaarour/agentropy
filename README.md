@@ -2,15 +2,15 @@
 
 **A desktop control panel for the AI coding assistants on your machine.** See everything Claude Code, Codex and Antigravity keep on disk, understand how it fits together, copy it from one tool to another, and add, edit, tidy and remove it safely.
 
-![The agentropy overview: what is on this machine, what needs attention, and where the disk space goes](docs/screenshots/overview-light.png)
+![A short tour: the overview, the map opened to one project's skills, a skill deleted after its plan is shown, and the delete undone](docs/demo.gif)
 
-*Screenshots show built-in sample data, not a real machine.*
+*The recording and the screenshots show built-in sample data, not a real machine.*
 
 [![CI](https://github.com/jawad-zaarour/agentropy/actions/workflows/ci.yml/badge.svg)](https://github.com/jawad-zaarour/agentropy/actions/workflows/ci.yml)
 
 [Apache-2.0](LICENSE) · Windows, macOS and Linux · works offline · read-only until you say otherwise
 
-[Install](#install) · [Quick tour](#a-quick-tour) · [Guide](docs/guide.md) · [Safety](#how-it-keeps-you-safe) · [Questions](#questions) · [Contributing](CONTRIBUTING.md)
+**[Download](https://github.com/jawad-zaarour/agentropy/releases/latest)** · [Install](#install) · [Quick tour](#a-quick-tour) · [Guide](docs/guide.md) · [Safety](#how-it-keeps-you-safe) · [Questions](#questions) · [Contributing](CONTRIBUTING.md)
 
 ## Why
 
@@ -24,7 +24,7 @@ Claude Code spreads its configuration over many places: `~/.claude`, `~/.claude.
 
 agentropy reads all of it, shows it in one window, and lets you change it with a preview of every change and a 30-day trash.
 
-> **Status.** agentropy supports **Claude Code** and the **Claude desktop app**, **Codex** and **Antigravity**. It shows the ones that are installed and says nothing of the others. There are no published installers yet: for now you [build it from source](#install), which takes two commands.
+> **Status.** agentropy supports **Claude Code** and the **Claude desktop app**, **Codex** and **Antigravity**. It shows the ones that are installed. This is an early version: please [report](CONTRIBUTING.md#reporting-a-format-problem) what it gets wrong.
 
 ## What you can do with it
 
@@ -39,6 +39,23 @@ agentropy reads all of it, shows it in one window, and lets you change it with a
 | **Stay safe** | Read-only at every start. Every change shows its plan first. Everything removed or replaced is kept in a trash for 30 days, and a change can be undone from its report. Secrets are masked and credential files are never opened. |
 
 ## Install
+
+Download the file for your system from the **[latest release](https://github.com/jawad-zaarour/agentropy/releases/latest)**:
+
+| System | File |
+|---|---|
+| Windows | the one ending in `-setup.exe` (or the `.msi`) |
+| macOS, Apple silicon and Intel | the `.dmg` |
+| Ubuntu, Debian | the `.deb` |
+| Fedora, openSUSE | the `.rpm` |
+| Other Linux | the `.AppImage` (make it executable first: `chmod +x`) |
+
+The installers are **not signed yet**, so your system warns you the first time:
+
+- **Windows:** choose **More info**, then **Run anyway**. Where Smart App Control is on, Windows 11 blocks unsigned apps and does not offer this: build from source instead.
+- **macOS:** open it once, close the warning, then go to **System Settings > Privacy & Security** and choose **Open Anyway**.
+
+Each release lists the SHA-256 of every file in `SHA256SUMS.txt`, so you can check your download.
 
 ### Build from source
 
@@ -85,6 +102,8 @@ cargo run -p agentropy-core --example scan_summary
 This prints counts and sizes only, never file contents.
 
 ## A quick tour
+
+![The overview: what is on this machine, what needs attention, and where the disk space goes](docs/screenshots/overview-light.png)
 
 **The map** opens step by step: this machine, its projects, their sessions, and the skills and MCP servers each session used. Add, copy or remove things right there.
 

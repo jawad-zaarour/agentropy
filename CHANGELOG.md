@@ -4,6 +4,12 @@ All notable changes to agentropy are recorded here. The format follows [Keep a C
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.1.0 - 2026-12-17
+
+The first public release, with installers for Windows, macOS and Linux.
+
 ### Added
 
 - **Codex and Antigravity.** Each is found when it is installed and left out when it is not. For each: skills, subagents, commands, memory files and rules, hooks, MCP servers, settings files, plugins or extensions, projects and sessions, with the same lists, map, overview and search as for Claude.

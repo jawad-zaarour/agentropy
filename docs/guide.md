@@ -89,7 +89,7 @@ Select an entry to read its `SKILL.md` in full, look at the files that come with
 
 ![Duplicate skills: identical copies, and same-name skills that differ](screenshots/duplicates-light.png)
 
-Skills that exist more than once. Identical copies can be folded into one Global skill in a single reversible step. Skills that share a name but not their content can be compared line by line.
+Skills that exist more than once. Identical copies can be folded into one Global skill in a single step. Undo puts the project copies back; the Global copy stays until you delete it. Skills that share a name but not their content can be compared line by line.
 
 ## Trash
 

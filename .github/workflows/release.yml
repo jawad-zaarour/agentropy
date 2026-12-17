@@ -1,5 +1,6 @@
-# DRAFT: not yet exercised. It builds installers for a version tag and attaches
-# them to a draft GitHub Release for review before publishing. Builds are
+# Builds the installers for a version tag (v1.2.3) on Windows, macOS and Linux,
+# then publishes them together as one GitHub Release. The release is made only
+# when every build succeeded, so nobody sees a half-finished one. Builds are
 # unsigned until code signing is set up (see docs/study.md, open question 7).
 name: Release
 
@@ -8,7 +9,7 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -20,33 +21,69 @@ jobs:
         include:
           - os: windows-latest
             args: ""
+            files: |
+              target/release/bundle/nsis/*.exe
+              target/release/bundle/msi/*.msi
+          # One file for Macs with Apple silicon and with Intel.
           - os: macos-latest
             args: "--target universal-apple-darwin"
+            files: target/universal-apple-darwin/release/bundle/dmg/*.dmg
           - os: ubuntu-22.04
             args: ""
+            files: |
+              target/release/bundle/deb/*.deb
+              target/release/bundle/rpm/*.rpm
+              target/release/bundle/appimage/*.AppImage
     steps:
       - uses: actions/checkout@v4
+      - name: The tag is the app's version
+        shell: bash
+        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./src-tauri/tauri.conf.json').version")"
       - name: Linux webview libraries
         if: startsWith(matrix.os, 'ubuntu')
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-      - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
       - run: npm ci
-      - uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - run: npm run tauri build -- ${{ matrix.args }}
+      - uses: actions/upload-artifact@v4
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "agentropy ${{ github.ref_name }}"
-          releaseBody: "See CHANGELOG.md for what changed. These builds are unsigned."
-          releaseDraft: true
-          prerelease: true
-          args: ${{ matrix.args }}
+          name: installers-${{ matrix.os }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: downloaded
+      - name: Collect the installers and their checksums
+        run: |
+          mkdir installers
+          find downloaded -type f -exec mv {} installers/ \;
+          cd installers
+          ls -l
+          test "$(ls | wc -l)" -eq 6
+          sha256sum * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" installers/* \
+            --verify-tag \
+            --title "agentropy $GITHUB_REF_NAME" \
+            --notes-file .github/release-notes.md
