@@ -1986,3 +1986,64 @@ fn a_change_for_a_tool_that_is_not_known_is_refused() {
         .unwrap();
     assert_eq!(routed.planner, "claude");
 }
+
+#[test]
+fn antigravity_workspace_without_sessions_can_be_deleted() {
+    let sandbox = Sandbox::every_tool();
+    let gemini = sandbox.home().join(".gemini");
+    sandbox.put(
+        &gemini,
+        "config/projects/vanished.json",
+        &serde_json::json!({ "name": "C:\\work\\vanished" }).to_string(),
+    );
+    sandbox.put(
+        &gemini,
+        "antigravity-cli/history.jsonl",
+        "{\"workspace\":\"C:\\\\work\\\\vanished\",\"prompt\":\"hi\"}\n{\"workspace\":\"C:\\\\work\\\\keep\",\"prompt\":\"yo\"}\n",
+    );
+    sandbox.put(
+        &gemini,
+        "antigravity-cli/cache/last_conversations.json",
+        &serde_json::json!({
+            "C:\\work\\vanished": "conv-vanished",
+            "C:\\work\\keep": "conv-keep"
+        })
+        .to_string(),
+    );
+
+    let inventory = sandbox.scan();
+    let vanished = project(&inventory, "vanished");
+    assert_eq!(
+        vanished.attrs["byTool"]["antigravity"]["sessions"].as_u64(),
+        Some(0)
+    );
+
+    let (plan, routed) = sandbox
+        .plan(&delete(&[vanished], Some("antigravity")), &inventory)
+        .unwrap();
+    assert_eq!(routed.planner, "antigravity");
+    assert_eq!(plan.summary, "Delete Antigravity's records of vanished");
+    assert!(plan.steps[0].contains("workspace records Antigravity keeps"));
+
+    sandbox.apply(&delete(&[vanished], Some("antigravity")), &inventory);
+
+    assert!(!gemini.join("config/projects/vanished.json").exists());
+    let history = fs::read_to_string(gemini.join("antigravity-cli/history.jsonl")).unwrap();
+    assert!(!history.contains("vanished"), "{history}");
+    assert!(history.contains("keep"), "{history}");
+    let last =
+        fs::read_to_string(gemini.join("antigravity-cli/cache/last_conversations.json")).unwrap();
+    assert!(!last.contains("vanished"), "{last}");
+    assert!(last.contains("keep"), "{last}");
+
+    let after = sandbox.scan();
+    let still_there: Vec<_> = after
+        .entities
+        .iter()
+        .filter(|entity| entity.kind == Kind::Project && entity.name == "vanished")
+        .collect();
+    assert!(
+        still_there.is_empty(),
+        "deleted workspace should not reappear after rescan: {still_there:#?}"
+    );
+}

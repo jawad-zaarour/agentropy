@@ -167,6 +167,14 @@ describe("the tools on the machine", () => {
     // Codex reads a skill in `web`, but keeps no sessions of it: it has no records to remove.
     expect(keepersOf(byId("web"), tools).map((tool) => tool.id)).toEqual(["claude"]);
     expect(keepersOf(byId("web"), [codexTool])).toEqual([]);
+    // Antigravity keeps workspace records even with 0 sessions.
+    const agyOnly: Entity = {
+      ...byId("web"),
+      id: "docs",
+      provider: "antigravity",
+      attrs: { byTool: { antigravity: { sessions: 0, transcriptBytes: 0, lastActivity: null } } },
+    };
+    expect(keepersOf(agyOnly, tools).map((tool) => tool.id)).toEqual(["antigravity"]);
   });
 
   it("say what they cannot do, and leave the rest to the core", () => {

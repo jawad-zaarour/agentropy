@@ -25,7 +25,7 @@ use crate::host::Host;
 use crate::model::{
     Capabilities, Entity, HookHandlerType, Kind, KindCapability, Scope, Support, WatchPath,
 };
-use crate::safety::{OwnedPaths, PlanError};
+use crate::safety::{FileOp, OwnedPaths, PlanError};
 
 /// Where a place is.
 #[derive(Clone, Debug)]
@@ -126,6 +126,9 @@ impl Place {
     }
 }
 
+/// Finds what a tool keeps about a project besides its sessions, as the steps that remove it.
+pub(crate) type ProjectRecords = fn(&Host, &Entity) -> Result<Vec<FileOp>, PlanError>;
+
 /// One tool, described.
 pub(crate) struct Kit {
     /// The provider's id, and the tool's name as people say it.
@@ -140,6 +143,9 @@ pub(crate) struct Kit {
     /// What one session is made of on disk: the files and folders that go to
     /// the trash with it. `None`: sessions of this tool are not removed here.
     pub session_files: Option<fn(&Entity) -> Vec<PathBuf>>,
+    /// Extra records this tool keeps for a project besides its sessions (such
+    /// as workspace entries or prompt history): returns the ops to remove them.
+    pub project_records: Option<ProjectRecords>,
     /// Something to say whenever a hook is added or changed.
     pub hook_note: Option<&'static str>,
     /// Something to say when a rule is written without what the tool needs
@@ -567,6 +573,7 @@ mod tests {
             roots: vec![PathBuf::from("/home/.tool")],
             session_roots: Vec::new(),
             session_files: None,
+            project_records: None,
             hook_note: None,
             rule_note: None,
         }

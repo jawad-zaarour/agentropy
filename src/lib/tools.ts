@@ -136,14 +136,18 @@ export function sharesOf(project: Entity): Record<string, ProjectShare> {
 
 /**
  * The tools that keep records of a project which can be removed: Claude Code
- * whenever it knows the project (it keeps state beside its sessions), any
- * other tool when it has sessions there.
+ * and Antigravity whenever they know the project (they keep workspace state
+ * beside their sessions), any other tool when it has sessions there.
  */
 export function keepersOf(project: Entity, tools: Tool[]): Tool[] {
   const shares = sharesOf(project);
   return tools.filter((tool) => {
     const share = shares[tool.id];
-    return share !== undefined && (tool.id === "claude" || share.sessions > 0) && whyNot(tool, "project", "delete") === null;
+    return (
+      share !== undefined &&
+      (tool.id === "claude" || tool.id === "antigravity" || share.sessions > 0) &&
+      whyNot(tool, "project", "delete") === null
+    );
   });
 }
 

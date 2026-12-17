@@ -715,8 +715,9 @@ fn delete_session(kit: &Kit, host: &Host, session: &Entity) -> Result<ChangePlan
     Ok(plan)
 }
 
-/// What this tool keeps about a project: its sessions there. The project's
-/// folder, and what other tools keep about it, are not touched.
+/// What this tool keeps about a project: its sessions there, and any extra
+/// workspace records it tracks. The project's folder, and what other tools
+/// keep about it, are not touched.
 fn delete_project(
     kit: &Kit,
     host: &Host,
@@ -732,10 +733,19 @@ fn delete_project(
                 && entity.project == project.project
         })
         .collect();
-    if sessions.is_empty() {
+    let extra_ops = match kit.project_records {
+        Some(collect) => collect(host, project)?,
+        None => Vec::new(),
+    };
+    if sessions.is_empty() && extra_ops.is_empty() {
         return Err(PlanError::NothingToDo(format!(
-            "{} keeps no sessions of this project.",
-            kit.name
+            "{} keeps no {} of this project.",
+            kit.name,
+            if kit.project_records.is_some() {
+                "records"
+            } else {
+                "sessions"
+            }
         )));
     }
     let mut plan = plan(format!("Delete {}'s records of {}", kit.name, project.name));
@@ -744,11 +754,29 @@ fn delete_project(
         parts.extend(session_parts(kit, host, session)?);
     }
     let (bytes, files) = trash_parts(&mut plan, &parts);
-    plan.steps.push(format!(
-        "Move the {} session(s) {} keeps of this project ({files} file(s), {bytes} bytes) to agentropy's trash for {TRASH_DAYS} days.",
-        sessions.len(),
-        kit.name
-    ));
+    let extra_files = extra_ops
+        .iter()
+        .filter(|op| matches!(op, FileOp::Trash { .. } | FileOp::Write { .. }))
+        .count();
+    plan.ops.extend(extra_ops);
+    if !sessions.is_empty() && extra_files > 0 {
+        plan.steps.push(format!(
+            "Move the {} session(s) {} keeps of this project ({files} file(s), {bytes} bytes) and its workspace records ({extra_files} file(s)) to agentropy's trash for {TRASH_DAYS} days.",
+            sessions.len(),
+            kit.name
+        ));
+    } else if !sessions.is_empty() {
+        plan.steps.push(format!(
+            "Move the {} session(s) {} keeps of this project ({files} file(s), {bytes} bytes) to agentropy's trash for {TRASH_DAYS} days.",
+            sessions.len(),
+            kit.name
+        ));
+    } else {
+        plan.steps.push(format!(
+            "Remove the workspace records {} keeps of this project ({extra_files} file(s)); backups are kept in agentropy's trash for {TRASH_DAYS} days.",
+            kit.name
+        ));
+    }
     // The same words as every other tool's plan for a project, so that a plan
     // for several tools says it once.
     plan.steps.push(format!(
@@ -773,6 +801,12 @@ pub(crate) fn delete_many(
         if matches!(entity.kind, Kind::McpServer | Kind::Hook) {
             return Err(PlanError::Unsupported(
                 "MCP servers and hooks are entries of a settings file: remove them one at a time."
+                    .to_string(),
+            ));
+        }
+        if entity.kind == Kind::Project && kit.project_records.is_some() {
+            return Err(PlanError::Unsupported(
+                "Projects with workspace records share an index file: remove them one at a time."
                     .to_string(),
             ));
         }

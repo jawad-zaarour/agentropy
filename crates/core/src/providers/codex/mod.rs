@@ -235,6 +235,7 @@ impl Tool for Codex {
             ],
             // A session is its one file.
             session_files: Some(|session| vec![PathBuf::from(&session.source.path)]),
+            project_records: None,
             hook_note: Some(
                 "Codex asks you to trust a hook that is new or was changed before it runs it. Open /hooks in Codex to do that.",
             ),

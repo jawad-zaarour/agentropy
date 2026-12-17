@@ -6,6 +6,7 @@
 mod sessions;
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -13,7 +14,9 @@ use serde_json::{Value, json};
 use super::kit::scan::Finder;
 use super::kit::tool::{Described, Tool};
 use super::kit::{At, Kit, Place, Shape, hooks, mcp, pager};
-use crate::fsutil::{children, dir_stats, file_size, name_of, path_string, side_by_side};
+use crate::fsutil::{
+    children, content_hash, dir_stats, file_size, name_of, path_string, side_by_side,
+};
 use crate::host::{Host, ReadError};
 use crate::model::{
     Detection, Entity, Kind, Level, ProviderInfo, ScanRequest, Scope, SessionFrom, SessionPage,
@@ -21,6 +24,7 @@ use crate::model::{
 };
 use crate::paths::project_key;
 use crate::provider::Provider;
+use crate::safety::{FileOp, PlanError};
 
 pub const PROVIDER: &str = "antigravity";
 pub const SURFACE: &str = "antigravity";
@@ -247,6 +251,7 @@ impl Tool for Antigravity {
                 .map(|(folder, _)| (dir.join(folder).join("brain"), 0))
                 .collect(),
             session_files: Some(conversation_parts),
+            project_records: Some(project_records),
             hook_note: None,
             rule_note: Some(
                 "Antigravity applies a rule as the `trigger` in its front matter says (for example `trigger: always_on`). This rule has none, so add one.",
@@ -305,6 +310,92 @@ fn conversation_parts(session: &Entity) -> Vec<PathBuf> {
         form.join("conversations").join(format!("{id}.db")),
         form.join("annotations").join(format!("{id}.pbtxt")),
     ]
+}
+
+/// Workspace records Antigravity keeps for a project outside its session
+/// folders: per-project files in `~/.gemini/config/projects/`, entries in
+/// each form's `cache/last_conversations.json`, and lines in `history.jsonl`.
+fn project_records(host: &Host, project: &Entity) -> Result<Vec<FileOp>, PlanError> {
+    let key = project
+        .project
+        .clone()
+        .unwrap_or_else(|| project_key(&project.source.path, host.os));
+    let dir = gemini_dir(host);
+    let mut ops = Vec::new();
+
+    for file in children(&dir.join("config").join("projects")) {
+        if let Ok(Some(entry)) = host.read_json(&file)
+            && let Some(name) = entry.get("name").and_then(Value::as_str)
+            && project_key(name, host.os) == key
+        {
+            ops.push(FileOp::Trash {
+                path: path_string(&file),
+            });
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Typed {
+        workspace: String,
+    }
+
+    for (form, _) in FORMS {
+        let history = dir.join(form).join("history.jsonl");
+        if history.is_file() {
+            let raw = fs::read_to_string(&history).map_err(|error| {
+                PlanError::Blocked(format!(
+                    "{} could not be read: {error}",
+                    path_string(&history)
+                ))
+            })?;
+            let mut kept = String::with_capacity(raw.len());
+            let mut removed = false;
+            for line in raw.split_inclusive('\n') {
+                let matches = serde_json::from_str::<Typed>(line.trim())
+                    .ok()
+                    .is_some_and(|typed| project_key(&typed.workspace, host.os) == key);
+                if matches {
+                    removed = true;
+                } else {
+                    kept.push_str(line);
+                }
+            }
+            if removed {
+                let path = path_string(&history);
+                ops.push(FileOp::Backup { path: path.clone() });
+                ops.push(FileOp::Write {
+                    path,
+                    before_hash: Some(content_hash(&raw)),
+                    after: kept,
+                });
+            }
+        }
+
+        let last = dir.join(form).join("cache").join("last_conversations.json");
+        if last.is_file() {
+            let raw = fs::read_to_string(&last).map_err(|error| {
+                PlanError::Blocked(format!("{} could not be read: {error}", path_string(&last)))
+            })?;
+            if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&raw) {
+                let before = map.len();
+                map.retain(|folder, _| project_key(folder, host.os) != key);
+                if map.len() != before {
+                    let mut after = serde_json::to_string_pretty(&Value::Object(map))
+                        .map_err(|error| PlanError::Blocked(error.to_string()))?;
+                    after.push('\n');
+                    let path = path_string(&last);
+                    ops.push(FileOp::Backup { path: path.clone() });
+                    ops.push(FileOp::Write {
+                        path,
+                        before_hash: Some(content_hash(&raw)),
+                        after,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(ops)
 }
 
 /// True for a path written whole: `C:\work\app` or `/work/app`.

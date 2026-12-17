@@ -16,9 +16,11 @@ All notable changes to agentropy are recorded here. The format follows [Keep a C
 - A file several tools read (`AGENTS.md`, a project's `.agents/skills`) is listed once, with all its readers, and a project several tools worked in is one project that counts the sessions of each.
 - A subagent or command written in TOML can be edited in the detail pane, like a Markdown file. What is saved is checked to be valid TOML first.
 - Each tool is shown by its own mark, in the colour of the text (`docs/logo/tools`).
+- Removing Antigravity's records of a project also removes its workspace entry, its last conversation and its lines in the prompt history. A project Antigravity knows but has no sessions of can be removed too.
 
 ### Changed
 
+- The sidebar starts with the search box; the logo and name above it are gone.
 - `AGENTS.md` belongs to the tools that are built around it. Where Codex or Antigravity is installed, the file is listed under that tool, can be edited and removed, and names Claude Code as one of its readers.
 - The scan runs the tools side by side, then looks into every project folder any of them knows, so a skill for Codex in a project only Claude Code has worked in is found too.
 - A command of Claude Code can be copied, to another place or to another tool, and removed: its file goes to the trash.

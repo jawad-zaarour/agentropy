@@ -22,7 +22,6 @@ import { modKey } from "../lib/platform";
 import type { Tool } from "../lib/tools";
 import type { ThemeMode } from "../theme/tokens";
 import { HOME, listOf, type View } from "./routes";
-import { LOGO } from "./logo";
 import { ToolSwitch } from "./ToolSwitch";
 
 interface SidebarProps {
@@ -56,26 +55,6 @@ const THEME_OPTIONS: SegmentOption<ThemeMode>[] = [
 
 function countOf(inventory: Inventory | null, kind: Kind): number {
   return inventory?.counts.find((entry) => entry.kind === kind)?.count ?? 0;
-}
-
-/** The app's mark: the letter a, its ring closed by three particles, beside a stem drawn as a cursor. */
-export function Logo({ size = 32 }: { size?: number }) {
-  return (
-    <span
-      aria-hidden="true"
-      className="grid shrink-0 place-items-center rounded-[9px] bg-primary text-on-primary shadow-primary"
-      style={{ width: size, height: size }}
-    >
-      <svg viewBox={`0 0 ${LOGO.size} ${LOGO.size}`} width={size} height={size} fill="none" strokeWidth={LOGO.weight} strokeLinecap="round">
-        <path d={LOGO.bowl} stroke="currentColor" />
-        {LOGO.particles.map(([x, y, radius]) => (
-          <circle key={radius} cx={x} cy={y} r={radius} fill="currentColor" />
-        ))}
-        {/* The cursor: the accent that stands out on the tile, which is dark in the light theme and light in the dark one. */}
-        <path d={LOGO.stem} className="stroke-accent-on-primary" />
-      </svg>
-    </span>
-  );
 }
 
 interface NavItemProps {
@@ -162,40 +141,32 @@ export function Sidebar({
 
   return (
     <aside className={`flex shrink-0 flex-col border-r border-line bg-sidebar ${collapsed ? "w-14" : "w-60"}`}>
-      <div className={`flex shrink-0 items-center gap-2.5 pt-3 pb-2 ${collapsed ? "flex-col px-0" : "px-3"}`}>
-        <Logo />
-        {!collapsed && (
-          <div className="min-w-0 flex-1 leading-tight">
-            <p className="truncate text-sm font-semibold">agentropy</p>
-            <p className="truncate text-[11px] text-dim">AI control panel</p>
-          </div>
-        )}
-        {onToggleCollapsed && (
-          <IconButton
-            icon={collapsed ? PanelLeftOpen : PanelLeftClose}
-            label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-            size="sm"
-            onClick={onToggleCollapsed}
-          />
-        )}
-      </div>
-
-      <div className={`shrink-0 pb-1 ${collapsed ? "px-0" : "px-3"}`}>
+      <div className={`flex shrink-0 items-center gap-1.5 ${collapsed ? "flex-col pt-2.5 pb-1" : "h-12 px-3"}`}>
         {collapsed ? (
-          <IconButton icon={Search} label={`Search (${modKey()}+K)`} onClick={onOpenPalette} className="mx-auto flex" />
+          <>
+            {onToggleCollapsed && (
+              <IconButton icon={PanelLeftOpen} label="Expand sidebar" size="sm" onClick={onToggleCollapsed} />
+            )}
+            <IconButton icon={Search} label={`Search (${modKey()}+K)`} onClick={onOpenPalette} />
+          </>
         ) : (
-          <button
-            type="button"
-            onClick={onOpenPalette}
-            className="flex h-8 w-full items-center gap-2 rounded-lg border border-line bg-surface px-2.5 text-[13px] text-dim shadow-card transition-colors duration-150 hover:text-fg"
-          >
-            <Search size={14} aria-hidden="true" className="shrink-0" />
-            <span className="min-w-0 flex-1 truncate text-left">Search…</span>
-            <span aria-hidden="true" className="flex shrink-0 gap-0.5">
-              <Kbd>{modKey()}</Kbd>
-              <Kbd>K</Kbd>
-            </span>
-          </button>
+          <>
+            <button
+              type="button"
+              onClick={onOpenPalette}
+              className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-lg border border-line bg-surface px-2.5 text-[13px] text-dim shadow-card transition-colors duration-150 hover:text-fg"
+            >
+              <Search size={14} aria-hidden="true" className="shrink-0" />
+              <span className="min-w-0 flex-1 truncate text-left">Search…</span>
+              <span aria-hidden="true" className="flex shrink-0 gap-0.5">
+                <Kbd>{modKey()}</Kbd>
+                <Kbd>K</Kbd>
+              </span>
+            </button>
+            {onToggleCollapsed && (
+              <IconButton icon={PanelLeftClose} label="Collapse sidebar" size="sm" onClick={onToggleCollapsed} />
+            )}
+          </>
         )}
       </div>
 

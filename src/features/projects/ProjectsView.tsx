@@ -198,8 +198,9 @@ function ProjectPanel({ project, inventory, className }: { project: ProjectSumma
         </div>
         {!project.folderExists && (
           <p className="mt-2.5 rounded-md bg-warn-soft px-3 py-2 text-xs text-warn">
-            This folder no longer exists. {keptBy} still {keepers.length === 1 ? "keeps" : "keep"} sessions of it; deleting the records frees{" "}
-            {formatBytes(entity.sizeBytes)}.
+            This folder no longer exists. {keptBy} still {keepers.length === 1 ? "keeps" : "keep"}{" "}
+            {project.sessions > 0 ? "sessions" : "records"} of it
+            {entity.sizeBytes > 0 ? `; deleting the records frees ${formatBytes(entity.sizeBytes)}` : ""}.
           </p>
         )}
       </div>
