@@ -84,7 +84,7 @@ The window and taskbar icon has no tile. A taskbar draws an icon at 16 to 48 pix
 | `docs/logo/mark-dark.svg`, `mark-light.svg` | The mark alone, in one colour |
 | `docs/logo/app-icon.svg` | The source of the window and installer icons: the mark alone, filling the square |
 | `public/favicon.svg` | The icon of the browser preview |
-| `src/app/logo.ts` | The same numbers, for the logo in the sidebar |
+| `src/app/logo.ts` | The same numbers, as the reference the test compares the files with |
 | `src-tauri/icons/` | The icons made from `app-icon.svg` |
 
 `src/app/logo.test.ts` checks that all of them hold the same drawing. To make the icons again after a change, run `npx tauri icon docs/logo/app-icon.svg`. It also writes `64x64.png` and folders for Android and iOS, which this project does not use: delete those. Then run `cargo clean -p agentropy` (with `--release` for a release build) before building: without it the window keeps the icon it was built with before.

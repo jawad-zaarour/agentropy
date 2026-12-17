@@ -4,20 +4,20 @@ Product, competitive and technical study behind agentropy. Researched 2026-11-19
 
 ## Context
 
-You want your own open-source desktop app that fully manages the AI coding assistants on your machine: see, create, edit and delete projects, skills, sessions, memory, hooks, MCP servers, plugins, agents, commands and settings. It starts with Claude Code and the Claude desktop app, then Gemini/Antigravity, then Codex and others.
+The goal is an open-source desktop app that fully manages the AI coding assistants on a machine: see, create, edit and delete projects, skills, sessions, memory, hooks, MCP servers, plugins, agents, commands and settings. It starts with Claude Code and the Claude desktop app, then Gemini/Antigravity, then Codex and others.
 
-Decisions made in this conversation:
+Decisions made at the start:
 
 - **One installed app, one package.** No browser UI talking to a separately launched backend.
 - **Stack:** Tauri 2, Rust core, React + TypeScript UI.
-- **Scope:** your own project, a full management control panel (not a contribution to someone else's tool).
+- **Scope:** a project of its own, a full management control panel (not a contribution to someone else's tool).
 - **Name:** `agentropy`.
 - **Look:** an "early-computing engineering terminal" theme (1970s–80s CRT console), built to modern accessibility standards. See section 4.1.
 - **After approval:** save this study into the repo as docs, then scaffold the app with the provider interface and a read-only Claude Code provider.
 
 The research changed two things: the order of work (what to build first so the project stands out), and the Gemini plan (Google replaced Gemini CLI with Antigravity CLI in June 2026).
 
-Evidence tags used below: **[D]** official docs, **[O]** observed read-only on this machine, **[3P]** third-party report.
+Evidence tags used below: **[D]** official docs, **[O]** observed read-only on one Windows 11 machine ("this machine" or "here" below), **[3P]** third-party report.
 
 ---
 
