@@ -1,7 +1,7 @@
 {
   "name": "agentropy",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Desktop control panel for the AI coding assistants on your machine",
   "license": "Apache-2.0",
   "type": "module",

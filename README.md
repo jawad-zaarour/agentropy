@@ -33,6 +33,7 @@ agentropy reads all of it, shows it in one window, and lets you change it with a
 | **See everything** | Projects, sessions, skills, subagents, commands, hooks, MCP servers, memory and rules (`CLAUDE.md`, `.claude/rules`), plugins and settings files, each with its scope: Global, Project, Local or Plugin. |
 | **Understand it** | An overview of what needs attention, what is used most, when you worked on what, and where the disk space goes. A map from this machine to its projects, to their sessions, to what each session used. Which copy wins when a name exists twice. The conversation of any session, and where the time of each answer went. |
 | **Manage it** | Create, edit, copy and remove skills, subagents, hooks, MCP servers and rules, for every project (Global) or for one. Start from a list, from a project, or from a place on the map. |
+| **Pick up where you left off** | Open any session of Claude Code, Codex or `agy` again in a terminal, in its folder, with the tool's own resume command, on Windows, macOS or Linux. A session open somewhere else is marked **Open now** and is not opened twice. |
 | **Work across tools** | One switch narrows every screen to one tool, or shows them all. Copy a skill, a subagent, a command, a hook, a memory file or an MCP server from one tool to another: the tool it goes to gets it in its own place and its own form. |
 | **Discover more** | Browse and search community skills, subagents and hooks, and the plugins Claude Code offers. Read them in full, see where each is installed already, and install them where you want them. |
 | **Tidy up** | Find skills duplicated across projects and fold them into one Global copy. Remove old sessions, several at a time, and the records of projects that no longer exist. Switch a plugin off without uninstalling it. |
@@ -203,7 +204,7 @@ The TypeScript types in `src/lib/bindings` are generated from the Rust model by 
 
 | | |
 |---|---|
-| **Done** | Scan of Claude Code and Claude desktop, Codex and Antigravity; a switch between tools, and copying between them; lists, map and overview; create, edit, copy and remove with plans, a trash and undo; several items at once; duplicate skills; which copy wins; a session reader; activity over time; the community catalog; light and dark themes. |
+| **Done** | Scan of Claude Code and Claude desktop, Codex and Antigravity; a switch between tools, and copying between them; lists, map and overview; create, edit, copy and remove with plans, a trash and undo; several items at once; duplicate skills; which copy wins; a session reader; resuming a session in a terminal; activity over time; the community catalog; light and dark themes. |
 | **Next** | Search inside session transcripts; what each item costs in context; switches for skills and MCP servers; signed installers. |
 | **Later** | More tools; removing the sessions of the tools that keep an index of them; duplicates across tools. |
 

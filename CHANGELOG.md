@@ -2,12 +2,14 @@
 
 All notable changes to agentropy are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased
+## 0.2.0 - 2026-12-18
+
+Open any session of Claude Code, Codex or `agy` again from agentropy, in a terminal.
 
 ### Added
 
 - **Resume in terminal.** A session of Claude Code, Codex or `agy` opens in a new terminal window, in the session's folder, running the tool's own resume command: `claude --resume <id>`, `codex resume <id> -C .` or `agy --conversation <id>`. The window stays open in your shell when the tool exits. On Windows it is a console in your default terminal (Windows Terminal or the classic console). On macOS it is your terminal app, given a `.command` file. On Linux it is the terminal in `$TERMINAL`, `xdg-terminal-exec`, `x-terminal-emulator`, or the first of the common ones found. Conversations of the Antigravity app and editor are opened there, not here. A session that is open now cannot be resumed a second time: the action says so.
-- A conversation `agy` has open now is marked **Open now**, like a running Claude Code session, and cannot be deleted while it is open.
+- A session Codex or `agy` has open now is marked **Open now**, like a running Claude Code session, and cannot be deleted while it is open.
 
 ### Fixed
 

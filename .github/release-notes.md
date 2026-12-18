@@ -1,5 +1,11 @@
 **A desktop control panel for the AI coding assistants on your machine.** See everything Claude Code, Codex and Antigravity keep on disk, on one map, and clean it up safely: read-only at the start, a preview of every change, and a 30-day trash.
 
+### New in this version
+
+- **Resume in terminal.** Open any session of Claude Code, Codex or `agy` again in a terminal window, in its folder, with the tool's own resume command.
+- **Open now for Codex and `agy`.** A session open in another window is marked, cannot be resumed twice and is not deleted.
+- **Sessions named as their tools name them**, and `agy` conversations listed under their projects.
+
 ### Which file do I need?
 
 | System | File |
