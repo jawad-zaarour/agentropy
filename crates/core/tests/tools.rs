@@ -725,7 +725,7 @@ fn each_tool_lists_what_it_keeps_and_a_file_two_tools_read_is_listed_once() {
     assert_eq!(app.attrs["sessions"].as_u64(), Some(in_app("claude") + 2));
     for (provider, title) in [
         ("codex", "add a test for the parser"),
-        ("antigravity", "run the linter"),
+        ("antigravity", "Run the linter"),
     ] {
         let session = find(&inventory, provider, Kind::Session, title);
         assert_eq!(session.project, app.project, "{provider}");
@@ -1697,7 +1697,7 @@ fn a_session_of_another_tool_goes_to_the_trash_and_comes_back() {
     );
 
     // Antigravity: a conversation is a folder, the conversation file and its title.
-    let conversation = find(&inventory, "antigravity", Kind::Session, "run the linter");
+    let conversation = find(&inventory, "antigravity", Kind::Session, "Run the linter");
     let form = sandbox.home().join(".gemini/antigravity-cli");
     let parts = [
         form.join("brain/conv-one"),
@@ -2046,4 +2046,362 @@ fn antigravity_workspace_without_sessions_can_be_deleted() {
         still_there.is_empty(),
         "deleted workspace should not reappear after rescan: {still_there:#?}"
     );
+}
+
+#[test]
+fn a_session_is_named_by_the_title_its_tool_gave_it() {
+    let sandbox = Sandbox::every_tool();
+    let home = sandbox.home();
+    // Antigravity keeps the title in a text-format protobuf, with non-ASCII
+    // text written as octal bytes: "Café" is `Caf\303\251`.
+    sandbox.put(
+        &home,
+        ".gemini/antigravity-cli/annotations/conv-one.pbtxt",
+        "last_user_view_time:{seconds:1771499602 nanos:376000000} title:\"Caf\\303\\251 \\\"linter\\\" pass\"",
+    );
+    // Codex appends a line each time a thread is named: the last one counts.
+    sandbox.put(
+        &home,
+        ".codex/session_index.jsonl",
+        concat!(
+            "{\"id\":\"codex-session-one\",\"thread_name\":\"Parser tests\",\"updated_at\":\"2026-11-12T09:01:00Z\"}\n",
+            "{\"id\":\"codex-session-one\",\"thread_name\":\"Parser test coverage\",\"updated_at\":\"2026-11-12T09:02:00Z\"}\n",
+            "not json\n",
+            "{\"id\":\"codex-session-two\",\"thread_name\":\"\",\"updated_at\":\"2026-11-13T09:01:00Z\"}\n",
+        ),
+    );
+
+    let inventory = sandbox.scan();
+
+    find(
+        &inventory,
+        "antigravity",
+        Kind::Session,
+        "Café \"linter\" pass",
+    );
+    find(&inventory, "codex", Kind::Session, "Parser test coverage");
+    // No title of their own: the first thing typed names them, as before.
+    find(&inventory, "antigravity", Kind::Session, "build it");
+    find(&inventory, "codex", Kind::Session, "tidy the build script");
+}
+
+#[test]
+fn a_conversation_antigravity_started_by_itself_is_named_as_such() {
+    let sandbox = Sandbox::every_tool();
+    let home = sandbox.home();
+    // A conversation that starts with Antigravity's own message: nobody typed in it.
+    let lines = [
+        json!({ "step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": "2026-11-12T11:00:00Z", "content": "Check the build." }).to_string(),
+        json!({ "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-12T11:00:01Z", "content": "The build passes." }).to_string(),
+    ];
+    sandbox.put(
+        &home,
+        ".gemini/antigravity-cli/brain/conv-background/.system_generated/logs/transcript.jsonl",
+        &(lines.join("\n") + "\n"),
+    );
+    sandbox.put(
+        &home,
+        ".gemini/antigravity-cli/cache/conversation_metadata.json",
+        &json!({ "conversations": {
+            "conv-background": { "is_internal": true, "last_modified_time": "2026-11-12T11:00:01Z" },
+            "conv-one": { "is_internal": false, "summary": { "Title": "Run the linter" } }
+        } })
+        .to_string(),
+    );
+
+    let inventory = sandbox.scan();
+
+    let background = find(
+        &inventory,
+        "antigravity",
+        Kind::Session,
+        "Background conversation",
+    );
+    assert!(
+        background
+            .description
+            .as_deref()
+            .is_some_and(|note| note.contains("Antigravity started it")),
+        "{:?}",
+        background.description
+    );
+    let linter = find(&inventory, "antigravity", Kind::Session, "Run the linter");
+    assert_eq!(linter.description, None);
+}
+
+#[test]
+fn a_session_is_resumed_by_its_own_tool_in_its_folder() {
+    let sandbox = Sandbox::every_tool();
+    let inventory = sandbox.scan();
+    let host = sandbox.host();
+    let registry = Registry::builtin();
+    let resume = |entity: &Entity| {
+        registry
+            .get(&entity.provider)
+            .unwrap()
+            .resume(&host, entity)
+    };
+    let app = sandbox.app().to_string_lossy().into_owned();
+
+    let claude = resume(find(
+        &inventory,
+        "claude",
+        Kind::Session,
+        "Fix the login bug",
+    ))
+    .unwrap();
+    assert_eq!(claude.tool, "Claude Code");
+    assert_eq!(claude.program, "claude");
+    assert_eq!(claude.args[0], "--resume");
+    assert_eq!(claude.cwd, app);
+    assert_eq!(
+        claude.display(),
+        format!("claude --resume {}", claude.args[1])
+    );
+
+    let codex = resume(find(
+        &inventory,
+        "codex",
+        Kind::Session,
+        "add a test for the parser",
+    ))
+    .unwrap();
+    assert_eq!(
+        (
+            codex.tool.as_str(),
+            codex.program.as_str(),
+            codex.args.clone()
+        ),
+        (
+            "Codex",
+            "codex",
+            vec!["resume", "codex-session-one", "-C", "."]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        )
+    );
+    assert_eq!(codex.cwd, app);
+
+    let agy = resume(find(
+        &inventory,
+        "antigravity",
+        Kind::Session,
+        "Run the linter",
+    ))
+    .unwrap();
+    assert_eq!(
+        (agy.tool.as_str(), agy.program.as_str(), agy.args.clone()),
+        (
+            "Antigravity CLI",
+            "agy",
+            vec!["--conversation".to_string(), "conv-one".to_string()]
+        )
+    );
+    assert_eq!(agy.cwd, app);
+
+    // The scan says what each one is resumed with, for the screens to offer it.
+    let codex_session = find(
+        &inventory,
+        "codex",
+        Kind::Session,
+        "add a test for the parser",
+    );
+    assert_eq!(
+        codex_session.attrs["resumeCommand"],
+        "codex resume codex-session-one -C ."
+    );
+    let agy_session = find(&inventory, "antigravity", Kind::Session, "Run the linter");
+    assert_eq!(
+        agy_session.attrs["resumeCommand"],
+        "agy --conversation conv-one"
+    );
+}
+
+#[test]
+fn a_session_that_cannot_be_resumed_says_why() {
+    let sandbox = Sandbox::every_tool();
+    let home = sandbox.home();
+    // A conversation of the Antigravity editor: agy does not resume those.
+    sandbox.put(
+        &home,
+        ".gemini/antigravity-ide/brain/conv-editor/.system_generated/logs/transcript.jsonl",
+        &(json!({ "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-11-12T11:00:00Z", "content": "tidy the editor" }).to_string() + "\n"),
+    );
+    let inventory = sandbox.scan();
+    let host = sandbox.host();
+    let registry = Registry::builtin();
+    let why = |entity: &Entity| {
+        registry
+            .get(&entity.provider)
+            .unwrap()
+            .resume(&host, entity)
+            .unwrap_err()
+            .to_string()
+    };
+
+    let editor = inventory
+        .entities
+        .iter()
+        .find(|entity| entity.kind == Kind::Session && entity.attrs["sessionId"] == "conv-editor")
+        .unwrap();
+    assert!(why(editor).contains("Antigravity IDE"), "{}", why(editor));
+    assert_eq!(editor.attrs.get("resumeCommand"), None);
+
+    // Claude Code finds a session only from its folder: one that is gone cannot be resumed.
+    let mut moved = find(&inventory, "claude", Kind::Session, "Fix the login bug").clone();
+    moved.attrs["cwd"] = json!("C:\\work\\deleted");
+    assert!(why(&moved).contains("C:\\work\\deleted"), "{}", why(&moved));
+
+    // Other tools find it from anywhere: the home folder will do.
+    let mut codex = find(
+        &inventory,
+        "codex",
+        Kind::Session,
+        "add a test for the parser",
+    )
+    .clone();
+    codex.attrs["cwd"] = json!("C:\\work\\deleted");
+    let resumed = registry
+        .get("codex")
+        .unwrap()
+        .resume(&host, &codex)
+        .unwrap();
+    assert_eq!(resumed.cwd, sandbox.home().to_string_lossy());
+    // Not its own folder: Codex is left to ask which folder to use.
+    assert_eq!(resumed.args, vec!["resume", "codex-session-one"]);
+
+    // An id that would be more than a word on a command line is refused.
+    let mut odd = codex.clone();
+    odd.attrs["sessionId"] = json!("x & calc");
+    assert!(why(&odd).contains("no id"), "{}", why(&odd));
+
+    // Only sessions are resumed.
+    let skill = inventory
+        .entities
+        .iter()
+        .find(|entity| entity.kind == Kind::Skill)
+        .unwrap();
+    assert!(why(skill).contains("Only a session"), "{}", why(skill));
+}
+
+#[test]
+fn a_conversation_of_antigravity_is_placed_where_antigravity_recorded_it() {
+    let sandbox = Sandbox::every_tool();
+    let home = sandbox.home();
+    // Two conversations that ran no command: nothing in them says where they were.
+    for id in ["conv-noted", "conv-typed"] {
+        sandbox.put(
+            &home,
+            &format!(".gemini/antigravity-cli/brain/{id}/.system_generated/logs/transcript.jsonl"),
+            &(json!({ "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-11-12T11:00:00Z", "content": format!("prompt of {id}") }).to_string() + "\n"),
+        );
+    }
+    // One is in the metadata, as a file address; the other in what was typed.
+    sandbox.put(
+        &home,
+        ".gemini/antigravity-cli/cache/conversation_metadata.json",
+        &json!({ "conversations": {
+            "conv-noted": { "is_internal": false, "summary": { "WorkspaceURIs": ["file:///C:/work/app"] } },
+            // A conversation whose transcript is gone: it places nothing and makes no project.
+            "conv-gone": { "is_internal": false, "summary": { "WorkspaceURIs": ["file:///C:/work/forgotten"] } }
+        } })
+        .to_string(),
+    );
+    sandbox.put(
+        &home,
+        ".gemini/antigravity-cli/history.jsonl",
+        &[
+            json!({ "display": "/model", "timestamp": 1, "workspace": "C:\\work\\app", "type": "slash_command" }).to_string(),
+            json!({ "display": "go", "timestamp": 2, "workspace": "C:\\work\\other", "conversationId": "conv-typed" }).to_string(),
+        ]
+        .join("\n"),
+    );
+
+    let inventory = sandbox.scan();
+
+    let noted = find(
+        &inventory,
+        "antigravity",
+        Kind::Session,
+        "prompt of conv-noted",
+    );
+    assert_eq!(noted.attrs["cwd"], "C:\\work\\app");
+    assert!(noted.project.is_some());
+    let typed = find(
+        &inventory,
+        "antigravity",
+        Kind::Session,
+        "prompt of conv-typed",
+    );
+    assert_eq!(typed.attrs["cwd"], "C:\\work\\other");
+    assert!(typed.project.is_some());
+    assert_ne!(noted.project, typed.project);
+    // Once agy's own records of a folder are deleted, it is not listed again because of
+    // what its metadata says about a conversation that has no transcript.
+    assert!(
+        !inventory
+            .entities
+            .iter()
+            .any(|entity| entity.kind == Kind::Project
+                && entity.attrs["path"].as_str() == Some("C:\\work\\forgotten")),
+        "a folder only the metadata names was listed as a project"
+    );
+}
+
+#[test]
+fn a_conversation_agy_has_open_is_open_now_and_is_not_resumed_twice() {
+    let sandbox = Sandbox::every_tool();
+    let presence = sandbox
+        .home()
+        .join(".gemini/antigravity-cli/presence/conv-one.lock");
+    fs::create_dir_all(presence.parent().unwrap()).unwrap();
+    fs::write(&presence, "").unwrap();
+    let open_now = |inventory: &Inventory| {
+        find(inventory, "antigravity", Kind::Session, "Run the linter")
+            .attrs
+            .get("openNow")
+            .cloned()
+    };
+
+    // The lock file alone says nothing: agy leaves it behind when it ends.
+    assert_eq!(open_now(&sandbox.scan()), None);
+
+    // While agy has the conversation open, it holds the lock.
+    let agy = fs::OpenOptions::new().write(true).open(&presence).unwrap();
+    agy.lock().unwrap();
+    let inventory = sandbox.scan();
+    assert_eq!(open_now(&inventory), Some(json!(true)));
+    // It can be resumed, but not while it is open.
+    let open = find(&inventory, "antigravity", Kind::Session, "Run the linter");
+    assert!(open.attrs["resumeCommand"].is_string());
+    let refused = agentropy_core::resume::not_open(open)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("open now"), "{refused}");
+    // Nor deleted: agy would write it again. The plan asks agy's lock itself, not the scan.
+    let mut thought_closed = open.clone();
+    thought_closed.attrs["openNow"] = json!(false);
+    match sandbox.plan(&delete(&[&thought_closed], None), &inventory) {
+        Err(PlanError::Blocked(why)) => assert!(why.contains("open now"), "{why}"),
+        other => panic!("an open conversation was not refused: {other:?}"),
+    }
+    let project = inventory
+        .entities
+        .iter()
+        .find(|entity| entity.kind == Kind::Project && entity.project == open.project)
+        .unwrap();
+    assert!(matches!(
+        sandbox.plan(&delete(&[project], Some("antigravity")), &inventory),
+        Err(PlanError::Blocked(_))
+    ));
+    let other = find(&sandbox.scan(), "antigravity", Kind::Session, "build it").clone();
+    assert_eq!(other.attrs.get("openNow"), None);
+
+    drop(agy);
+    let inventory = sandbox.scan();
+    assert_eq!(open_now(&inventory), None);
+    let closed = find(&inventory, "antigravity", Kind::Session, "Run the linter");
+    assert!(agentropy_core::resume::not_open(closed).is_ok());
+    assert!(sandbox.plan(&delete(&[closed], None), &inventory).is_ok());
 }

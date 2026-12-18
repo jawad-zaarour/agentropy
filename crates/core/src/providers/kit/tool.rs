@@ -16,6 +16,7 @@ use crate::model::{
 };
 use crate::paths::project_key;
 use crate::provider::{Landing, Provider};
+use crate::resume::Resume;
 use crate::safety::{Change, ChangePlan, OwnedPaths, PlanError};
 use crate::transfer::Portable;
 
@@ -43,6 +44,13 @@ pub(crate) trait Tool: Send + Sync + 'static {
     ) -> Result<SessionPage, ReadError> {
         Err(ReadError::Unsupported(
             "Conversations of this tool cannot be read yet.".to_string(),
+        ))
+    }
+
+    /// How one of its sessions is resumed. See [`Provider::resume`].
+    fn resume(&self, _host: &Host, _entity: &Entity) -> Result<Resume, ReadError> {
+        Err(ReadError::Unsupported(
+            "Sessions of this tool cannot be resumed from here.".to_string(),
         ))
     }
 }
@@ -116,6 +124,10 @@ impl<T: Tool> Provider for Described<T> {
         from: SessionFrom,
     ) -> Result<SessionPage, ReadError> {
         self.0.read_session(host, entity, from)
+    }
+
+    fn resume(&self, host: &Host, entity: &Entity) -> Result<Resume, ReadError> {
+        self.0.resume(host, entity)
     }
 
     fn mcp_draft(

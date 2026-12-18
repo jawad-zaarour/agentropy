@@ -28,6 +28,7 @@ import {
   planChange,
   type Receipt,
   restoreTrash,
+  resumeSession,
   revealInExplorer,
   saveMarkdown,
   setEditing as setCoreEditing,
@@ -176,6 +177,15 @@ export default function App() {
   const reveal = useCallback(async (entityId: string) => {
     try {
       await revealInExplorer(entityId);
+    } catch (error) {
+      setNotice({ tone: "error", text: errorText(error) });
+    }
+  }, []);
+
+  const resume = useCallback(async (entity: Entity) => {
+    try {
+      const opened = await resumeSession(entity.id);
+      setNotice({ tone: "ok", text: `Opened ${opened.terminal} in ${opened.cwd}: ${opened.command}` });
     } catch (error) {
       setNotice({ tone: "error", text: errorText(error) });
     }
@@ -454,6 +464,7 @@ export default function App() {
     remove: (entity, toolId) => withEditing(() => setPrompt({ type: "delete", entity, provider: toolId ?? (entity.kind === "project" ? tool?.id : undefined) })),
     removeMany,
     reveal: (entityId) => void reveal(entityId),
+    resume: (entity) => void resume(entity),
     showInMap,
     showInList,
     submitChange,

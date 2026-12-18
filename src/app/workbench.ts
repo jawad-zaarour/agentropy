@@ -34,6 +34,8 @@ export interface Workbench {
   removeMany: (entities: Entity[]) => void;
   /** Show an item's file or folder in the system file manager. */
   reveal: (entityId: string) => void;
+  /** Open a terminal that resumes a session in its own tool. */
+  resume: (entity: Entity) => void;
   showInMap: (entity: Entity) => void;
   showInList: (entity: Entity) => void;
   /** Preview a change as a plan, then apply it once the user agrees. */

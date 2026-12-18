@@ -18,10 +18,12 @@ use agentropy_core::catalog::{
 use agentropy_core::providers::claude::{
     analyze_duplicate_skills, diff_skills as core_diff_skills,
 };
+use agentropy_core::resume;
 use agentropy_core::safety::{
     Change, ChangePlan, Executor, OwnedPaths, PendingPlan, Receipt, RestoreReport, Trash,
     TrashEntry,
 };
+use agentropy_core::terminal::{self, Opened};
 use agentropy_core::transfer::{self, Routed};
 use agentropy_core::{
     Body, CatalogCompanionFile, CatalogDetail, CatalogItem, CatalogKind, CatalogSearchResult,
@@ -138,6 +140,29 @@ fn session_page(shared: &Shared, id: &str, from: SessionFrom) -> Result<SessionP
         .ok_or("The provider for this item is not available.")?
         .read_session(&shared.host, &entity, from)
         .map_err(|error| error.to_string())
+}
+
+/// Open a terminal in the session's folder that resumes it in its own tool,
+/// as if the user had typed the command there.
+#[tauri::command]
+async fn resume_session(state: State<'_>, id: String) -> Result<Opened, String> {
+    let shared = state.inner().clone();
+    background(move || {
+        let entity = locked(&shared.last_scan)
+            .as_ref()
+            .and_then(|inventory| inventory.entities.iter().find(|e| e.id == id).cloned())
+            .ok_or("This session is no longer in the inventory. Rescan and try again.")?;
+        resume::not_open(&entity).map_err(|error| error.to_string())?;
+        // Asked again, not taken from the scan: the folder may have gone since.
+        let resume = shared
+            .registry
+            .get(&entity.provider)
+            .ok_or("The provider for this item is not available.")?
+            .resume(&shared.host, &entity)
+            .map_err(|error| error.to_string())?;
+        terminal::open(&shared.host, &resume)
+    })
+    .await
 }
 
 /// The page of a conversation that starts at `offset`: the oldest part first.
@@ -699,6 +724,7 @@ pub fn run() {
             fetch_skill_companions,
             open_external_url,
             reveal_in_explorer,
+            resume_session,
             open_disk_folder,
             apply_plan,
             list_trash,

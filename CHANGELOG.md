@@ -4,7 +4,17 @@ All notable changes to agentropy are recorded here. The format follows [Keep a C
 
 ## Unreleased
 
-Nothing yet.
+### Added
+
+- **Resume in terminal.** A session of Claude Code, Codex or `agy` opens in a new terminal window, in the session's folder, running the tool's own resume command: `claude --resume <id>`, `codex resume <id> -C .` or `agy --conversation <id>`. The window stays open in your shell when the tool exits. On Windows it is a console in your default terminal (Windows Terminal or the classic console). On macOS it is your terminal app, given a `.command` file. On Linux it is the terminal in `$TERMINAL`, `xdg-terminal-exec`, `x-terminal-emulator`, or the first of the common ones found. Conversations of the Antigravity app and editor are opened there, not here. A session that is open now cannot be resumed a second time: the action says so.
+- A conversation `agy` has open now is marked **Open now**, like a running Claude Code session, and cannot be deleted while it is open.
+
+### Fixed
+
+- Sessions of Antigravity and Codex are named as the tools name them: by the title Antigravity keeps in `annotations/<id>.pbtxt`, and by the name Codex keeps in `session_index.jsonl`. They were named by their first prompt. A session without such a name is still named by its first prompt.
+- A Codex session is no longer named after the project's `AGENTS.md`, which newer versions of Codex send ahead of the first prompt.
+- Conversations of `agy` are listed under the project they were held in, as `agy` recorded it, even when no command ran in them. Many were listed under "Not in a project".
+- A conversation Antigravity started by itself, which `agy` does not list, is named "Background conversation" and says so, instead of showing a code.
 
 ## 0.1.0 - 2026-12-17
 

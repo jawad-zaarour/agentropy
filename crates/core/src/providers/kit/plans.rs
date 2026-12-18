@@ -701,8 +701,21 @@ fn trash_parts(plan: &mut ChangePlan, parts: &[PathBuf]) -> (u64, u64) {
     (bytes, files)
 }
 
+/// A session the tool has open now is left alone: it would write its files
+/// again as soon as they were gone. Asked now, not taken from the scan.
+fn refuse_open(kit: &Kit, session: &Entity) -> Result<(), PlanError> {
+    if kit.session_open.is_some_and(|open| open(session)) {
+        return Err(PlanError::Blocked(format!(
+            "{} has the session \"{}\" open now. Close it there first.",
+            kit.name, session.name
+        )));
+    }
+    Ok(())
+}
+
 /// Move a session's own files to the trash.
 fn delete_session(kit: &Kit, host: &Host, session: &Entity) -> Result<ChangePlan, PlanError> {
+    refuse_open(kit, session)?;
     let parts = session_parts(kit, host, session)?;
     let mut plan = plan(format!("Delete session {}", session.name));
     let (bytes, files) = trash_parts(&mut plan, &parts);
@@ -747,6 +760,9 @@ fn delete_project(
                 "sessions"
             }
         )));
+    }
+    for session in &sessions {
+        refuse_open(kit, session)?;
     }
     let mut plan = plan(format!("Delete {}'s records of {}", kit.name, project.name));
     let mut parts = Vec::new();

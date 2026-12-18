@@ -97,6 +97,7 @@ fn places(host: &Host) -> Kit {
         roots: Vec::new(),
         session_roots: Vec::new(),
         session_files: None,
+        session_open: None,
         project_records: None,
         hook_note: None,
         rule_note: None,

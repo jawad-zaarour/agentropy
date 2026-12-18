@@ -1,6 +1,7 @@
 // What each project holds, worked out once from the inventory. Pure: no React, no DOM.
 
 import type { Entity, Inventory, Kind } from "../../lib/api";
+import { isOpenNow } from "../../lib/sessions";
 
 export interface ProjectSummary {
   entity: Entity;
@@ -37,7 +38,7 @@ export function summariseProjects(inventory: Inventory): ProjectSummary[] {
       byKey.set(entity.project, bucket);
     }
     bucket.counts[entity.kind] = (bucket.counts[entity.kind] ?? 0) + 1;
-    if (entity.kind === "session" && (entity.attrs.openNow === true || entity.attrs.stillBeingWritten === true)) {
+    if (isOpenNow(entity)) {
       bucket.openNow = true;
     }
   }

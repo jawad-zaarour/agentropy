@@ -23,7 +23,9 @@ const INTERRUPTED: &str = "Interrupted";
 const PLAN: &str = "Plan";
 
 /// Text Codex itself puts where a user's message goes: the state of the
-/// machine, the instructions of the project. It starts with a tag of its own.
+/// machine, the instructions of the project. It starts with a tag of its own,
+/// or, in newer versions, is the project's `AGENTS.md` under a heading of its
+/// own: `# AGENTS.md instructions for <folder>`, then `<INSTRUCTIONS>…`.
 fn typed(text: &str) -> Option<&str> {
     let text = text.trim();
     let tagged = text.strip_prefix('<').is_some_and(|rest| {
@@ -32,7 +34,9 @@ fn typed(text: &str) -> Option<&str> {
             && name.len() <= 40
             && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
     });
-    (!text.is_empty() && !tagged).then_some(text)
+    let instructions =
+        text.starts_with("# AGENTS.md instructions for ") && text.contains("<INSTRUCTIONS>");
+    (!text.is_empty() && !tagged && !instructions).then_some(text)
 }
 
 // ---- what a scan takes from a session -----------------------------------------------------------
@@ -685,6 +689,17 @@ mod tests {
             None
         );
         assert_eq!(typed(""), None);
+        // Newer versions send the project's AGENTS.md as plain text.
+        assert_eq!(
+            typed(
+                "# AGENTS.md instructions for C:\\work\\app\n\n<INSTRUCTIONS>\nBe brief.\n</INSTRUCTIONS>"
+            ),
+            None
+        );
+        assert_eq!(
+            typed("# AGENTS.md instructions for my repo: what do they say?"),
+            Some("# AGENTS.md instructions for my repo: what do they say?")
+        );
         // A prompt may well start with a sign or with markup of the user's own.
         assert_eq!(typed("< 5 items please"), Some("< 5 items please"));
         assert_eq!(typed("<Button> is broken"), Some("<Button> is broken"));

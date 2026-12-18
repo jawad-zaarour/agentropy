@@ -24,8 +24,10 @@ pub mod model;
 pub mod paths;
 pub mod provider;
 pub mod providers;
+pub mod resume;
 pub mod safety;
 pub mod search;
+pub mod terminal;
 pub mod transfer;
 
 pub use host::{CommandOutput, Host, HostError, Os, ProcessState, ReadError};

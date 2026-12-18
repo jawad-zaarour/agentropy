@@ -33,6 +33,7 @@ use crate::model::{
     SessionFrom, SessionPage, Support, SurfaceDetection, SurfaceInfo, WatchPath,
 };
 use crate::provider::{Landing, Provider};
+use crate::resume::{self, Resume};
 use crate::safety::{Change, ChangePlan, OwnedPaths, PlanError};
 use crate::transfer::Portable;
 
@@ -304,6 +305,20 @@ impl Provider for ClaudeProvider {
             SessionFrom::Start(offset) => transcript::read_session(host, entity, offset),
             SessionFrom::End(before) => transcript::read_session_before(host, entity, before),
         }
+    }
+
+    /// `claude --resume <id>`, in the folder the session ran in: Claude Code
+    /// keeps sessions per folder and looks for the id in that folder's only.
+    fn resume(&self, host: &Host, entity: &Entity) -> Result<Resume, ReadError> {
+        let id = resume::session_id(entity)?;
+        resume::not_set_aside(entity)?;
+        Ok(Resume {
+            tool: "Claude Code".to_string(),
+            program: "claude".to_string(),
+            args: vec!["--resume".to_string(), id.to_string()],
+            cwd: resume::folder(host, entity, true)?,
+            candidates: Layout::resolve(host).cli_candidates,
+        })
     }
 
     fn mcp_draft(

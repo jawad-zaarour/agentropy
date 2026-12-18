@@ -269,6 +269,23 @@ pub fn scan_all(registry: &Registry, host: &Host, request: &ScanRequest) -> Inve
         ..
     } = found;
 
+    // What each session is resumed with, for the screens to offer it. Only
+    // described here: the program is looked for when a terminal is opened.
+    for entity in entities
+        .iter_mut()
+        .filter(|entity| entity.kind == Kind::Session)
+    {
+        if let Some(provider) = registry.get(&entity.provider)
+            && let Ok(resume) = provider.resume(host, entity)
+            && let Some(attrs) = entity.attrs.as_object_mut()
+        {
+            attrs.insert(
+                "resumeCommand".to_string(),
+                serde_json::Value::String(resume.display()),
+            );
+        }
+    }
+
     entities.sort_by(|a, b| {
         a.kind
             .cmp(&b.kind)

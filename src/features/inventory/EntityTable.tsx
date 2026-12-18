@@ -11,6 +11,7 @@ import { Segmented, type SegmentOption } from "../../components/ui/Segmented";
 import { ToolIcon } from "../../components/ui/ToolIcon";
 import type { Entity, Kind, Scope } from "../../lib/api";
 import { formatBytes, formatCount, formatRelative, formatTime, KIND_LABEL, plural, SCOPE_LABEL, surfaceLabel } from "../../lib/format";
+import { isOpenNow } from "../../lib/sessions";
 import { toolsOf } from "../../lib/tools";
 import { USAGE_KINDS, type Usage } from "../../lib/usage";
 import { hasEveryWord } from "../../lib/words";
@@ -151,10 +152,6 @@ function secondLine(entity: Entity): string {
     return parts.filter((part): part is string => part !== null).join(" · ");
   }
   return entity.description?.trim() || entity.source.path;
-}
-
-function isOpenNow(entity: Entity): boolean {
-  return entity.attrs.openNow === true || entity.attrs.stillBeingWritten === true;
 }
 
 const domId = (prefix: string, key: string) => `${prefix}-${key.replace(/[^a-zA-Z0-9_-]/g, "_")}`;

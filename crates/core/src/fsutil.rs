@@ -224,6 +224,24 @@ fn collect(dir: &Path, extension: &str, depth_left: usize, found: &mut Vec<PathB
     }
 }
 
+/// Whether another program holds a lock on the file: a tool locks a file of
+/// its own while a session is open and the lock goes when the program ends,
+/// even if it crashed. The file is opened for reading and only tested: a
+/// shared lock is taken and let go at once, nothing is written.
+pub fn locked_by_another(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(fs::TryLockError::Error(_)) => false,
+    }
+}
+
 pub fn modified_ms(path: &Path) -> Option<i64> {
     let modified = fs::metadata(path).ok()?.modified().ok()?;
     let since_epoch = modified.duration_since(UNIX_EPOCH).ok()?;
@@ -450,6 +468,25 @@ pub fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_file_another_handle_has_locked_is_seen_as_locked() {
+        let dir = std::env::temp_dir().join(format!("agentropy-lock-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("conversation.lock");
+        fs::write(&file, "").unwrap();
+        assert!(!locked_by_another(&file));
+        let holder = fs::OpenOptions::new().write(true).open(&file).unwrap();
+        holder.lock().unwrap();
+        assert!(locked_by_another(&file));
+        holder.unlock().unwrap();
+        assert!(!locked_by_another(&file));
+        // Testing takes nothing away: the tool can lock it again.
+        holder.try_lock().unwrap();
+        drop(holder);
+        assert!(!locked_by_another(&dir.join("missing.lock")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

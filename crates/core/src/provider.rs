@@ -9,6 +9,7 @@ use crate::model::{
 };
 use crate::providers::claude::ClaudeProvider;
 use crate::providers::{antigravity, codex};
+use crate::resume::Resume;
 use crate::safety::{Change, ChangePlan, OwnedPaths, PlanError};
 use crate::transfer::Portable;
 
@@ -64,6 +65,14 @@ pub trait Provider: Send + Sync {
     ) -> Result<SessionPage, ReadError> {
         Err(ReadError::Unsupported(
             "Conversations of this tool cannot be read yet.".to_string(),
+        ))
+    }
+
+    /// The command that resumes a session in its own tool, and the folder to
+    /// run it in. Nothing is run: [`crate::terminal`] opens a terminal for it.
+    fn resume(&self, _host: &Host, _entity: &Entity) -> Result<Resume, ReadError> {
+        Err(ReadError::Unsupported(
+            "Sessions of this tool cannot be resumed from here.".to_string(),
         ))
     }
 

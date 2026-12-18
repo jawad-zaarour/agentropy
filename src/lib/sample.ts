@@ -105,21 +105,30 @@ function addOtherTools(items: Entity[], projectKey: (name: string) => string): v
   const appFolder = "C:\\work\\storefront";
   const of = (provider: string, kind: Kind, name: string, path: string, extra: Partial<Entity> = {}) =>
     items.push(entity(kind, name, { provider, consumers: [OTHER_TOOLS[provider].surface], source: { path, pointer: null }, ...extra }));
+  // What the scan says each is resumed with: agy resumes only its own conversations, not the editor's.
+  const resumeWith = (provider: string, id: string, from: string): Record<string, string> => {
+    if (provider === "codex") {
+      return { resumeCommand: `codex resume ${id} -C .` };
+    }
+    return from === "Antigravity CLI" ? { resumeCommand: `agy --conversation ${id}` } : {};
+  };
   const session = (provider: string, name: string, path: string, daysAgo: number, from: string) => {
     const last = NOW - daysAgo * DAY;
+    const sessionId = `${provider}-sample-${daysAgo}`;
     of(provider, "session", name, path, {
       scope: "project",
       project: app,
       sizeBytes: 480_000,
       modifiedMs: last,
       attrs: {
-        sessionId: `${provider}-sample-${daysAgo}`,
+        sessionId,
         cwd: appFolder,
         started: new Date(last - 2_400_000).toISOString(),
         lastActivity: new Date(last).toISOString(),
         userMessages: 4,
         assistantMessages: 11,
         startedFrom: from,
+        ...resumeWith(provider, sessionId, from),
       },
     });
   };
@@ -171,6 +180,7 @@ function addOtherTools(items: Entity[], projectKey: (name: string) => string): v
     attrs: { transport: "stdio", command: "npx", args: ["-y", "browser-server"], envNames: [], headerNames: [] },
   });
   session("antigravity", "Run the linter", `${HOME}\\.gemini\\antigravity-ide\\brain\\sample-one\\.system_generated\\logs\\transcript.jsonl`, 0.4, "Antigravity IDE");
+  session("antigravity", "Review the checkout flow", `${HOME}\\.gemini\\antigravity-cli\\brain\\sample-two\\.system_generated\\logs\\transcript.jsonl`, 2.1, "Antigravity CLI");
 
   // Every project says what each tool keeps of it, as the core sets it down.
   for (const project of items.filter((item) => item.kind === "project")) {
@@ -294,6 +304,7 @@ function buildEntities(): Entity[] {
         attrs: {
           sessionId: `${i.toString(16).padStart(8, "0")}-0000-4000-8000-000000000000`,
           cwd: `C:\\work\\${project}`,
+          resumeCommand: `claude --resume ${i.toString(16).padStart(8, "0")}-0000-4000-8000-000000000000`,
           started: new Date(lastActive - minutes * 60_000).toISOString(),
           lastActivity: new Date(lastActive).toISOString(),
           userMessages: 6 + (i % 20),

@@ -16,6 +16,7 @@ import type { Inventory } from "./bindings/Inventory";
 import type { HookInput } from "./bindings/HookInput";
 import type { McpEditDraft } from "./bindings/McpEditDraft";
 import type { PendingPlan } from "./bindings/PendingPlan";
+import type { Opened } from "./bindings/Opened";
 import type { Receipt } from "./bindings/Receipt";
 import type { RestoreReport } from "./bindings/RestoreReport";
 import type { SessionPage } from "./bindings/SessionPage";
@@ -24,6 +25,7 @@ import type { SkillExtraFile } from "./bindings/SkillExtraFile";
 import type { TrashEntry } from "./bindings/TrashEntry";
 
 export type { Body } from "./bindings/Body";
+export type { Opened } from "./bindings/Opened";
 export type { CatalogCompanionFile } from "./bindings/CatalogCompanionFile";
 export type { CatalogDetail } from "./bindings/CatalogDetail";
 export type { CatalogHookFile } from "./bindings/CatalogHookFile";
@@ -220,6 +222,17 @@ export async function revealInExplorer(id: string): Promise<void> {
     return;
   }
   throw new Error(NEEDS_DESKTOP);
+}
+
+/**
+ * Open a terminal in a session's folder that resumes it in its own tool
+ * (`claude --resume <id>`, `codex resume <id>`, `agy --conversation <id>`).
+ */
+export async function resumeSession(id: string): Promise<Opened> {
+  if (isTauri()) {
+    return invoke<Opened>("resume_session", { id });
+  }
+  throw new Error("Resuming a session needs the desktop app. This is the browser preview with sample data.");
 }
 
 /** Open a scanned disk-usage folder in the OS file manager. */

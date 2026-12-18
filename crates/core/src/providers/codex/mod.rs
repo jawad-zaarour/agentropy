@@ -6,7 +6,8 @@
 
 mod sessions;
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -23,6 +24,7 @@ use crate::model::{
     Status, Support, SurfaceDetection, SurfaceInfo,
 };
 use crate::provider::Provider;
+use crate::resume::{self, Resume};
 
 pub const PROVIDER: &str = "codex";
 /// The one surface: every form of Codex reads the same folder.
@@ -235,6 +237,7 @@ impl Tool for Codex {
             ],
             // A session is its one file.
             session_files: Some(|session| vec![PathBuf::from(&session.source.path)]),
+            session_open: None,
             project_records: None,
             hook_note: Some(
                 "Codex asks you to trust a hook that is new or was changed before it runs it. Open /hooks in Codex to do that.",
@@ -280,6 +283,58 @@ impl Tool for Codex {
     ) -> Result<SessionPage, ReadError> {
         pager::read_session(host, entity, from, sessions::read)
     }
+
+    /// `codex resume <id>`. Codex finds the session by its id from any
+    /// folder; it is resumed in the one it ran in, when that is still there.
+    /// Started elsewhere, Codex asks which folder to use; `-C .` says: this
+    /// one, which is the session's own.
+    fn resume(&self, host: &Host, entity: &Entity) -> Result<Resume, ReadError> {
+        let id = resume::session_id(entity)?;
+        let own = resume::own_folder(host, entity);
+        let mut args = vec!["resume".to_string(), id.to_string()];
+        if own.is_some() {
+            args.extend(["-C".to_string(), ".".to_string()]);
+        }
+        Ok(Resume {
+            tool: "Codex".to_string(),
+            program: "codex".to_string(),
+            args,
+            cwd: match own {
+                Some(folder) => folder,
+                None => resume::folder(host, entity, false)?,
+            },
+            candidates: Vec::new(),
+        })
+    }
+}
+
+/// The names Codex gave its threads, from `session_index.jsonl`: one line per
+/// naming (`{"id", "thread_name", "updated_at"}`), so the last line for an id
+/// counts. An empty name leaves the thread to be named by its first prompt.
+fn thread_names(index: &Path) -> HashMap<String, String> {
+    #[derive(serde::Deserialize)]
+    struct Named {
+        id: String,
+        #[serde(default)]
+        thread_name: Option<String>,
+    }
+    let mut names = HashMap::new();
+    let _ = pager::lines(index, |line, whole| {
+        if !whole {
+            return;
+        }
+        if let Ok(named) = serde_json::from_slice::<Named>(line) {
+            match named.thread_name.map(|name| name.trim().to_string()) {
+                Some(name) if !name.is_empty() => {
+                    names.insert(named.id, name);
+                }
+                _ => {
+                    names.remove(&named.id);
+                }
+            }
+        }
+    });
+    names
 }
 
 /// Every session file: `sessions/<year>/<month>/<day>/rollout-*.jsonl`, and
@@ -290,6 +345,7 @@ fn list_sessions(found: &mut Finder<'_>, layout: &Layout) {
     let first_archived = files.len();
     files.extend(archived);
 
+    let titles = thread_names(&layout.home.join("session_index.jsonl"));
     let infos = side_by_side(&files, |file| pager::remembered(file, sessions::info));
     for (index, (file, info)) in files.iter().zip(infos).enumerate() {
         let Ok(mut info) = info else {
@@ -302,6 +358,10 @@ fn list_sessions(found: &mut Finder<'_>, layout: &Layout) {
         };
         if info.id.is_empty() {
             info.id = name_of(file);
+        }
+        // The name Codex gave the thread, as its own list shows it.
+        if let Some(title) = titles.get(&info.id) {
+            info.title = Some(truncate(title, 120));
         }
         let size = file_size(file);
         let project = info

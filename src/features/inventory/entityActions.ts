@@ -1,13 +1,14 @@
 // What can be done with an item, and what can be added to a place. One list,
 // used by table rows, the detail pane and map nodes, so they never disagree.
 
-import { Compass, Copy, FolderOpen, List, LocateFixed, Pencil, Plus, Power, PowerOff, Trash2, Waypoints } from "lucide-react";
+import { Compass, Copy, FolderOpen, List, LocateFixed, Pencil, Plus, Power, PowerOff, SquareTerminal, Trash2, Waypoints } from "lucide-react";
 import type { Workbench } from "../../app/workbench";
 import type { MenuItem } from "../../components/ui/ContextMenu";
 import type { Entity, Kind } from "../../lib/api";
 import { KIND_LABEL, KIND_ONE } from "../../lib/format";
 import { CREATE_KINDS, type CreateKind, type CreateTarget, isEditableMcp, KIND_META } from "../../lib/kinds";
 import { revealLabel } from "../../lib/platform";
+import { isOpenNow } from "../../lib/sessions";
 import { keepersOf, type Tool, toolWord, whyNot } from "../../lib/tools";
 
 interface ActionOptions {
@@ -17,10 +18,33 @@ interface ActionOptions {
   onFocusMap?: () => void;
 }
 
+/** The command a session is resumed with, as the scan found it; null for anything that cannot be resumed. */
+export function resumeCommandOf(entity: Entity): string | null {
+  const command = entity.attrs.resumeCommand;
+  return entity.kind === "session" && typeof command === "string" && command !== "" ? command : null;
+}
+
 /** The actions for one item, most used first, removal last. */
 export function entityActions(entity: Entity, bench: Workbench, { place, onFocusMap }: ActionOptions): MenuItem[] {
   const meta = KIND_META[entity.kind];
-  const items: MenuItem[] = [{ label: revealLabel(), icon: FolderOpen, onSelect: () => bench.reveal(entity.id) }];
+  const items: MenuItem[] = [];
+  // A session its tool can resume: the scan says with what. Going back into it comes first.
+  if (resumeCommandOf(entity) !== null) {
+    // Two programs writing one conversation would spoil it: an open one is not resumed again.
+    const open = isOpenNow(entity);
+    items.push({
+      label: "Resume in terminal",
+      icon: SquareTerminal,
+      unavailable: open,
+      hint: open ? "It is open now, in another window" : undefined,
+      onSelect: () => {
+        if (!open) {
+          bench.resume(entity);
+        }
+      },
+    });
+  }
+  items.push({ label: revealLabel(), icon: FolderOpen, onSelect: () => bench.reveal(entity.id) });
 
   if (isEditableMcp(entity)) {
     items.push({ label: "Edit server…", icon: Pencil, onSelect: () => bench.editMcp(entity) });

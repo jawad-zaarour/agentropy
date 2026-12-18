@@ -143,6 +143,10 @@ pub(crate) struct Kit {
     /// What one session is made of on disk: the files and folders that go to
     /// the trash with it. `None`: sessions of this tool are not removed here.
     pub session_files: Option<fn(&Entity) -> Vec<PathBuf>>,
+    /// Whether the tool has a session open now. Asked by the scan, to mark it,
+    /// and again by a plan, which leaves an open session alone. `None`: the
+    /// tool leaves no sign of it.
+    pub session_open: Option<fn(&Entity) -> bool>,
     /// Extra records this tool keeps for a project besides its sessions (such
     /// as workspace entries or prompt history): returns the ops to remove them.
     pub project_records: Option<ProjectRecords>,
@@ -573,6 +577,7 @@ mod tests {
             roots: vec![PathBuf::from("/home/.tool")],
             session_roots: Vec::new(),
             session_files: None,
+            session_open: None,
             project_records: None,
             hook_note: None,
             rule_note: None,
