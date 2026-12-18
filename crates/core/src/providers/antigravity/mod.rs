@@ -776,12 +776,7 @@ fn list_sessions(found: &mut Finder<'_>, dir: &Path, known: &Known) {
                 info.last.as_deref(),
             )
         });
-        let mut entity = pager::session_entity(found.host, PROVIDER, READERS, file, &info, project);
-        if conversation_open(&entity)
-            && let Some(attrs) = entity.attrs.as_object_mut()
-        {
-            attrs.insert("openNow".to_string(), Value::Bool(true));
-        }
+        let entity = pager::session_entity(found.host, PROVIDER, READERS, file, &info, project);
         found.out.entities.push(entity);
     }
 }

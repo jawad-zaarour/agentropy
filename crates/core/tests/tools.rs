@@ -2405,3 +2405,45 @@ fn a_conversation_agy_has_open_is_open_now_and_is_not_resumed_twice() {
     assert!(agentropy_core::resume::not_open(closed).is_ok());
     assert!(sandbox.plan(&delete(&[closed], None), &inventory).is_ok());
 }
+
+#[test]
+fn a_thread_codex_has_open_is_open_now_and_is_left_alone() {
+    let sandbox = Sandbox::every_tool();
+    let lock = sandbox
+        .home()
+        .join(".codex/thread-writer-locks/codex-session-one.lock");
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    fs::write(&lock, "").unwrap();
+    let session = |inventory: &Inventory| {
+        find(
+            inventory,
+            "codex",
+            Kind::Session,
+            "add a test for the parser",
+        )
+        .clone()
+    };
+
+    // The file alone says nothing: Codex leaves it behind when it ends.
+    assert_eq!(session(&sandbox.scan()).attrs.get("openNow"), None);
+
+    let codex = fs::OpenOptions::new().write(true).open(&lock).unwrap();
+    codex.lock().unwrap();
+    let inventory = sandbox.scan();
+    let open = session(&inventory);
+    assert_eq!(open.attrs.get("openNow"), Some(&json!(true)));
+    assert!(agentropy_core::resume::not_open(&open).is_err());
+    assert!(matches!(
+        sandbox.plan(&delete(&[&open], None), &inventory),
+        Err(PlanError::Blocked(_))
+    ));
+    // Another thread of Codex is not open because this one is.
+    let other = find(&inventory, "codex", Kind::Session, "tidy the build script");
+    assert_eq!(other.attrs.get("openNow"), None);
+
+    drop(codex);
+    let inventory = sandbox.scan();
+    let closed = session(&inventory);
+    assert_eq!(closed.attrs.get("openNow"), None);
+    assert!(sandbox.plan(&delete(&[&closed], None), &inventory).is_ok());
+}

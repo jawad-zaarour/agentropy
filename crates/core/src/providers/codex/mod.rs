@@ -15,7 +15,8 @@ use super::kit::scan::Finder;
 use super::kit::tool::{Described, Tool};
 use super::kit::{At, Kit, Place, Shape, docs, hooks, mcp, pager};
 use crate::fsutil::{
-    children, dir_stats, file_size, files_with_extension, name_of, path_string, side_by_side,
+    children, dir_stats, file_size, files_with_extension, locked_by_another, name_of, path_string,
+    side_by_side,
 };
 use crate::host::{Host, ReadError};
 use crate::ids::truncate;
@@ -237,7 +238,7 @@ impl Tool for Codex {
             ],
             // A session is its one file.
             session_files: Some(|session| vec![PathBuf::from(&session.source.path)]),
-            session_open: None,
+            session_open: Some(thread_open),
             project_records: None,
             hook_note: Some(
                 "Codex asks you to trust a hook that is new or was changed before it runs it. Open /hooks in Codex to do that.",
@@ -306,6 +307,33 @@ impl Tool for Codex {
             candidates: Vec::new(),
         })
     }
+}
+
+/// Whether a program has the session open now. While Codex has a thread open
+/// it keeps `thread-writer-locks/<id>.lock` locked, beside `sessions/`; the
+/// lock goes when it ends, even if it crashed. The files stay behind.
+fn thread_open(session: &Entity) -> bool {
+    let Some(id) = session
+        .attrs
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|id| {
+            !id.is_empty()
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+    else {
+        return false;
+    };
+    // `<home>/sessions/<year>/<month>/<day>/rollout-….jsonl`, or `<home>/archived_sessions/rollout-….jsonl`.
+    let home = Path::new(&session.source.path)
+        .ancestors()
+        .find(|folder| matches!(name_of(folder).as_str(), "sessions" | "archived_sessions"))
+        .and_then(Path::parent);
+    home.is_some_and(|home| {
+        locked_by_another(&home.join("thread-writer-locks").join(format!("{id}.lock")))
+    })
 }
 
 /// The names Codex gave its threads, from `session_index.jsonl`: one line per

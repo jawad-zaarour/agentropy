@@ -96,7 +96,18 @@ impl<T: Tool> Provider for Described<T> {
         found.fixed();
         self.0.scan_own(&mut found, request);
         found.own_projects();
-        found.finish()
+        let mut scan = found.finish();
+        // A session the tool has open now is marked, for every tool that leaves a sign of it.
+        if let Some(open) = kit.session_open {
+            for entity in scan.entities.iter_mut().filter(|e| e.kind == Kind::Session) {
+                if open(entity)
+                    && let Some(attrs) = entity.attrs.as_object_mut()
+                {
+                    attrs.insert("openNow".to_string(), serde_json::Value::Bool(true));
+                }
+            }
+        }
+        scan
     }
 
     fn scan_projects(&self, host: &Host, projects: &[String]) -> Scan {
